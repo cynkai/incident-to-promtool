@@ -1558,10 +1558,7 @@ def build_junit_report(fixtures, report):
         timelines = (report["timeline"],)
     bundle_coverage = report.get("bundle_coverage", {})
     coverage_checks = bundle_coverage.get("checks", ())
-    coverage_test_count = sum(
-        criterion is not None for check in coverage_checks
-        for criterion in (check["coverage"]["gate"], check["coverage"].get("required_metrics"))
-    )
+    coverage_test_count = coverage_junit_test_count(coverage_checks)
     test_count = report["summary"]["after"]["total"] + len(timelines) + coverage_test_count
     root = ElementTree.Element("testsuites", {
         "name": "incident-to-promtool", "tests": str(test_count), **zero_counts,
@@ -1611,6 +1608,42 @@ def build_junit_report(fixtures, report):
     root.set("failures", str(failures))
     ElementTree.indent(root)
     return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+
+
+def build_verification_junit_report(report):
+    bundles = report.get("bundles", (report,))
+    coverage_checks = [
+        {"path": bundle["bundle_path"], "coverage": bundle["coverage"]} for bundle in bundles if "coverage" in bundle
+    ]
+    coverage_test_count = coverage_junit_test_count(coverage_checks)
+    errors = sum(bundle.get("status") == "error" for bundle in bundles)
+    root = ElementTree.Element("testsuites", {
+        "name": "incident-to-promtool", "tests": str(len(bundles) + coverage_test_count),
+        "errors": str(errors), "skipped": "0",
+    })
+    suite = ElementTree.SubElement(root, "testsuite", {
+        "name": "Bundle integrity", "tests": str(len(bundles)), "failures": "0", "errors": str(errors), "skipped": "0",
+    })
+    for bundle in bundles:
+        case = ElementTree.SubElement(suite, "testcase", {
+            "classname": XML_INVALID.sub("\ufffd", bundle["bundle_path"]), "name": "Bundle integrity",
+        })
+        if bundle.get("status") == "error":
+            error = ElementTree.SubElement(case, "error", {"type": "bundle-verification", "message": "Could not verify bundle"})
+            error.text = XML_INVALID.sub("\ufffd", bundle["error"])
+    failures = 0
+    if coverage_checks:
+        failures = add_coverage_junit_suite(root, coverage_checks, coverage_test_count, {"errors": "0", "skipped": "0"})
+    root.set("failures", str(failures))
+    ElementTree.indent(root)
+    return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+
+
+def coverage_junit_test_count(checks):
+    return sum(
+        criterion is not None for check in checks
+        for criterion in (check["coverage"]["gate"], check["coverage"].get("required_metrics"))
+    )
 
 
 def add_coverage_junit_suite(root, checks, test_count, zero_counts):
@@ -1673,7 +1706,18 @@ def add_timeline_junit_case(suite, timeline):
     failure.text = json.dumps(details, indent=2)
 
 
-def write_comparison_reports(reports):
+def validate_report_paths(json_report, junit_report):
+    if (json_report is not None and junit_report is not None
+            and os.path.realpath(json_report) == os.path.realpath(junit_report)):
+        raise ValueError("JSON and JUnit reports require distinct output paths")
+
+
+def write_reports(report, json_report, junit_report, junit_document):
+    reports = []
+    if json_report is not None:
+        reports.append(("JSON", json_report, json_document(report)))
+    if junit_report is not None:
+        reports.append(("JUnit", junit_report, junit_document))
     with ExitStack() as resources:
         staged = []
         for kind, destination, document in reports:
@@ -1702,9 +1746,7 @@ def compare(
     *, bundles=(), junit_report=None, rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
     bundle_coverage=None,
 ):
-    if (json_report is not None and junit_report is not None
-            and os.path.realpath(json_report) == os.path.realpath(junit_report)):
-        raise ValueError("JSON and JUnit reports require distinct output paths")
+    validate_report_paths(json_report, junit_report)
     promtool = require_promtool(executable)
 
     replay_fixtures = fixtures
@@ -1744,13 +1786,9 @@ def compare(
         report["timeline_policy"] = {**timeline_policy, "passed": timing_passed, "checks": timing_reports}
     elif timing_reports:
         report["timeline"] = timing_reports[0]
-    reports = []
-    if json_report is not None:
-        reports.append(("JSON", json_report, json_document(report)))
-    if junit_report is not None:
-        reports.append(("JUnit", junit_report, build_junit_report(fixtures, report)))
-    if reports:
-        write_comparison_reports(reports)
+    if json_report is not None or junit_report is not None:
+        junit_document = build_junit_report(fixtures, report) if junit_report is not None else None
+        write_reports(report, json_report, junit_report, junit_document)
     print_markdown_report(report)
     if bundle_coverage is not None:
         print_bundle_coverage_report(bundle_coverage)
@@ -1763,10 +1801,14 @@ def compare(
     return int(not (report["gate"]["passed"] and timing_passed and bundle_coverage_passed))
 
 
-def add_comparison_report_options(parser):
-    parser.add_argument("--promtool", default="promtool", help="promtool executable or path")
+def add_report_paths(parser):
     parser.add_argument("--json-report", type=Path, help="also write a machine-readable report to this new path")
     parser.add_argument("--junit-report", type=Path, help="also write a JUnit XML report to this new path")
+
+
+def add_comparison_report_options(parser):
+    parser.add_argument("--promtool", default="promtool", help="promtool executable or path")
+    add_report_paths(parser)
     parser.add_argument(
         "--gate", choices=("strict", "regressions"), default="strict",
         help="fail on any proposed mismatch or only on newly failing checkpoints (default: strict)",
@@ -2666,18 +2708,21 @@ def verify_bundle_main(argv):
         description="Verify the member inventory and SHA-256 hashes of one or more incident bundle ZIPs.",
     )
     parser.add_argument("bundles", metavar="bundle", nargs="+", help="incident ZIPs containing manifests")
+    parser.add_argument("--batch", action="store_true", help="use the batch report even for one ZIP, including archive errors")
     parser.add_argument("--bundle-ref", help="read all bundles and the optional coverage policy from this Git revision")
     parser.add_argument("--repo", type=Path, help="Git repository for --bundle-ref (default: current directory)")
     parser.add_argument("--bundle-coverage-policy", type=Path, help="JSON file with sample coverage checks for each bundle")
     parser.add_argument("--max-gap", metavar="DURATION", help="check gaps against a positive duration in every bundle")
     add_required_metric_option(parser)
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="report format (default: markdown)")
+    add_report_paths(parser)
     args = parser.parse_args(argv)
     if args.repo is not None and args.bundle_ref is None:
         parser.error("--repo requires --bundle-ref")
     if args.bundle_coverage_policy is not None and (args.max_gap is not None or args.required_metrics is not None):
         parser.error("--bundle-coverage-policy cannot be combined with --max-gap or --require-metric")
     try:
+        validate_report_paths(args.json_report, args.junit_report)
         shared_policy = parse_coverage_policy(args.max_gap, args.required_metrics)
         repo = args.repo or Path(".")
         commit = resolve_commit(repo, args.bundle_ref) if args.bundle_ref is not None else None
@@ -2685,10 +2730,14 @@ def verify_bundle_main(argv):
         identities = paths if commit else [os.path.realpath(path) for path in paths]
         if len(set(identities)) != len(paths):
             raise ValueError("each incident bundle must be supplied only once")
+        if commit is None and any(
+            path is not None and os.path.realpath(path) in identities for path in (args.json_report, args.junit_report)
+        ):
+            raise ValueError("report paths must be distinct from input bundle paths")
         policies, origin = prepare_bundle_coverage_policies(
             args.bundle_coverage_policy, paths, repo, commit, shared_policy=shared_policy,
         )
-        if len(paths) == 1:
+        if len(paths) == 1 and not args.batch:
             path = paths[0] if commit else Path(paths[0])
             report = verify_bundle(path, policies[0], repo=repo, commit=commit)
             status = int("coverage" in report and not coverage_passed(report["coverage"]))
@@ -2698,6 +2747,9 @@ def verify_bundle_main(argv):
             report["bundle_commit"] = commit
         if origin is not None:
             report["policy"] = origin
+        if args.json_report is not None or args.junit_report is not None:
+            junit_document = build_verification_junit_report(report) if args.junit_report is not None else None
+            write_reports(report, args.json_report, args.junit_report, junit_document)
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         parser.exit(2, f"error: {exc}\n")
     if args.format == "json":

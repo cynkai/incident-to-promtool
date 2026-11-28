@@ -294,6 +294,7 @@ jobs:
           recording_rule="rules/payment recording.yml"
           bundle="incidents/payment baseline.zip"
           second_bundle="incidents/alternative baseline.zip"
+          candidate_bundle="incidents/payment candidate.zip"
           timing_policy="incidents/payment timing policy.json"
           coverage_policy="incidents/payment coverage policy.json"
           failing_coverage_policy="incidents/payment missing metric policy.json"
@@ -398,9 +399,10 @@ jobs:
                     expr: sum(rate(payment_http_requests_total{code="500"}[2m]))
           YAML
           cp demo/kubernetes/before.yml "$repo/$bundle_regression"
+          cp "$repo/$bundle" "$repo/$candidate_bundle"
           printf 'invalid replacement bundle\n' > "$repo/$bundle"
           git -C "$repo" add -- "$rule" "$candidate" "$renamed_rule" "$recording_rule" \
-            "$bundle" "$bundle_regression"
+            "$bundle" "$candidate_bundle" "$bundle_regression"
           git -C "$repo" rm --quiet -- "$second_bundle" "$scoped_baseline" "$bundle_baseline" "$timing_policy" \
             "$coverage_policy" "$failing_coverage_policy"
           git -C "$repo" commit --quiet -m 'Fix late payment alert'
@@ -410,7 +412,58 @@ jobs:
           printf 'invalid fixture\n' > "$repo/timing.test.yml"
           rm -- "$repo/payment.capture.json" "$repo/quiet.test.yml" "$repo/quiet.capture.json" "$repo/timing.capture.json" \
             "$repo/$candidate" "$repo/$renamed_rule" "$repo/$recording_rule" \
-            "$repo/$bundle" "$repo/$bundle_regression"
+            "$repo/$bundle" "$repo/$candidate_bundle" "$repo/$bundle_regression"
+      - name: Verify committed incident bundles with their coverage policy
+        id: verify-baseline
+        uses: ./verify-bundle
+        with:
+          repo-path: ${{ runner.temp }}/composite-repo
+          bundle-ref: HEAD^1
+          bundles: |
+            incidents/payment baseline.zip
+            incidents/alternative baseline.zip
+          bundle-coverage-policy: incidents/payment coverage policy.json
+      - name: Verify missing, corrupt, and undersampled evidence at HEAD
+        id: verify-candidate
+        uses: ./verify-bundle
+        continue-on-error: true
+        with:
+          repo-path: ${{ runner.temp }}/composite-repo
+          bundles: |
+            incidents/alternative baseline.zip
+            incidents/payment baseline.zip
+            incidents/payment candidate.zip
+          bundle-max-gap: 29s
+      - name: Check verification reports on success and failure
+        env:
+          BASELINE: ${{ toJSON(steps.verify-baseline.outputs) }}
+          CANDIDATE: ${{ toJSON(steps.verify-candidate.outputs) }}
+          CANDIDATE_OUTCOME: ${{ steps.verify-candidate.outcome }}
+        run: |
+          test "$CANDIDATE_OUTCOME" = failure
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          from xml.etree import ElementTree
+
+          repo = Path(os.environ["RUNNER_TEMP"], "composite-repo")
+          for output, ref, statuses, errors, failures in (
+              ("BASELINE", "HEAD^1", ["passed", "passed"], 0, 0),
+              ("CANDIDATE", "HEAD", ["error", "error", "coverage_failed"], 2, 1),
+          ):
+              files = json.loads(os.environ[output])
+              report = json.loads(Path(files["json-report-path"]).read_bytes())
+              markdown = Path(files["report-path"]).read_text(encoding="utf-8")
+              junit = ElementTree.parse(files["junit-report-path"]).getroot()
+              commit = subprocess.check_output(["git", "rev-parse", ref], cwd=repo, text=True).strip()
+              assert files["passed"] == str(all(status == "passed" for status in statuses)).lower()
+              assert report["bundle_commit"] == commit and commit in markdown
+              assert [item["status"] for item in report["bundles"]] == statuses
+              assert all(item["bundle_path"] in markdown for item in report["bundles"])
+              assert len(junit.findall(".//error")) == errors and len(junit.findall(".//failure")) == failures
+          PY
       - name: Compare the fixed rule
         id: fixed
         uses: ./

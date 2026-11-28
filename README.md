@@ -18,9 +18,9 @@ Run `bash scripts/demo.sh --timing` for the same offline payment replay with a s
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
-Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. One missing scrape leaves a 60-second gap in a bundle with a 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. Use `verify-bundle` to check every archived file and each bundle's sample policy with Python alone. [Bundle coverage demo](#번들-표본-검사-예제) · [Verify multiple bundles](#여러-번들-검증)
+Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. One missing scrape leaves a 60-second gap in a bundle with a 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. Use `verify-bundle` to check archived files and raw samples locally or as a pull request check. [Bundle coverage demo](#번들-표본-검사-예제) · [Verify multiple bundles](#여러-번들-검증) · [PR workflow](#pr에서-새-번들-검증)
 
-Use Python 3.10+ and `promtool` 3.9+. With no local `promtool`, the demo downloads and verifies a pinned binary on Linux x64. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
+Rule replay uses Python 3.10+ and `promtool` 3.9+. With no local `promtool`, the demo downloads and verifies a pinned binary on Linux x64. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
@@ -399,9 +399,46 @@ python3 incident_to_promtool.py compare \
 
 JSON의 `timeline_policy`에는 정책 경로 `path`, 읽은 파일 바이트의 `sha256`, 커밋에서 읽었을 때의 `commit`, 정책 전체 판정 `passed`, 검사별 타임라인 `checks`가 들어갑니다. 각 검사 결과는 단일 `timeline`과 같은 구조를 사용합니다. `timeline-passed`는 모든 정책 검사의 통과 여부입니다. JUnit의 `Alert firing delay` 스위트에는 정책 검사마다 테스트 케이스 하나가 들어갑니다. 단계가 성공하려면 체크포인트 검사와 정책 검사가 모두 통과해야 합니다.
 
+#### PR에서 새 번들 검증
+
+장애 재현 ZIP을 추가하거나 갱신하는 PR에는 `verify-bundle` 액션을 사용할 수 있습니다. Python과 Git만으로 ZIP에 담긴 파일의 해시와 원본 표본을 검사하고, 결과를 GitHub Actions 실행 요약에 표시합니다. 아래 예제는 두 ZIP에 최대 표본 간격 `45s`를 적용합니다.
+
+```yaml
+name: Verify incident bundles
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - id: verify
+        uses: cynkai/incident-to-promtool/verify-bundle@main
+        with:
+          bundles: |
+            incidents/payment.zip
+            incidents/checkout.zip
+          bundle-max-gap: '45s'
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.verify.outputs.json-report-path != '' }}
+        with:
+          name: bundle-verification
+          path: |
+            ${{ steps.verify.outputs.report-path }}
+            ${{ steps.verify.outputs.json-report-path }}
+            ${{ steps.verify.outputs.junit-report-path }}
+```
+
+`bundles`에 저장소 루트 기준 ZIP 경로를 한 줄에 하나씩 적습니다. 하나만 적어도 일괄 리포트를 받습니다. 기본 `bundle-ref`는 체크아웃한 `HEAD`이며, 기본 PR 체크아웃에서는 머지 후보 커밋입니다. 다른 ref를 쓰려면 해당 커밋을 먼저 가져옵니다. 저장소를 하위 디렉터리에 체크아웃했다면 `repo-path`에 해당 디렉터리를 지정합니다.
+
+필수 메트릭은 `bundle-required-metrics`에 한 줄에 하나씩 적습니다. ZIP마다 기준이 다르면 `bundle-coverage-policy`에 정책 경로를 지정합니다. 액션은 ZIP과 정책을 같은 커밋에서 읽습니다. [번들별 표본 검사 정책](#번들별-표본-검사-정책)
+
+`passed` 출력은 모든 ZIP이 통과하면 문자열 `true`, 하나라도 실패하면 `false`입니다. 표본 기준을 넘기거나 ZIP이 손상돼도 완료된 검사에는 Markdown, JSON, JUnit XML이 남습니다. 위 업로드 단계는 검사 단계가 실패해도 이 파일을 보관합니다. 잘못된 정책이나 Git ref로 검사를 시작할 수 없으면 단계 로그에서 원인을 확인할 수 있습니다.
+
 #### 기준 번들로 PR 검사
 
-기준 커밋에 장애 번들 ZIP이 있으면 각 ZIP의 테스트와 기준 룰을 적용할 수 있습니다. 위 워크플로의 `fetch-depth: 0` 체크아웃을 유지하고 비교 단계를 다음과 같이 설정합니다. 아래 예제는 두 번들의 표본 간격과 결제 번들의 최초 발화 지연을 검사합니다.
+기준 커밋에 장애 번들 ZIP이 있으면 각 ZIP의 테스트와 기준 룰을 적용할 수 있습니다. 기준 커밋과 후보 커밋을 모두 읽을 수 있게 체크아웃 단계에 `fetch-depth: 0`을 지정합니다. 아래 비교 단계는 두 번들의 표본 간격과 결제 번들의 최초 발화 지연을 검사합니다. [PR 비교 워크플로](#github-actions에서-pr-검사)
 
 ```yaml
 - name: Compare alert rules from bundles
@@ -647,18 +684,21 @@ python3 incident_to_promtool.py verify-bundle demo/generated/payment.zip \
 ```sh
 cd coverage-example
 incident-to-promtool verify-bundle complete.zip sparse.zip \
-  --bundle-coverage-policy coverage.policy.json --format json
+  --bundle-coverage-policy coverage.policy.json \
+  --json-report verification.json --junit-report verification.xml
 ```
 
 `compare-bundle`과 같은 정책을 사용하며 `source`는 명령에 적은 ZIP 경로와 정확히 맞춥니다. 두 ZIP 모두 해시 검증을 통과합니다. `sparse.zip`의 표본 공백은 `60s`로 `45s` 제한을 넘어 명령은 `1`로 종료합니다. 모든 ZIP에 같은 기준을 적용하려면 `--max-gap`이나 반복 가능한 `--require-metric`을 지정합니다. 두 옵션은 함께 쓸 수 있습니다.
 
 Git에 보관한 ZIP은 `--bundle-ref 'HEAD^1'`과 같이 커밋을 지정해 검증합니다. ZIP과 정책을 같은 확정 커밋에서 읽으며 경로는 저장소 루트 기준입니다. 다른 Git 저장소를 사용하려면 `--repo DIR`을 함께 지정합니다.
 
-ZIP 하나를 지정하면 단일 번들 출력 형식을 사용합니다. 일괄 JSON의 최상위 `passed`는 전체 통과 여부입니다. `summary`에는 전체 `total`, 통과 `passed`, 표본 검사 실패 `coverage_failed`, 오류 `errors` 건수가 들어갑니다. 입력 순서대로 나열한 `bundles`의 각 항목에는 `bundle_path`와 `status`가 있습니다. `status`는 `passed`, `coverage_failed`, `error` 중 하나입니다.
+ZIP 하나는 기본적으로 단일 번들 형식으로 출력합니다. `--batch`를 지정하면 ZIP이 하나여도 일괄 형식을 사용하며 해당 ZIP의 누락이나 손상도 결과에 포함합니다. 일괄 JSON의 최상위 `passed`는 전체 통과 여부입니다. `summary`에는 전체 `total`, 통과 `passed`, 표본 검사 실패 `coverage_failed`, 오류 `errors` 건수가 들어갑니다. 입력 순서대로 나열한 `bundles`의 각 항목에는 `bundle_path`와 `status`가 있습니다. `status`는 `passed`, `coverage_failed`, `error` 중 하나입니다.
 
 정책을 사용하면 JSON의 `policy`에 경로 `path`, 파일 바이트의 `sha256`, Git에서 읽었을 때의 `commit`을 담습니다. Git 검증에는 ZIP을 읽은 `bundle_commit`도 포함됩니다.
 
-개별 ZIP에 오류가 있어도 나머지 ZIP을 검사하고 표준 출력에 리포트를 남깁니다. 종료 코드는 ZIP 오류가 하나라도 있으면 `2`, 표본 검사만 실패하면 `1`, 모두 통과하면 `0`입니다. 공통 옵션이나 정책이 잘못된 경우에는 표준 오류에 진단만 출력하고 `2`로 종료합니다.
+위 명령은 Markdown을 표준 출력에 표시하고, 같은 검사 결과를 JSON과 JUnit XML로 저장합니다. `--json-report`와 `--junit-report`는 각각 또는 함께 쓸 수 있으며 서로 다른 새 파일 경로를 지정합니다. JUnit에는 ZIP마다 무결성 테스트 케이스가 하나 있습니다. 무결성을 확인한 ZIP은 요청한 표본 간격과 필수 메트릭 검사마다 테스트 케이스가 추가됩니다. ZIP 오류는 `<error>`, 표본 기준 실패는 `<failure>`로 기록됩니다.
+
+일괄 검증은 ZIP 하나에 오류가 있어도 나머지를 끝까지 검사하고 요청한 리포트를 저장합니다. 종료 코드는 ZIP 오류가 하나라도 있으면 `2`, 표본 검사만 실패하면 `1`, 모두 통과하면 `0`입니다. 공통 옵션이나 정책이 잘못됐거나 출력 파일을 만들 수 없으면 표준 오류에 원인을 표시하고 `2`로 종료하며 새 리포트는 생성하지 않습니다.
 
 #### 번들에서 룰 변경 비교
 

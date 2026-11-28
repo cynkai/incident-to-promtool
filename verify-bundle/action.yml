@@ -1,0 +1,49 @@
+name: Verify incident bundles
+description: Verify the integrity and optional sample coverage of incident bundles at a Git revision.
+inputs:
+  bundles:
+    description: One or more repository-root-relative incident ZIP paths, one per line.
+    required: true
+  bundle-ref:
+    description: Git revision containing the bundles and any coverage policy.
+    default: HEAD
+  repo-path:
+    description: Checkout directory, relative to the workflow workspace if not absolute.
+    default: '.'
+  bundle-max-gap:
+    description: Maximum allowed gap between original samples or at the capture boundaries in every bundle, such as 30s.
+    required: false
+  bundle-required-metrics:
+    description: Newline-separated metric names that must have an observed sample in every bundle.
+    required: false
+  bundle-coverage-policy:
+    description: Repository-root-relative JSON policy path in bundle-ref. Use without bundle-max-gap or bundle-required-metrics.
+    required: false
+outputs:
+  report-path:
+    description: Path to the Markdown verification report on the runner.
+    value: ${{ steps.verify.outputs.report-path }}
+  json-report-path:
+    description: Path to the JSON verification report on the runner.
+    value: ${{ steps.verify.outputs.json-report-path }}
+  junit-report-path:
+    description: Path to the JUnit XML verification report on the runner.
+    value: ${{ steps.verify.outputs.junit-report-path }}
+  passed:
+    description: The string true or false when verification produces a report.
+    value: ${{ steps.verify.outputs.passed }}
+runs:
+  using: composite
+  steps:
+    - name: Verify incident bundles
+      id: verify
+      shell: bash
+      env:
+        INCIDENT_ACTION_PATH: ${{ github.action_path }}
+        INCIDENT_BUNDLES: ${{ inputs.bundles }}
+        INCIDENT_BUNDLE_REF: ${{ inputs.bundle-ref }}
+        INCIDENT_REPO_PATH: ${{ inputs.repo-path }}
+        INCIDENT_BUNDLE_MAX_GAP: ${{ inputs.bundle-max-gap }}
+        INCIDENT_BUNDLE_REQUIRED_METRICS: ${{ inputs.bundle-required-metrics }}
+        INCIDENT_BUNDLE_COVERAGE_POLICY: ${{ inputs.bundle-coverage-policy }}
+      run: python3 -I "$INCIDENT_ACTION_PATH/run.py"
