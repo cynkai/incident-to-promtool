@@ -18,7 +18,7 @@ Run `bash scripts/demo.sh --timing` for the same offline payment replay with a s
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
-Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. One missing scrape leaves a 60-second gap in a bundle with a 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
+Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. One missing scrape leaves a 60-second gap in a bundle with a 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. Use `verify-bundle` to check every archived file and each bundle's sample policy with Python alone. [Bundle coverage demo](#번들-표본-검사-예제) · [Verify multiple bundles](#여러-번들-검증)
 
 Use Python 3.10+ and `promtool` 3.9+. With no local `promtool`, the demo downloads and verifies a pinned binary on Linux x64. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
@@ -98,6 +98,8 @@ bash scripts/demo.sh --coverage
 ```sh
 bash scripts/demo.sh --coverage --output-dir ./coverage-example
 ```
+
+내보낸 ZIP의 해시와 원본 표본 정책은 Python CLI로 한 번에 검사할 수 있습니다. [번들 일괄 검증](#여러-번들-검증)
 
 설치한 CLI와 `PATH`에 있는 `promtool`로 내보낸 파일을 오프라인에서 다시 실행할 수 있습니다. 아래 `compare-bundle`은 `sparse.zip`의 간격 검사 실패를 보고하고 `1`로 종료합니다. [CLI 설치](#install-the-cli-from-github)
 
@@ -637,6 +639,26 @@ python3 incident_to_promtool.py verify-bundle demo/generated/payment.zip \
 ```
 
 결제 번들은 두 검사를 통과합니다. 제한을 `29s`로 바꾸면 간격 초과를, `--require-metric up`을 추가하면 메트릭 누락을 보고하고 `1`로 종료합니다. 원본 구간이 비어도 판정을 보고하고 `1`로 종료합니다. 매니페스트 누락, 해시 불일치, 잘못된 원본 설정이나 표본은 입력 오류 `2`로 처리합니다.
+
+##### 여러 번들 검증
+
+`verify-bundle`에 ZIP 경로를 여러 개 지정하면 입력 순서대로 각 ZIP의 매니페스트에 기록된 모든 파일의 SHA-256을 검증합니다. 아래 명령은 예제에서 내보낸 두 ZIP을 설치한 Python CLI로 검사합니다. [예제 ZIP 만들기](#번들-표본-검사-예제)
+
+```sh
+cd coverage-example
+incident-to-promtool verify-bundle complete.zip sparse.zip \
+  --bundle-coverage-policy coverage.policy.json --format json
+```
+
+`compare-bundle`과 같은 정책을 사용하며 `source`는 명령에 적은 ZIP 경로와 정확히 맞춥니다. 두 ZIP 모두 해시 검증을 통과합니다. `sparse.zip`의 표본 공백은 `60s`로 `45s` 제한을 넘어 명령은 `1`로 종료합니다. 모든 ZIP에 같은 기준을 적용하려면 `--max-gap`이나 반복 가능한 `--require-metric`을 지정합니다. 두 옵션은 함께 쓸 수 있습니다.
+
+Git에 보관한 ZIP은 `--bundle-ref 'HEAD^1'`과 같이 커밋을 지정해 검증합니다. ZIP과 정책을 같은 확정 커밋에서 읽으며 경로는 저장소 루트 기준입니다. 다른 Git 저장소를 사용하려면 `--repo DIR`을 함께 지정합니다.
+
+ZIP 하나를 지정하면 단일 번들 출력 형식을 사용합니다. 일괄 JSON의 최상위 `passed`는 전체 통과 여부입니다. `summary`에는 전체 `total`, 통과 `passed`, 표본 검사 실패 `coverage_failed`, 오류 `errors` 건수가 들어갑니다. 입력 순서대로 나열한 `bundles`의 각 항목에는 `bundle_path`와 `status`가 있습니다. `status`는 `passed`, `coverage_failed`, `error` 중 하나입니다.
+
+정책을 사용하면 JSON의 `policy`에 경로 `path`, 파일 바이트의 `sha256`, Git에서 읽었을 때의 `commit`을 담습니다. Git 검증에는 ZIP을 읽은 `bundle_commit`도 포함됩니다.
+
+개별 ZIP에 오류가 있어도 나머지 ZIP을 검사하고 표준 출력에 리포트를 남깁니다. 종료 코드는 ZIP 오류가 하나라도 있으면 `2`, 표본 검사만 실패하면 `1`, 모두 통과하면 `0`입니다. 공통 옵션이나 정책이 잘못된 경우에는 표준 오류에 진단만 출력하고 `2`로 종료합니다.
 
 #### 번들에서 룰 변경 비교
 

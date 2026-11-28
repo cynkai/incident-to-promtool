@@ -16,6 +16,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
@@ -26,6 +27,11 @@ from xml.etree import ElementTree
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 import zlib
 
+
+ZIP_READ_ERRORS = (BadZipFile, EOFError, RuntimeError, struct.error, zlib.error)
+with suppress(ImportError):
+    from lzma import LZMAError
+    ZIP_READ_ERRORS += (LZMAError,)
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 DURATION_PART = re.compile(r"(\d+)(ms|s|m|h|d|w|y)", re.ASCII)
@@ -964,15 +970,22 @@ def load_replay_fixtures(paths, summaries, repo, commit):
 
 
 @contextmanager
-def open_bundle_archive(path, source=None):
-    try:
-        with ZipFile(path if source is None else source) as archive:
+def open_bundle_archive(path, *, repo=None, commit=None):
+    with ExitStack() as stack:
+        source = path
+        if commit is not None:
+            object_id = committed_file_id(repo, commit, path, "bundle")
+            source = stack.enter_context(TemporaryFile())
+            git_output(repo, "cat-file", "blob", object_id, stdout=source)
+            source.seek(0)
+        try:
+            archive = stack.enter_context(ZipFile(source))
             names = set(archive.namelist())
             if len(names) != len(archive.infolist()):
                 raise ValueError(f"{path}: ZIP archive contains duplicate member names")
             yield archive, names
-    except (BadZipFile, EOFError, RuntimeError, zlib.error) as exc:
-        raise ValueError(f"{path}: could not read the incident bundle ZIP: {exc}") from exc
+        except ZIP_READ_ERRORS as exc:
+            raise ValueError(f"{path}: could not read the incident bundle ZIP: {exc}") from exc
 
 
 def bundle_member_info(archive, path, name):
@@ -1068,10 +1081,10 @@ def read_bundle_coverage(archive, path, manifest, policy):
     return build_coverage_report(samples, start, end, policy)
 
 
-def load_bundle_replay(path, *, source=None, include_archived_rules=True, coverage_policy=None):
+def load_bundle_replay(path, *, repo=None, commit=None, include_archived_rules=True, coverage_policy=None):
     fixture_path = f"{path}!{BUNDLE_FIXTURE}"
     summary_path = f"{path}!{BUNDLE_CAPTURE_SUMMARY}"
-    with open_bundle_archive(path, source) as (archive, names):
+    with open_bundle_archive(path, repo=repo, commit=commit) as (archive, names):
         manifest = read_bundle_manifest(archive, path, names)
         contents = read_bundle_member(archive, path, BUNDLE_FIXTURE, manifest)
         summary = read_bundle_member(archive, path, BUNDLE_CAPTURE_SUMMARY, manifest)
@@ -1090,9 +1103,9 @@ def load_bundle_replay(path, *, source=None, include_archived_rules=True, covera
     return fixture, rules, {"path": str(path), "rule_files": rule_paths}, coverage
 
 
-def verify_bundle(path, coverage_policy=None):
+def verify_bundle(path, coverage_policy=None, *, repo=None, commit=None):
     report = {"schema_version": 1, "bundle_path": str(path)}
-    with open_bundle_archive(path) as (archive, names):
+    with open_bundle_archive(path, repo=repo, commit=commit) as (archive, names):
         manifest = read_bundle_manifest(archive, path, names)
         if manifest is None:
             raise ValueError(f"{path}: missing {BUNDLE_MANIFEST}; full verification requires a manifest")
@@ -1109,16 +1122,6 @@ def verify_bundle(path, coverage_policy=None):
         if coverage_policy is not None:
             report["coverage"] = read_bundle_coverage(archive, path, manifest, coverage_policy)
     return report
-
-
-def load_committed_bundle_replay(repo, revision, path, *, include_archived_rules=True, coverage_policy=None):
-    object_id = committed_file_id(repo, revision, path, "bundle")
-    with TemporaryFile() as source:
-        git_output(repo, "cat-file", "blob", object_id, stdout=source)
-        source.seek(0)
-        return load_bundle_replay(
-            path, source=source, include_archived_rules=include_archived_rules, coverage_policy=coverage_policy,
-        )
 
 
 def identify_alert_mismatches(fixture, cases):
@@ -1300,10 +1303,7 @@ def coverage_passed(report):
     return all(check["passed"] for check in (report["gate"], report.get("required_metrics")) if check is not None)
 
 
-def check_capture_coverage(samples, start, end, policy):
-    if policy is None:
-        return None
-    report = build_coverage_report(samples, start, end, policy)
+def coverage_failures(report):
     problems = []
     gate = report["gate"]
     if gate is not None and not gate["passed"]:
@@ -1317,6 +1317,14 @@ def check_capture_coverage(samples, start, end, policy):
             problems.append(f"--max-gap {limit} exceeded in {len(exceeded)} series. The largest gap is {gap} in {worst['series']}.")
     if (required := report.get("required_metrics")) is not None and required["missing"]:
         problems.append(f"Missing required metrics: {', '.join(required['missing'])}.")
+    return problems
+
+
+def check_capture_coverage(samples, start, end, policy):
+    if policy is None:
+        return None
+    report = build_coverage_report(samples, start, end, policy)
+    problems = coverage_failures(report)
     if problems:
         raise ValueError(" ".join(problems))
     return report
@@ -2255,7 +2263,9 @@ def load_checks_policy(path, repo, commit, label):
     return checks, origin
 
 
-def prepare_bundle_coverage_policies(path, bundles, repo, commit):
+def prepare_bundle_coverage_policies(path, bundles, repo, commit, *, shared_policy=None):
+    if path is None:
+        return [shared_policy] * len(bundles), None
     checks, origin = load_checks_policy(path, repo, commit, "bundle coverage policy")
     sources = set(bundles)
     policies = {}
@@ -2275,7 +2285,7 @@ def prepare_bundle_coverage_policies(path, bundles, repo, commit):
             elif len(bundles) == 1:
                 source = bundles[0]
             else:
-                raise ValueError("source is required when comparing multiple bundles")
+                raise ValueError("source is required for multiple bundles")
             if source in policies:
                 raise ValueError(f"duplicate check for bundle {source!r}")
             max_gap = check.get("max_gap")
@@ -2441,23 +2451,19 @@ def compare_bundle_main(argv):
         repo = (args.repo or Path.cwd()) if git_mode else None
         revisions = (resolve_commit(repo, args.bundle_ref), resolve_commit(repo, args.after_ref)) if git_mode else None
         bundle_commit = revisions[0] if revisions else None
-        coverage_origin = None
-        if args.bundle_coverage_policy is None:
-            coverage_policies = [shared_coverage_policy] * len(args.bundles)
-        else:
-            coverage_policies, coverage_origin = prepare_bundle_coverage_policies(
-                args.bundle_coverage_policy, args.bundles, repo, bundle_commit,
-            )
-        sources = zip(args.bundles, coverage_policies, strict=True)
+        coverage_policies, coverage_origin = prepare_bundle_coverage_policies(
+            args.bundle_coverage_policy, args.bundles, repo, bundle_commit, shared_policy=shared_coverage_policy,
+        )
         before = None
         include_archived_rules = not (scoped_paths or args.before)
+        replays = [
+            load_bundle_replay(
+                path if git_mode else Path(path), repo=repo, commit=bundle_commit,
+                include_archived_rules=include_archived_rules, coverage_policy=policy,
+            )
+            for path, policy in zip(args.bundles, coverage_policies, strict=True)
+        ]
         if git_mode:
-            replays = [
-                load_committed_bundle_replay(
-                    repo, bundle_commit, path, include_archived_rules=include_archived_rules, coverage_policy=policy,
-                )
-                for path, policy in sources
-            ]
             candidate_paths = args.after_rule_file if scoped_paths else args.rule_file
             after = read_committed_rules(repo, revisions[1], candidate_paths)
             rule_paths = {"after": candidate_paths}
@@ -2465,10 +2471,6 @@ def compare_bundle_main(argv):
                 before = read_committed_rules(repo, bundle_commit, args.before_rule_file)
                 rule_paths = {"before": args.before_rule_file, "after": candidate_paths}
         else:
-            replays = [
-                load_bundle_replay(Path(path), include_archived_rules=include_archived_rules, coverage_policy=policy)
-                for path, policy in sources
-            ]
             after = read_rule_sources(args.after)
             candidate_paths = [str(path) for path in args.after]
             rule_paths = {"after": candidate_paths}
@@ -2607,24 +2609,34 @@ def bundle_main(argv):
     print(f"Wrote {args.output} ({summary['series_count']} series, {summary['checkpoint_count']} checkpoints).")
 
 
-def verify_bundle_main(argv):
-    parser = argparse.ArgumentParser(
-        prog=f"{Path(sys.argv[0]).name} verify-bundle",
-        description="Verify the member inventory and recorded SHA-256 hashes of an incident bundle ZIP.",
-    )
-    parser.add_argument("bundle", type=Path, help="incident ZIP containing a manifest")
-    parser.add_argument("--max-gap", metavar="DURATION", help="check gaps against a positive duration using the bundle's raw capture")
-    add_required_metric_option(parser)
-    parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="report format (default: markdown)")
-    args = parser.parse_args(argv)
-    try:
-        policy = parse_coverage_policy(args.max_gap, args.required_metrics)
-        report = verify_bundle(args.bundle, policy)
-    except (OSError, ValueError, TypeError, RecursionError) as exc:
-        parser.exit(2, f"error: {exc}\n")
-    if args.format == "json":
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    else:
+def verify_bundle_batch(paths, policies, repo, commit):
+    bundles = []
+    summary = {"total": len(paths), "passed": 0, "coverage_failed": 0, "errors": 0}
+    for path, policy in zip(paths, policies, strict=True):
+        try:
+            result = verify_bundle(path, policy, repo=repo, commit=commit)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            bundles.append({"bundle_path": path, "status": "error", "error": str(exc)})
+            summary["errors"] += 1
+            continue
+        result.pop("schema_version")
+        passed = "coverage" not in result or coverage_passed(result["coverage"])
+        status = "passed" if passed else "coverage_failed"
+        result["status"] = status
+        summary[status] += 1
+        bundles.append(result)
+    report = {"schema_version": 1, "passed": summary["passed"] == len(paths), "summary": summary, "bundles": bundles}
+    return report, 2 if summary["errors"] else int(not report["passed"])
+
+
+def print_verification_report(report):
+    if "bundles" in report:
+        print("## Incident bundle verification\n")
+    if "bundle_commit" in report:
+        print(f"Verified at Git commit `{report['bundle_commit']}`.\n")
+    if policy := report.get("policy"):
+        print(f"Coverage policy {markdown_code(policy['path'])} (SHA-256 `{policy['sha256']}`).\n")
+    if "bundles" not in report:
         files = report["verified_files"]
         print(f"Verified SHA-256 for {len(files)} files in bundle {markdown_code(report['bundle_path'])}.\n")
         for name in files:
@@ -2632,7 +2644,67 @@ def verify_bundle_main(argv):
         if "coverage" in report:
             print()
             print_coverage_report(report["coverage"])
-    return int("coverage" in report and not coverage_passed(report["coverage"]))
+        return
+    summary = report["summary"]
+    print(f"{summary['total']} bundles checked. {summary['passed']} passed, "
+          f"{summary['coverage_failed']} failed coverage, {summary['errors']} errors.\n")
+    print("| Bundle | Verified files | Result | Details |\n| --- | ---: | --- | --- |")
+    labels = {"passed": "Passed", "coverage_failed": "Coverage failed", "error": "Error"}
+    for bundle in report["bundles"]:
+        status = bundle["status"]
+        files = len(bundle["verified_files"]) if "verified_files" in bundle else "—"
+        detail = bundle.get("error", "")
+        if status == "coverage_failed":
+            detail = " ".join(coverage_failures(bundle["coverage"]))
+        print(f"| {markdown_code(bundle['bundle_path'])} | {files} | {labels[status]} | "
+              f"{markdown_code(detail) if detail else '—'} |")
+
+
+def verify_bundle_main(argv):
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} verify-bundle",
+        description="Verify the member inventory and SHA-256 hashes of one or more incident bundle ZIPs.",
+    )
+    parser.add_argument("bundles", metavar="bundle", nargs="+", help="incident ZIPs containing manifests")
+    parser.add_argument("--bundle-ref", help="read all bundles and the optional coverage policy from this Git revision")
+    parser.add_argument("--repo", type=Path, help="Git repository for --bundle-ref (default: current directory)")
+    parser.add_argument("--bundle-coverage-policy", type=Path, help="JSON file with sample coverage checks for each bundle")
+    parser.add_argument("--max-gap", metavar="DURATION", help="check gaps against a positive duration in every bundle")
+    add_required_metric_option(parser)
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="report format (default: markdown)")
+    args = parser.parse_args(argv)
+    if args.repo is not None and args.bundle_ref is None:
+        parser.error("--repo requires --bundle-ref")
+    if args.bundle_coverage_policy is not None and (args.max_gap is not None or args.required_metrics is not None):
+        parser.error("--bundle-coverage-policy cannot be combined with --max-gap or --require-metric")
+    try:
+        shared_policy = parse_coverage_policy(args.max_gap, args.required_metrics)
+        repo = args.repo or Path(".")
+        commit = resolve_commit(repo, args.bundle_ref) if args.bundle_ref is not None else None
+        paths = args.bundles
+        identities = paths if commit else [os.path.realpath(path) for path in paths]
+        if len(set(identities)) != len(paths):
+            raise ValueError("each incident bundle must be supplied only once")
+        policies, origin = prepare_bundle_coverage_policies(
+            args.bundle_coverage_policy, paths, repo, commit, shared_policy=shared_policy,
+        )
+        if len(paths) == 1:
+            path = paths[0] if commit else Path(paths[0])
+            report = verify_bundle(path, policies[0], repo=repo, commit=commit)
+            status = int("coverage" in report and not coverage_passed(report["coverage"]))
+        else:
+            report, status = verify_bundle_batch(paths, policies, repo, commit)
+        if commit is not None:
+            report["bundle_commit"] = commit
+        if origin is not None:
+            report["policy"] = origin
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        parser.exit(2, f"error: {exc}\n")
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print_verification_report(report)
+    return status
 
 
 def plan_capture_main(argv):

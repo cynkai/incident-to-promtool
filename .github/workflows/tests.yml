@@ -87,14 +87,18 @@ jobs:
           for file in complete.zip sparse.zip coverage.policy.json candidate.rules.yml; do
             cp -- "$evidence/$file" 'copied inputs/'
           done
-          status=0
           (
             cd 'copied inputs'
+            status=0
             python3 "$GITHUB_WORKSPACE/incident_to_promtool.py" compare-bundle complete.zip sparse.zip \
               --after candidate.rules.yml --bundle-coverage-policy coverage.policy.json --promtool "$PROMTOOL" \
-              --json-report replay.json > replay.md
-          ) || status=$?
-          [[ "$status" -eq 1 ]]
+              --json-report replay.json > replay.md || status=$?
+            [[ "$status" -eq 1 ]]
+            status=0
+            python3 "$GITHUB_WORKSPACE/incident_to_promtool.py" verify-bundle sparse.zip complete.zip \
+              --bundle-coverage-policy coverage.policy.json --format json > verification.json || status=$?
+            [[ "$status" -eq 1 ]]
+          )
 
           python3 - "$evidence" <<'PY'
           import json
@@ -118,6 +122,16 @@ jobs:
               assert samples["required_metrics"] == {"names": ["payment_http_requests_total"], "missing": [], "passed": True}
               series, = samples["series"]
               assert series["max_sample_gap"]["duration_ms"] == gap
+
+          verification = json.loads(Path("copied inputs/verification.json").read_bytes())
+          assert verification["passed"] is False and verification["policy"] == coverage["policy"]
+          assert verification["summary"] == {"total": 2, "passed": 1, "coverage_failed": 1, "errors": 0}
+          for item, check, status in zip(
+              verification["bundles"], reversed(coverage["checks"]), ("coverage_failed", "passed"), strict=True,
+          ):
+              assert (item["bundle_path"], item["status"]) == (check["path"], status)
+              assert item["coverage"] == check["coverage"]
+              assert "incident.matrix.json" in item["verified_files"]
 
           junit = ElementTree.parse(evidence / "review.xml").getroot()
           assert (junit.attrib["tests"], junit.attrib["failures"]) == ("8", "1")
