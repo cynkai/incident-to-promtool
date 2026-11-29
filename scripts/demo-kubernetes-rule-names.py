@@ -22,17 +22,17 @@ def recording(name, metric, expression):
     }
 
 
-def replay_changed_fields(destination, promtool):
-    with (destination / "field-replay.md").open("wb") as markdown:
+def replay_edit(destination, promtool, source, report_name, first_firing_ms, firing_ticks, deadline_status):
+    with (destination / f"{report_name}.md").open("wb") as markdown:
         replay = subprocess.run([
             *CLI, "compare", "payment.test.yml", "--capture-summary", "capture.json", "--rule-format", "kubernetes",
-            "--before", "candidate.yml", "--after", "changed-fields.yml", "--timeline-alertname", "PaymentErrorsHigh",
+            "--before", "candidate.yml", "--after", source, "--timeline-alertname", "PaymentErrorsHigh",
             "--timeline-end", "10m", "--timeline-fire-by", "7m", "--promtool", promtool,
-            "--json-report", "field-replay.json", "--junit-report", "field-replay.xml",
+            "--json-report", f"{report_name}.json", "--junit-report", f"{report_name}.xml",
         ], cwd=destination, stdout=markdown)
     if replay.returncode != 1:
-        raise SystemExit(f"Expected the edited payment rule to miss its deadline, got exit {replay.returncode}.")
-    report = json.loads((destination / "field-replay.json").read_bytes())
+        raise SystemExit(f"Expected {source} to fail the 7m checkpoint, got exit {replay.returncode}.")
+    report = json.loads((destination / f"{report_name}.json").read_bytes())
     checkpoints = report["summary"]
     timeline = report["timeline"]
     group, = timeline["groups"]
@@ -40,9 +40,10 @@ def replay_changed_fields(destination, promtool):
     changes = report["fixtures"][0]["changes"]
     if (checkpoints["before"] != {"matched": 2, "total": 2} or checkpoints["after"] != {"matched": 1, "total": 2}
             or [(c["change"], c["offset_ms"]) for c in changes] != [("newly_failed", 420_000)]
-            or group["before"]["first_firing_offset_ms"] != 330_000 or group["after"]["firing_ticks"] != 0
-            or timeline["end_offset_ms"] != 600_000 or gate["status"] != "missing_after"):
-        raise SystemExit("Expected the reviewed alert to fire at 5m30s and the edited alert to remain quiet through 10m.")
+            or group["before"]["first_firing_offset_ms"] != 330_000 or group["after"]["firing_ticks"] != firing_ticks
+            or group["after"]["first_firing_offset_ms"] != first_firing_ms or timeline["end_offset_ms"] != 600_000
+            or gate["status"] != deadline_status):
+        raise SystemExit(f"Unexpected checkpoint or firing time in {report_name}.json.")
 
 
 def prepare(results, promtool):
@@ -57,11 +58,17 @@ def prepare(results, promtool):
         "expr": 'sum(rate(payment_http_requests_total{code="500"}[2m])) > 2',
         "for": "4m",
     })
+    metadata = deepcopy(after)
+    alert = metadata["spec"]["groups"][0]["rules"][0]
+    alert["labels"]["severity"] = "warning"
+    del alert["annotations"]["summary"]
+    alert["annotations"]["runbook_url"] = "https://example.com/runbooks/payment-errors"
     for filename, resources in (
         ("before.yml", [requests, before, errors]),
         ("candidate.yml", [requests, after, errors]),
         ("without-payment.yml", [requests, errors]),
         ("changed-fields.yml", [requests, changed, errors]),
+        ("changed-metadata.yml", [requests, metadata, errors]),
     ):
         manifest = {"apiVersion": "v1", "kind": "List", "items": resources}
         (destination / filename).write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
@@ -82,12 +89,52 @@ def prepare(results, promtool):
             "--export-passing", "passing-rules.zip", "--include-baseline", "--include-evidence",
             "--json-report", "review.json", "--junit-report", "review.xml",
         ], cwd=destination, stdout=markdown, check=True)
-    replay_changed_fields(destination, promtool)
+    replay_edit(destination, promtool, "changed-fields.yml", "field-replay",
+                first_firing_ms=None, firing_ticks=0, deadline_status="missing_after")
+    replay_edit(destination, promtool, "changed-metadata.yml", "metadata-replay",
+                first_firing_ms=330_000, firing_ticks=10, deadline_status="passed")
+
+
+def verify_diagnostics(directory):
+    missing = json.loads((directory / "current.json").read_bytes())
+    expected = {"kind": "alert", "name": "PaymentErrorsHigh", "reference_count": 1, "current_count": 0}
+    if missing["rule_names"] != {"reference": "candidate", "changes": [expected]}:
+        raise SystemExit("Expected only PaymentErrorsHigh to be missing.")
+    first, shifted, absent = missing["files"]
+    if (first["match"] != "both" or shifted["match"] != "neither" or absent["current_sha256"] is not None
+            or shifted["current_sha256"] != absent["candidate_sha256"]):
+        raise SystemExit("Expected the later recording rule to move from slot three to slot two.")
+
+    identity = {"group": "payment", "kind": "alert", "name": "PaymentErrorsHigh"}
+    expression = 'sum(rate(payment_http_requests_total{code="500"}[2m])) > '
+    expected_changes = {
+        "current-fields.json": [
+            {"field": "expr", "reference_value": expression + "1", "current_value": expression + "2"},
+            {"field": "for", "reference_value": "2m", "current_value": "4m"},
+        ],
+        "current-metadata.json": [
+            {"field": "labels", "key": "severity", "reference_value": "page", "current_value": "warning"},
+            {"field": "annotations", "key": "runbook_url", "reference_value": None,
+             "current_value": "https://example.com/runbooks/payment-errors"},
+            {"field": "annotations", "key": "summary",
+             "reference_value": "Payment service is returning HTTP 500 responses", "current_value": None},
+        ],
+    }
+    for filename, changes in expected_changes.items():
+        report = json.loads((directory / filename).read_bytes())
+        fields = {"reference": "candidate", "changes": [identity | change for change in changes], "unpaired": []}
+        if report["rule_names"] != {"reference": "candidate", "changes": []} or report["rule_fields"] != fields:
+            raise SystemExit(f"Unexpected rule name or field changes in {filename}.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path, help="Kubernetes demo directory containing the incident and both alert manifests")
-    parser.add_argument("--promtool", default="promtool")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--promtool", default="promtool")
+    mode.add_argument("--verify-diagnostics", action="store_true", help="verify the three saved rule-state action reports")
     args = parser.parse_args()
-    prepare(args.results, args.promtool)
+    if args.verify_diagnostics:
+        verify_diagnostics(args.results / "named-rules")
+    else:
+        prepare(args.results, args.promtool)

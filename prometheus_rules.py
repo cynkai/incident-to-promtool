@@ -24,8 +24,29 @@ def utf8_text(value, label):
     return str(value)
 
 
-def iter_rule_definitions(sources, *, dependency_error, review=False, require_group_names=False):
-    """Yield group, kind, name, location and rule mapping from each file's first document."""
+def rule_text_mapping(value, location, field):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{location}: {field} must be a mapping of scalar keys to scalar values")
+    entries = {}
+    for key, item in value.items():
+        # Prometheus skips null keys and decodes null values in string maps as "".
+        if key is None:
+            continue
+        if not isinstance(key, str):
+            raise ValueError(f"{location}: {field} requires scalar keys")
+        key = utf8_text(key, f"{location}: {field} key")
+        if item is None:
+            item = ""
+        if not isinstance(item, str):
+            raise ValueError(f"{location}: {field}[{key!r}] must be a YAML scalar")
+        entries[key] = utf8_text(item, f"{location}: {field}[{key!r}]")
+    return entries
+
+
+def iter_grouped_rules(sources, *, dependency_error, review=False, require_group_names=False, include_group_labels=False):
+    """Yield each rule and its group context from a native rule file's first document."""
     try:
         import yaml
     except ImportError as exc:
@@ -49,10 +70,13 @@ def iter_rule_definitions(sources, *, dependency_error, review=False, require_gr
         for group_index, group in enumerate(groups, start=1):
             group_location = f"{source}, group {group_index}"
             group_name = group.get("name") if isinstance(group, dict) else None
-            if require_group_names:
+            group_labels = None
+            if require_group_names or include_group_labels:
                 if not isinstance(group_name, str) or not group_name:
                     raise ValueError(f"{group_location}: rule group must have a nonempty name")
                 group_name = utf8_text(group_name, f"{group_location}: group name")
+            if include_group_labels:
+                group_labels = rule_text_mapping(group.get("labels"), group_location, "labels")
             rules = group.get("rules", []) if isinstance(group, dict) else None
             if review and isinstance(group, dict) and rules is None:
                 continue
@@ -72,10 +96,19 @@ def iter_rule_definitions(sources, *, dependency_error, review=False, require_gr
                     raise ValueError(f"{rule_location}: {kind} must have a nonempty name")
                 if review:
                     name = utf8_text(name, f"{rule_location}: {kind} name")
-                yield group_name, kind, str(name), rule_location, rule
+                yield group_name, group_labels, kind, str(name), rule_location, rule
+
+
+def iter_rule_definitions(sources, *, dependency_error, review=False, require_group_names=False):
+    """Yield group name, kind, name, location and rule from each file's first document."""
+    definitions = iter_grouped_rules(sources, dependency_error=dependency_error, review=review,
+                                     require_group_names=require_group_names)
+    for group, _, kind, name, location, rule in definitions:
+        yield group, kind, name, location, rule
 
 
 def iter_native_rules(sources, *, dependency_error, review=False):
     """Yield kind, name, location and expression for every rule in the first document of each file."""
-    for _, kind, name, location, rule in iter_rule_definitions(sources, dependency_error=dependency_error, review=review):
+    definitions = iter_rule_definitions(sources, dependency_error=dependency_error, review=review)
+    for _, kind, name, location, rule in definitions:
         yield kind, name, location, rule.get("expr")

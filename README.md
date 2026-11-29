@@ -186,7 +186,19 @@ incident-to-promtool export-candidate passing-rules.zip --check-current \
   --expect candidate --compare-rule-fields candidate
 ```
 
-Use `compare-rule-fields: candidate` in the GitHub Action, or choose `baseline` to inspect changes since the original replay. This option also works with native files and the `review` extra. It compares the YAML text of `expr` for alerting and recording rules, plus `for` and `keep_firing_for` for alerts. Each rule is matched across files by its group, kind and name. If that identity is missing or repeated on either side, the report lists both counts. Use `--format json` for the full values in `rule_fields.changes` and the identities in `rule_fields.unpaired`. The file hashes and `--expect` still determine the exit code.
+Use `compare-rule-fields: candidate` in the GitHub Action, or choose `baseline` to inspect changes since the original replay. This option also works with native files and the `review` extra. It compares expressions and configured labels for alerting and recording rules, plus `for`, `keep_firing_for` and annotations for alerts. Each rule is matched across files by its group, kind and name. If that identity is missing or repeated on either side, the report lists both counts. Use `--format json` for the full values in `rule_fields.changes` and the identities in `rule_fields.unpaired`. The file hashes and `--expect` still determine the exit code.
+
+### Check the labels and annotations of a firing alert
+
+In `changed-metadata.yml`, the payment alert still fires at **5m30s** and meets its **7m** deadline. At 7m the incident test expects `severity="page"` and a summary. The edited rule emits `severity="warning"` and a runbook URL. The timing check passes, but only one of the two alert checkpoints passes. [See the three changed keys](demo/kubernetes/changed-rule-metadata.md)
+
+```sh
+incident-to-promtool export-candidate passing-rules.zip --check-current \
+  --rule-format kubernetes --against changed-metadata.yml \
+  --expect candidate --compare-rule-fields candidate
+```
+
+Run this in the same `named-rules/` directory. Each label or annotation change includes its exact `key`, `reference_value` and `current_value` in JSON. A missing key appears as `null`, and a configured empty value appears as `""`. In a Kubernetes manifest these settings live under `spec.groups`. A rule inherits group labels and overrides them by key. Templates appear as configured. The demo's `metadata-replay.md` shows the labels and annotations observed during replay.
 
 ### Verify a rendered PrometheusRule
 
@@ -1027,6 +1039,8 @@ python3 incident_to_promtool.py compare demo/generated/kubernetes.test.yml \
 여러 룰 중 어떤 경보가 빠졌는지 확인하려면 `--compare-rule-names candidate`를 추가하세요. 이름별 개수를 모든 파일과 그룹에 걸쳐 합산하므로, 중간 경보가 삭제돼 뒤쪽 룰의 위치가 바뀌어도 남아 있는 룰을 구분할 수 있습니다. JSON의 `rule_names.changes`에는 이름, 종류, 보관된 개수와 현재 개수가 기록됩니다. [결제 경보 하나가 빠진 예제](demo/kubernetes/missing-alert-name.md)
 
 같은 이름의 룰에서 무엇이 바뀌었는지는 `--compare-rule-fields candidate`로 확인하세요. 그룹·종류·이름이 양쪽에서 하나씩 일치하면 PromQL 표현식과 경보 대기 시간의 이전 값과 현재 값을 표시합니다. 이 조합이 중복되거나 한쪽에 없으면 양쪽 개수를 표시합니다. [결제 경보의 임계값과 대기 시간이 바뀐 예제](demo/kubernetes/changed-rule-fields.md)
+
+같은 검사로 라벨과 경보 주석의 변경도 키별로 볼 수 있습니다. 예제에서 두 룰 모두 5분 30초에 발화하지만, 수정된 룰은 `severity="warning"`과 런북 URL을 내보내 7분 시점의 기대값과 달랐습니다. 그룹 라벨과 룰 라벨에 같은 키가 있으면 룰에 지정된 값을 비교합니다. [경보 등급과 대응 안내가 바뀐 예제](demo/kubernetes/changed-rule-metadata.md)
 
 평가는 매니페스트에 선언된 Prometheus 룰을 기준으로 합니다. Operator가 Prometheus에서 무시하는 Thanos Ruler 전용 `partial_response_strategy`는 내보낼 때 제외합니다. Operator admission 단계의 변경과 `enforcedNamespaceLabel` 적용은 범위 밖입니다. [Prometheus Operator API 문서](https://prometheus-operator.dev/docs/api-reference/api/)
 

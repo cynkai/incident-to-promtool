@@ -63,6 +63,11 @@ def rule_name_counts(inventory):
     return lines
 
 
+def printable_json_string(value):
+    literal = json.dumps(value, ensure_ascii=False)
+    return literal if literal.isprintable() else json.dumps(value, ensure_ascii=True)
+
+
 def field_value(value):
     if value is None:
         return "Absent"
@@ -70,10 +75,7 @@ def field_value(value):
         return "Empty string"
     # Show line breaks and surrounding whitespace explicitly, keeping each value in one table cell.
     if not value.isprintable() or value != value.strip():
-        literal = json.dumps(value, ensure_ascii=False)
-        if not literal.isprintable():
-            literal = json.dumps(value, ensure_ascii=True)
-        return "JSON " + code(literal)
+        return "JSON " + code(printable_json_string(value))
     return code(value)
 
 
@@ -85,8 +87,9 @@ def rule_field_changes(fields):
     lines = [
         "### Rule fields", "",
         f"Compared with the archived {code(fields['reference'])}. A unique match has one rule on each side "
-        "with the same group, type and name. Compared fields are `expr` for all rules and "
-        "`for` and `keep_firing_for` for alerts.", "",
+        "with the same group, type and name. Compared fields include `expr` and `labels` for all rules, "
+        "plus `for`, `keep_firing_for` and `annotations` for alerts. Rules inherit their group's configured "
+        "labels. A rule label overrides the group value for the same key.", "",
     ]
     if fields["changes"]:
         lines.extend(["| Group | Rule type | Name | Field | Archived value | Current value |",
@@ -94,7 +97,10 @@ def rule_field_changes(fields):
         for row in fields["changes"]:
             before = field_value(row["reference_value"])
             after = field_value(row["current_value"])
-            lines.append(f"{rule_identity_cells(row)} {code(row['field'])} | {before} | {after} |")
+            field = row["field"]
+            if "key" in row:
+                field = f"{field}[{printable_json_string(row['key'])}]"
+            lines.append(f"{rule_identity_cells(row)} {code(field)} | {before} | {after} |")
     else:
         lines.append("No field changes were recorded for uniquely matched rules.")
     if fields["unpaired"]:
