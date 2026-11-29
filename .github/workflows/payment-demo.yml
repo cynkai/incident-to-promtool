@@ -1,5 +1,10 @@
 name: Payment replay demo
-run-name: ${{ inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)' || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline') || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario) || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
+run-name: >-
+  ${{ inputs.scenario == 'kubernetes' && 'Check a redeployed Kubernetes payment alert'
+  || inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)'
+  || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline')
+  || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario)
+  || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
 
 on:
   workflow_dispatch:
@@ -15,6 +20,7 @@ on:
           - flapping
           - sweep
           - holdout
+          - kubernetes
       candidate_for:
         description: 'Firing scenario only. How long the condition must hold. Try 2m or 6m.'
         required: true
@@ -356,4 +362,112 @@ jobs:
         with:
           name: payment-queue-${{ inputs.scenario }}
           path: ${{ runner.temp }}/queue-replay
+          if-no-files-found: error
+
+  kubernetes:
+    name: Test and check the payment PrometheusRule
+    if: ${{ inputs.scenario == 'kubernetes' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install promtool and the Kubernetes YAML parser
+        run: |
+          bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
+          python3 -m venv "$RUNNER_TEMP/kubernetes-venv"
+          "$RUNNER_TEMP/kubernetes-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
+          echo "$RUNNER_TEMP/kubernetes-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Replay the payment incident and prepare the two deployments
+        shell: bash
+        run: |
+          mkdir kubernetes-review
+          cp demo/demo.json demo/incident.matrix.json demo/kubernetes/{before,after}.yml kubernetes-review/
+          cd kubernetes-review
+          python="$RUNNER_TEMP/kubernetes-venv/bin/python"
+          cli=("$python" "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          "${cli[@]}" export-rules after.yml --output-dir native-candidate
+          "${cli[@]}" demo.json --matrix incident.matrix.json --rule-file native-candidate/rules-1.yml \
+            --output payment.test.yml --summary-format json > capture.json
+          "${cli[@]}" compare-candidates payment.test.yml --capture-summary capture.json --rule-format kubernetes \
+            --before before.yml --candidate 'PaymentErrorsHigh 2m' after.yml --timeline-alertname PaymentErrorsHigh \
+            --timeline-end 10m --timeline-fire-by 7m --promtool "$RUNNER_TEMP/promtool" --export-passing passing-rules.zip \
+            --include-baseline --include-evidence --json-report candidates.json --junit-report candidates.xml > candidates.md
+          cat candidates.md >> "$GITHUB_STEP_SUMMARY"
+
+          "$python" - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          rule = yaml.safe_load(Path("after.yml").read_bytes())
+          rule["metadata"]["resourceVersion"] = "42"
+          config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "payment-settings"}}
+          deployment = {"apiVersion": "v1", "kind": "List", "items": [config, rule]}
+          Path("redeployed.yml").write_text(yaml.safe_dump(deployment, sort_keys=False), encoding="utf-8")
+          rule["spec"]["groups"][0]["rules"][0]["for"] = "4m"
+          Path("edited.yml").write_text(yaml.safe_dump(deployment, sort_keys=False), encoding="utf-8")
+          PY
+
+      - name: Check the metadata-only redeployment
+        id: redeploy
+        uses: ./check-current
+        with:
+          archive: kubernetes-review/passing-rules.zip
+          rules: kubernetes-review/redeployed.yml
+          rule-format: kubernetes
+          expect: candidate
+
+      - name: Detect an edited alert in the rendered list
+        id: edit
+        continue-on-error: true
+        uses: ./check-current
+        with:
+          archive: kubernetes-review/passing-rules.zip
+          rules: kubernetes-review/edited.yml
+          rule-format: kubernetes
+          expect: candidate
+
+      - name: Verify the two action results and the native rule patch
+        env:
+          REDEPLOY: ${{ steps.redeploy.outcome }}/${{ steps.redeploy.outputs.status }}/${{ steps.redeploy.outputs.passed }}
+          EDIT: ${{ steps.edit.outcome }}/${{ steps.edit.outputs.status }}/${{ steps.edit.outputs.passed }}
+          CANDIDATE_REPORT: ${{ steps.redeploy.outputs.report-path }}
+          DRIFTED_REPORT: ${{ steps.edit.outputs.report-path }}
+        shell: bash
+        run: |
+          if [[ "$REDEPLOY" != success/candidate/true || "$EDIT" != failure/drifted/false ]]; then
+            echo "Unexpected Kubernetes rule checks. Redeployment $REDEPLOY, edited alert $EDIT." >&2
+            exit 1
+          fi
+          results=kubernetes-review
+          cp "$CANDIDATE_REPORT" "$results/current-candidate.json"
+          cp "$DRIFTED_REPORT" "$results/current-drifted.json"
+          cli=("$RUNNER_TEMP/kubernetes-venv/bin/python" "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          state=("${cli[@]}" export-candidate "$results/passing-rules.zip" --check-current --rule-format kubernetes --expect candidate)
+          "${state[@]}" --against "$results/redeployed.yml" > "$results/current-candidate.md"
+          status=0
+          "${state[@]}" --against "$results/edited.yml" > "$results/current-drifted.md" || status=$?
+          if (( status != 1 )); then exit 1; fi
+          cmp "$results/current-drifted.md" demo/kubernetes/current-rules-drift.md
+
+          cd "$results"
+          "${cli[@]}" export-rules edited.yml --output-dir native-edited
+          diff=("${cli[@]}" export-candidate passing-rules.zip --diff)
+          "${diff[@]}" --rule-format kubernetes --against edited.yml > edited-to-candidate.patch
+          "${diff[@]}" --against native-edited/rules-1.yml | cmp - edited-to-candidate.patch
+          check="$RUNNER_TEMP/kubernetes-patch"
+          mkdir "$check"
+          cp native-edited/rules-1.yml "$check/"
+          git -C "$check" apply --check "$PWD/edited-to-candidate.patch"
+          git -C "$check" apply "$PWD/edited-to-candidate.patch"
+          cmp "$check/rules-1.yml" native-candidate/rules-1.yml
+          echo 'Applying `edited-to-candidate.patch` to the exported native rule restores the tested two-minute firing delay.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the Kubernetes manifests, native rules and replay reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payment-kubernetes-review
+          path: kubernetes-review/
           if-no-files-found: error

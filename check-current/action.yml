@@ -1,12 +1,15 @@
 name: Check current alert rules
-description: Compare local native Prometheus rule files with a recorded baseline and passing candidate.
+description: Compare local Prometheus rules or Kubernetes PrometheusRule manifests with a recorded baseline and passing candidate.
 inputs:
   archive:
     description: Path to a passing-rules ZIP containing the tested baseline.
     required: true
   rules:
-    description: Paths to the current native rule files, one per line in replay order.
+    description: Paths to the current rule files or manifests, one per line in replay order.
     required: true
+  rule-format:
+    description: Input format, prometheus for native rule files or kubernetes for PrometheusRule manifests.
+    default: prometheus
   candidate:
     description: Exact passing candidate name. Optional when the archive has a single passing candidate.
     required: false
@@ -33,6 +36,7 @@ runs:
         INCIDENT_ACTION_PATH: ${{ github.action_path }}
         INCIDENT_ARCHIVE: ${{ inputs.archive }}
         INCIDENT_RULES: ${{ inputs.rules }}
+        INCIDENT_RULE_FORMAT: ${{ inputs.rule-format }}
         INCIDENT_CANDIDATE: ${{ inputs.candidate }}
         INCIDENT_EXPECT: ${{ inputs.expect }}
       run: python3 -I "$INCIDENT_ACTION_PATH/run.py"
