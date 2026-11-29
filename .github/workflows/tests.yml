@@ -778,7 +778,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          repo-path: ${{ runner.temp }}/composite-repo
+          repo-path: verification-checkout
           bundle: incidents/payment baseline.zip
           before-rule-files: |
             rules/bundle baseline fixed.yml
@@ -998,6 +998,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
+          annotations: 'false'
           repo-path: ${{ runner.temp }}/composite-repo
           bundle: incidents/payment baseline.zip
           rule-files: |

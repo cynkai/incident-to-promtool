@@ -1,6 +1,7 @@
-"""Publish the comparison step summary and its validated Action output values."""
+"""Publish the comparison step summary, Action outputs, and failed checks."""
 
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -8,6 +9,7 @@ import sys
 SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent)]
 from incident_to_promtool import as_duration, coverage_failures, markdown_code, markdown_text, timeline_passed
+from replay_annotations import emit_replay_annotations
 from step_summary import append_step_summary, excerpt, fit_summary
 
 
@@ -84,12 +86,22 @@ def compact_summary(report, timing, coverage, budget):
 
 
 def main():
-    markdown, machine, destination, timeline_mode, coverage_enabled = sys.argv[1:]
+    markdown, machine, junit, timeline_mode, coverage_enabled, annotations = sys.argv[1:]
     with open(machine, encoding="utf-8") as source:
         report = json.load(source)
     count, timing, coverage = action_values(report, timeline_mode, coverage_enabled == "1")
-    append_step_summary(Path(destination), Path(markdown), lambda budget: compact_summary(report, timing, coverage, budget))
-    print(count, "-" if timing is None else str(timing).lower(), "-" if coverage is None else str(coverage).lower())
+    append_step_summary(
+        Path(os.environ["GITHUB_STEP_SUMMARY"]), Path(markdown), lambda budget: compact_summary(report, timing, coverage, budget),
+    )
+    if annotations == "true" and (not report["gate"]["passed"] or timing is False or coverage is False):
+        emit_replay_annotations(report, Path.cwd(), Path(os.environ.get("GITHUB_WORKSPACE") or "."))
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+        print(f"report-path={markdown}", f"json-report-path={machine}", f"junit-report-path={junit}",
+              f"newly-failed={count}", sep="\n", file=outputs)
+        if timing is not None:
+            print(f"timeline-passed={str(timing).lower()}", file=outputs)
+        if coverage is not None:
+            print(f"bundle-coverage-passed={str(coverage).lower()}", file=outputs)
 
 
 if __name__ == "__main__":

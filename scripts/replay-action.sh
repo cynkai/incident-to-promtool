@@ -217,6 +217,16 @@ case "$gate" in
         ;;
 esac
 
+annotations=${INCIDENT_ANNOTATIONS-true}
+if [[ "$annotations" =~ ^[[:space:]]*[Tt][Rr][Uu][Ee][[:space:]]*$ ]]; then
+    annotations=true
+elif [[ "$annotations" =~ ^[[:space:]]*[Ff][Aa][Ll][Ss][Ee][[:space:]]*$ ]]; then
+    annotations=false
+else
+    printf 'annotations must be true or false.\n' >&2
+    exit 2
+fi
+
 runner_temp=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 work_dir=$(mktemp -d "$runner_temp/incident-promtool.XXXXXXXX")
 trap 'rm -rf -- "$work_dir"' EXIT
@@ -258,19 +268,8 @@ printf '::%s::\n' "$command_token"
 
 if [[ "$status" -le 1 ]]; then
     if [[ -s "$report" && -s "$json_report" && -s "$junit_report" ]] &&
-        report_values=$("$python" -I "$INCIDENT_ACTION_PATH/scripts/replay_summary.py" \
-            "$report" "$json_report" "$GITHUB_STEP_SUMMARY" "$timeline_mode" "$bundle_coverage_enabled"); then
-        IFS=' ' read -r newly_failed timeline_passed bundle_coverage_passed <<< "$report_values"
-        {
-            printf 'report-path=%s\njson-report-path=%s\njunit-report-path=%s\nnewly-failed=%s\n' \
-                "$report" "$json_report" "$junit_report" "$newly_failed"
-            if [[ "$timeline_passed" != '-' ]]; then
-                printf 'timeline-passed=%s\n' "$timeline_passed"
-            fi
-            if [[ "$bundle_coverage_passed" != '-' ]]; then
-                printf 'bundle-coverage-passed=%s\n' "$bundle_coverage_passed"
-            fi
-        } >> "$GITHUB_OUTPUT"
+        "$python" -I "$INCIDENT_ACTION_PATH/scripts/replay_summary.py" \
+            "$report" "$json_report" "$junit_report" "$timeline_mode" "$bundle_coverage_enabled" "$annotations"; then
         exit "$status"
     fi
     printf 'Could not read complete Markdown, JSON, and JUnit XML comparison reports.\n' >&2

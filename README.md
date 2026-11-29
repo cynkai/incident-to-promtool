@@ -18,6 +18,8 @@ Run `bash scripts/demo.sh --timing` for the same offline payment replay with a s
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
+When a rule change fails replay, GitHub Checks shows the alert, the failed checkpoint or timing limit, and the incident fixture or ZIP that reproduced it. Sample coverage failures show the gap or missing metric. [Pull request checks](#github-actions에서-pr-검사)
+
 Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
 
 Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a directory. Add `--changed-since REF` to check bundles added or changed since a baseline commit. For large batches, the GitHub Action shows failures first in the step summary and provides the full report through `report-path`. [Directory verification](#git-디렉터리에서-번들-찾기) · [PR workflow](#pr에서-새-번들-검증)
@@ -323,11 +325,14 @@ with:
 | `fixture-ref` | `fixture` 또는 `fixtures`에서 사용합니다. 기본은 작업 트리이며, PR 기준 커밋의 테스트를 쓰려면 `with`에 `fixture-ref: 'HEAD^1'`을 지정합니다. |
 | `capture-summaries` | `fixture` 또는 `fixtures`에서 사용합니다. v1 캡처 요약 경로를 테스트 파일과 같은 순서로 한 줄에 하나씩 지정합니다. `fixture-ref`를 쓰면 같은 커밋의 저장소 루트 기준 경로를 사용합니다. |
 | `gate` | `strict`. 새로 실패한 검사만 단계 실패로 처리하려면 `with`에 `gate: regressions`를 지정합니다. |
+| `annotations` | 기본값 `'true'`. GitHub Checks에 표시하는 오류 주석을 끄려면 `'false'`로 지정합니다. |
 | `promtool-path` | 생략하면 Linux x64에서 고정된 Promtool 3.11.0을 설치합니다. 기존 실행 파일은 작업 디렉터리 기준 경로나 `PATH`에 있는 명령으로 지정합니다. |
 
 `kubernetes` 모드는 PyYAML 6.0.3을 격리된 가상 환경에 설치합니다. 완료된 비교는 실행 요약을 남기며 `steps.compare.outputs.report-path`로 Markdown 경로, `steps.compare.outputs.json-report-path`로 JSON 경로, `steps.compare.outputs.junit-report-path`로 JUnit XML 경로, `steps.compare.outputs.newly-failed`로 새로 실패한 검사 건수(문자열)를 제공합니다. 게이트를 통과하지 못해도 이 출력들은 제공됩니다. 입력이나 실행 오류는 단계 로그에만 표시됩니다.
 
 비교 리포트가 단계 요약의 남은 공간을 넘으면 변경 전후의 체크포인트 일치 건수와 실행한 게이트의 판정을 요약합니다. 자세한 진단은 `report-path`의 전체 Markdown에서 확인할 수 있습니다.
+
+GitHub Checks의 오류 주석은 어떤 장애로 실패를 재현했는지 보여줍니다. 예를 들어 결제 경보가 다시 울리지 않으면 해당 테스트 파일이나 ZIP의 주석에 `PaymentErrorsHigh`, 테스트 그룹, 검사 시점과 promtool의 기대값·관측값이 표시됩니다. 발화 시간 검사는 허용 시간과 관측 결과를, 표본 검사는 공백 구간이나 누락된 메트릭을 표시합니다. 한 단계에 최대 10개를 표시하며, 여러 종류의 검사가 실패하면 각 종류의 실패를 먼저 하나씩 보여줍니다. `gate: regressions`에서는 새로 실패한 체크포인트만 주석 대상입니다.
 
 게이트가 실패한 경우에도 후속 단계에서 JSON을 읽으려면 해당 단계에 `if: ${{ always() && steps.compare.outputs.json-report-path != '' }}`를 지정합니다. JUnit XML에는 같은 조건에서 `junit-report-path`를 사용합니다.
 
