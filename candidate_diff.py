@@ -30,7 +30,7 @@ def current_snapshots(paths, read):
 def current_manifest_rules(paths):
     from kubernetes_rules import iter_manifest_rules
 
-    return iter_manifest_rules(current_snapshots(paths, lambda source: source.read()))
+    return iter_manifest_rules(current_snapshots(paths, lambda source: source.read()), current_inventory=True)
 
 
 def current_rules(paths):

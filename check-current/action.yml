@@ -8,7 +8,7 @@ inputs:
     description: Paths to the current rule files or manifests, one per line in replay order.
     required: true
   rule-format:
-    description: Input format, prometheus for native rule files or kubernetes for PrometheusRule manifests.
+    description: Input format, prometheus for native rules or kubernetes for rendered resources. A render containing only unrelated resources is checked as an empty rule set.
     default: prometheus
   candidate:
     description: Exact passing candidate name. Optional when the archive has a single passing candidate.

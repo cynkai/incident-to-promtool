@@ -75,4 +75,8 @@ def check_current_rules(archive_path, name, current_paths, expectation="either",
     }
     if rule_format == "kubernetes":
         report["rule_format"] = rule_format
+        populated = {row["path"] for row in files if row["path"] is not None}
+        without_rules = [path for path in dict.fromkeys(map(str, paths)) if path not in populated]
+        if without_rules:
+            report["manifests_without_rules"] = without_rules
     return report
