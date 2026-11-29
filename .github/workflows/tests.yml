@@ -204,11 +204,22 @@ jobs:
           (
             cd "$smoke"
             unset PYTHONPATH
-            routing=("$smoke/routing-venv/bin/incident-to-promtool" check-routing "$GITHUB_WORKSPACE/demo/alertmanager.webhook.json"
-                     --config "$GITHUB_WORKSPACE/demo/payment-routing.yml" --amtool "$RUNNER_TEMP/amtool" --format json)
+            routing_cli="$smoke/routing-venv/bin/incident-to-promtool"
+            webhook="$GITHUB_WORKSPACE/demo/alertmanager.webhook.json"
+            original="$GITHUB_WORKSPACE/demo/payment-routing.yml"
+            with_audit="$GITHUB_WORKSPACE/demo/payment-routing-audit.yml"
+            routing=("$routing_cli" check-routing "$webhook" --config "$original" --amtool "$RUNNER_TEMP/amtool" --format json)
             "${routing[@]}" --expect-receiver payments-oncall > routing-pass.json
             status=0
             "${routing[@]}" --expect-receiver payments-triage > routing-fail.json || status=$?
+            test "$status" -eq 1
+            compare=("$routing_cli" compare-routing "$webhook" --amtool "$RUNNER_TEMP/amtool" --format json)
+            status=0
+            "${compare[@]}" --before "$original" --after "$with_audit" > audit-strict.json || status=$?
+            test "$status" -eq 1
+            "${compare[@]}" --before "$original" --after "$with_audit" --fail-on removal > audit-added.json
+            status=0
+            "${compare[@]}" --before "$with_audit" --after "$original" --fail-on removal > audit-removed.json || status=$?
             test "$status" -eq 1
             "$smoke/routing-venv/bin/python" -I - <<'PY'
           import json
@@ -220,6 +231,21 @@ jobs:
               alert, = report["alerts"]
               assert report["expected_receivers"] == [expected] and report["passed"] is passed
               assert alert["receivers"] == ["payments-oncall"] and alert["passed"] is passed
+
+          oncall = ["payments-oncall"]
+          with_audit = ["payments-audit", "payments-oncall"]
+          for path, gate, before, after, passed in (("audit-strict.json", "any-change", oncall, with_audit, False),
+                                                    ("audit-added.json", "removal", oncall, with_audit, True),
+                                                    ("audit-removed.json", "removal", with_audit, oncall, False)):
+              report = json.loads(Path(path).read_bytes())
+              webhook, = report["webhooks"]
+              alert, = webhook["alerts"]
+              removed = sorted(set(before) - set(after))
+              assert report["fail_on"] == gate
+              assert report["summary"] == {"alerts": 1, "changed": 1, "removed_from": int(bool(removed))}
+              assert report["passed"] is passed and alert["passed"] is passed and alert["changed"] is True
+              assert (alert["before_receivers"], alert["after_receivers"]) == (before, after)
+              assert alert["added_receivers"] == sorted(set(after) - set(before)) and alert["removed_receivers"] == removed
           PY
           )
           python3 -m venv "$smoke/venv"

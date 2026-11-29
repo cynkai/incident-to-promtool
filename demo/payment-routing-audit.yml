@@ -1,0 +1,16 @@
+route:
+  receiver: payments-triage
+  routes:
+    - receiver: payments-audit
+      matchers:
+        - 'alertname="PaymentErrorsHigh"'
+        - 'severity="page"'
+      continue: true
+    - receiver: payments-oncall
+      matchers:
+        - 'alertname="PaymentErrorsHigh"'
+        - 'severity="page"'
+receivers:
+  - name: payments-triage
+  - name: payments-oncall
+  - name: payments-audit

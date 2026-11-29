@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 from candidate_review_report import code
 from fixture_inputs import open_regular_input, reject_constant, unique_object
+from incident_to_promtool import read_committed_file, resolve_commit
 
 
 def read_input(path):
@@ -40,9 +42,11 @@ def receiver_name(value, label):
     return name
 
 
-def webhook_labels(path):
+def webhook_labels(path, contents=None):
     try:
-        payload = json.loads(read_input(path), object_pairs_hook=unique_object, parse_constant=reject_constant)
+        if contents is None:
+            contents = read_input(path)
+        payload = json.loads(contents, object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"could not read Alertmanager webhook {path}: {exc}") from exc
     if not isinstance(payload, dict) or payload.get("version", "4") != "4":
@@ -122,15 +126,10 @@ def route_receivers(command, env, labels, declared, location):
     return sorted(receivers)
 
 
-def check_routing(webhook, config_path, expected, amtool):
-    expected = sorted({receiver_name(value, "--expect-receiver") for value in expected})
-    alerts = webhook_labels(webhook)
-    config = read_input(config_path)
-    declared = declared_receivers(config, config_path)
+def evaluate_routes(config_path, config, declared, samples, amtool):
     executable = shutil.which(amtool)
     if not executable:
         raise ValueError(f"amtool executable not found: {amtool}. Install the Alertmanager tools or use --amtool PATH.")
-    rows = []
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         snapshot = root / "alertmanager.yml"
@@ -139,26 +138,167 @@ def check_routing(webhook, config_path, expected, amtool):
         command = [executable, "--no-version-check", "--no-verbose", "--enable-feature=", "--output=simple",
                    "--timeout=30s", "config", "routes", "test", f"--config.file={snapshot}",
                    "--no-tree", "--verify.receivers="]
-        for index, labels in enumerate(alerts, 1):
-            receivers = route_receivers(command, env, labels, declared, f"{config_path}, alert {index}")
-            rows.append({"index": index, "labels": labels, "receivers": receivers, "passed": receivers == expected})
+        for labels, location in samples:
+            yield route_receivers(command, env, labels, declared, f"{config_path}, {location}")
+
+
+def check_routing(webhook, config_path, expected, amtool):
+    expected = sorted({receiver_name(value, "--expect-receiver") for value in expected})
+    alerts = webhook_labels(webhook)
+    config = read_input(config_path)
+    declared = declared_receivers(config, config_path)
+    samples = ((labels, f"alert {index}") for index, labels in enumerate(alerts, 1))
+    results = evaluate_routes(config_path, config, declared, samples, amtool)
+    rows = [{"index": index, "labels": labels, "receivers": receivers, "passed": receivers == expected}
+            for index, (labels, receivers) in enumerate(zip(alerts, results, strict=True), 1)]
     return {"schema_version": 1, "passed": all(row["passed"] for row in rows),
             "expected_receivers": expected, "alerts": rows}
 
 
-def routing_markdown(report):
-    def names(receivers):
-        return ", ".join(code(literal(name)) for name in receivers)
+def receiver_names(receivers):
+    return ", ".join(code(literal(name)) for name in receivers) or "—"
 
+
+def routing_markdown(report):
     alerts = report["alerts"]
     count = sum(row["passed"] for row in alerts)
     lines = ["## Alertmanager routing", "", f"{count}/{len(alerts)} alerts matched the expected receiver set.",
-             "", "Expected receivers are " + names(report["expected_receivers"]) + ".", "",
+             "", "Expected receivers are " + receiver_names(report["expected_receivers"]) + ".", "",
              "| Alert | Labels | Matched receivers | Result |", "| --- | --- | --- | --- |"]
     for row in alerts:
         result = "Pass" if row["passed"] else "Fail"
-        lines.append(f"| {row['index']} | {code(literal(row['labels']))} | {names(row['receivers'])} | {result} |")
+        lines.append(f"| {row['index']} | {code(literal(row['labels']))} | {receiver_names(row['receivers'])} | {result} |")
     return "\n".join(lines)
+
+
+def routing_sources(sources, repo, kind, parse):
+    """Read each distinct source once, preserving each input's original path label."""
+    by_path = {}
+    for path, commit in sources:
+        path = str(path)
+        key = (path, commit)
+        if key not in by_path:
+            contents = read_input(path) if commit is None else read_committed_file(repo, commit, path, kind)
+            by_path[key] = hashlib.sha256(contents).hexdigest(), parse(path, contents)
+        digest, data = by_path[key]
+        info = {"path": path, "sha256": digest}
+        if commit is not None:
+            info["commit"] = commit
+        yield info, data
+
+
+def config_snapshot(path, contents):
+    return contents, declared_receivers(contents, path)
+
+
+def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", before_ref=None, after_ref=None, webhook_ref=None):
+    if fail_on not in ("any-change", "removal"):
+        raise ValueError("fail_on must be any-change or removal")
+    commits = {ref: resolve_commit(repo, ref) for ref in dict.fromkeys((before_ref, after_ref, webhook_ref)) if ref is not None}
+    configs = [(before, commits.get(before_ref)), (after, commits.get(after_ref))]
+    before_source, after_source = routing_sources(configs, repo, "Alertmanager config", config_snapshot)
+    before_info, (before_config, before_names) = before_source
+    after_info, (after_config, after_names) = after_source
+    files = ((path, commits.get(webhook_ref)) for path in webhooks)
+    captures = list(routing_sources(files, repo, "Alertmanager webhook", webhook_labels))
+    if not captures:
+        raise ValueError("supply at least one Alertmanager webhook")
+
+    # Keep the first example of each label set for amtool and retain every original row for the report.
+    samples = {}
+    for source, alerts in captures:
+        for index, labels in enumerate(alerts, 1):
+            samples.setdefault(tuple(labels.items()), (labels, f"{source['path']}, alert {index}"))
+
+    def evaluate(info, config, declared):
+        receivers = evaluate_routes(info["path"], config, declared, samples.values(), amtool)
+        return dict(zip(samples, receivers, strict=True))
+
+    previous = evaluate(before_info, before_config, before_names)
+    proposed = previous if before_config == after_config else evaluate(after_info, after_config, after_names)
+    summary = {"alerts": 0, "changed": 0, "removed_from": 0}
+    results = []
+    for source, alerts in captures:
+        rows = []
+        for index, labels in enumerate(alerts, 1):
+            key = tuple(labels.items())
+            old, new = previous[key], proposed[key]
+            added, removed = sorted(set(new).difference(old)), sorted(set(old).difference(new))
+            changed = old != new
+            rows.append({"index": index, "labels": labels, "before_receivers": old, "after_receivers": new,
+                         "added_receivers": added, "removed_receivers": removed, "changed": changed,
+                         "passed": not (changed if fail_on == "any-change" else removed)})
+            summary["changed"] += changed
+            summary["removed_from"] += bool(removed)
+        summary["alerts"] += len(rows)
+        results.append({**source, "alerts": rows})
+    return {"schema_version": 1, "fail_on": fail_on,
+            "passed": summary["changed" if fail_on == "any-change" else "removed_from"] == 0,
+            "before": before_info, "after": after_info, "summary": summary, "webhooks": results}
+
+
+def comparison_markdown(report):
+    def source_label(source):
+        label = code(source["path"])
+        return label + " at " + code(source["commit"]) if "commit" in source else label
+
+    summary = report["summary"]
+    verdict = "Passed" if report["passed"] else "Failed"
+    noun = "alert" if summary["alerts"] == 1 else "alerts"
+    lines = ["## Alertmanager routing comparison", "",
+             f"**{verdict}** under the {code(report['fail_on'])} gate. "
+             f"{summary['changed']} of {summary['alerts']} {noun} changed receivers. "
+             f"{summary['removed_from']} lost at least one receiver.", "",
+             "| Config | Source | SHA-256 |", "| --- | --- | --- |"]
+    for side in ("before", "after"):
+        source = report[side]
+        lines.append(f"| {side.title()} | {source_label(source)} | {code(source['sha256'])} |")
+    for source in report["webhooks"]:
+        lines.extend(["", f"### {source_label(source)}", "", f"SHA-256 {code(source['sha256'])}", "",
+                      "| Alert | Labels | Before | After | Added | Removed | Gate |",
+                      "| --- | --- | --- | --- | --- | --- | --- |"])
+        for row in source["alerts"]:
+            cells = [str(row["index"]), code(literal(row["labels"]))]
+            cells.extend(receiver_names(row[field]) for field in
+                         ("before_receivers", "after_receivers", "added_receivers", "removed_receivers"))
+            cells.append("Pass" if row["passed"] else "Fail")
+            lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def add_routing_options(parser):
+    parser.add_argument("--amtool", default=os.environ.get("AMTOOL") or "amtool", metavar="PATH",
+                        help="Alertmanager amtool executable (default: AMTOOL or amtool on PATH)")
+    parser.add_argument("--format", choices=["markdown", "json"], default="markdown", help="report format (default: markdown)")
+
+
+def compare_routing_main(argv) -> int:
+    parser = argparse.ArgumentParser(prog="incident-to-promtool compare-routing",
+                                     description="Compare Alertmanager receiver changes across captured webhooks.")
+    parser.add_argument("webhooks", nargs="+", metavar="WEBHOOK.json", help="captured webhook JSON (one or more)")
+    parser.add_argument("--before", required=True, metavar="FILE", help="baseline Alertmanager config")
+    parser.add_argument("--after", required=True, metavar="FILE", help="proposed Alertmanager config")
+    parser.add_argument("--fail-on", choices=["any-change", "removal"], default="any-change",
+                        help="fail on any changed receiver set or only when a receiver is removed (default: any-change)")
+    parser.add_argument("--before-ref", metavar="REF", help="read --before from this local Git revision")
+    parser.add_argument("--after-ref", metavar="REF", help="read --after from this local Git revision")
+    parser.add_argument("--webhook-ref", metavar="REF", help="read all webhook inputs from this local Git revision")
+    parser.add_argument("--repo", type=Path, default=Path("."), metavar="DIR",
+                        help="repository for Git inputs, whose paths are relative to its root (default: current directory)")
+    add_routing_options(parser)
+    args = parser.parse_args(argv)
+    try:
+        report = compare_routing(args.webhooks, args.before, args.after, args.fail_on, args.amtool,
+                                 repo=args.repo, before_ref=args.before_ref, after_ref=args.after_ref, webhook_ref=args.webhook_ref)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.format == "json":
+        # POSIX paths may contain surrogate-escaped bytes. Preserve them as JSON escapes.
+        print(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8", "backslashreplace").decode("utf-8"))
+    else:
+        print(comparison_markdown(report))
+    return 0 if report["passed"] else 1
 
 
 def check_routing_main(argv) -> int:
@@ -168,9 +308,7 @@ def check_routing_main(argv) -> int:
     parser.add_argument("--config", type=Path, required=True, metavar="FILE", help="local Alertmanager configuration YAML")
     parser.add_argument("--expect-receiver", required=True, action="append", metavar="NAME",
                         help="expected receiver for every alert (repeat for an exact set)")
-    parser.add_argument("--amtool", default=os.environ.get("AMTOOL") or "amtool", metavar="PATH",
-                        help="Alertmanager amtool executable (default: AMTOOL or amtool on PATH)")
-    parser.add_argument("--format", choices=["markdown", "json"], default="markdown", help="report format (default: markdown)")
+    add_routing_options(parser)
     args = parser.parse_args(argv)
     try:
         report = check_routing(args.webhook, args.config, args.expect_receiver, args.amtool)

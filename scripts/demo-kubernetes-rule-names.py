@@ -48,6 +48,57 @@ def replay_edit(destination, promtool, source, report_name, first_firing_ms, fir
         raise SystemExit(f"Unexpected checkpoint or firing time in {report_name}.json.")
 
 
+def write_routing_reports(directory, command, name, expected_status):
+    for output_format, extension in (("json", "json"), ("markdown", "md")):
+        with (directory / f"{name}.{extension}").open("wb") as output:
+            result = subprocess.run([*CLI, *command, "--format", output_format], cwd=directory, stdout=output)
+        if result.returncode != expected_status:
+            raise SystemExit(f"Expected exit {expected_status} for {name}, got {result.returncode}.")
+    return json.loads((directory / f"{name}.json").read_bytes())
+
+
+def verify_audit_comparison(report, keeps_oncall, fail_on):
+    page_receivers = ["payments-audit", "payments-oncall"] if keeps_oncall else ["payments-audit"]
+    page_removed = [] if keeps_oncall else ["payments-oncall"]
+    passed = keeps_oncall and fail_on == "removal"
+    if (report["fail_on"] != fail_on or report["passed"] is not passed
+            or report["summary"] != {"alerts": 2, "changed": 1, "removed_from": len(page_removed)}):
+        raise SystemExit("Unexpected audit routing gate result.")
+    observed = []
+    for webhook in report["webhooks"]:
+        alert, = webhook["alerts"]
+        observed.append((webhook["path"], alert["before_receivers"], alert["after_receivers"],
+                         alert["added_receivers"], alert["removed_receivers"], alert["changed"], alert["passed"]))
+    expected = [
+        ("reviewed.webhook.json", ["payments-oncall"], page_receivers, ["payments-audit"], page_removed, True, passed),
+        ("edited.webhook.json", ["payments-triage"], ["payments-triage"], [], [], False, True),
+    ]
+    if observed != expected:
+        raise SystemExit("Expected only the page alert's receivers to change.")
+
+
+def compare_audit_routes(directory, amtool):
+    fixed = directory / "audit-continue.yml"
+    shutil.copyfile(ROOT / "demo/payment-routing-audit.yml", fixed)
+    stopped = yaml.safe_load(fixed.read_bytes())
+    audit_route = stopped["route"]["routes"][0]
+    if audit_route["receiver"] != "payments-audit" or audit_route.pop("continue") is not True:
+        raise SystemExit("The first audit route must continue to its on-call sibling.")
+    (directory / "audit-stop.yml").write_text(yaml.safe_dump(stopped, sort_keys=False), encoding="utf-8")
+    command = ["compare-routing", "reviewed.webhook.json", "edited.webhook.json",
+               "--before", "alertmanager.yml", "--amtool", amtool]
+    for name, keeps_oncall in (("audit-stop", False), ("audit-continue", True)):
+        report = write_routing_reports(directory, [*command, "--after", f"{name}.yml", "--fail-on", "removal"],
+                                       name, expected_status=0 if keeps_oncall else 1)
+        verify_audit_comparison(report, keeps_oncall, "removal")
+
+    strict = subprocess.run([*CLI, *command, "--after", "audit-continue.yml", "--fail-on", "any-change",
+                             "--format", "json"], cwd=directory, stdout=subprocess.PIPE)
+    if strict.returncode != 1:
+        raise SystemExit(f"Expected the any-change gate to reject the added audit receiver, got exit {strict.returncode}.")
+    verify_audit_comparison(json.loads(strict.stdout), True, "any-change")
+
+
 def check_payment_routing(destination, promtool, amtool):
     routing = destination / "routing"
     routing.mkdir()
@@ -78,19 +129,14 @@ def check_payment_routing(destination, promtool, amtool):
         name = f"{version}.webhook.json"
         (routing / name).write_text(json.dumps(webhook, indent=2) + "\n", encoding="utf-8")
         passed = receiver == "payments-oncall"
-        for output_format, extension in (("json", "json"), ("markdown", "md")):
-            with (routing / f"{version}-route.{extension}").open("wb") as report:
-                result = subprocess.run([
-                    *CLI, "check-routing", name, "--config", "alertmanager.yml", "--expect-receiver", "payments-oncall",
-                    "--amtool", amtool, "--format", output_format,
-                ], cwd=routing, stdout=report)
-            if result.returncode != (0 if passed else 1):
-                raise SystemExit(f"Unexpected routing check exit {result.returncode} for {name}.")
-        report = json.loads((routing / f"{version}-route.json").read_bytes())
+        report = write_routing_reports(routing, ["check-routing", name, "--config", "alertmanager.yml",
+                                       "--expect-receiver", "payments-oncall", "--amtool", amtool],
+                                       f"{version}-route", expected_status=0 if passed else 1)
         observed, = report["alerts"]
         if (report["passed"] is not passed or report["expected_receivers"] != ["payments-oncall"]
                 or observed["labels"] != labels or observed["receivers"] != [receiver] or observed["passed"] is not passed):
             raise SystemExit(f"Expected the tested {version} alert to match {receiver}.")
+    compare_audit_routes(routing, amtool)
 
 
 def prepare(results, promtool, amtool):
