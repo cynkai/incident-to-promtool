@@ -13,6 +13,9 @@ inputs:
   annotations:
     description: Show up to ten GitHub error annotations for failed bundles. Set to 'false' to disable them.
     default: 'true'
+  summary-max-bundles:
+    description: Maximum number of bundles shown in the step summary. Larger batches show failed bundles first. Full report outputs include every bundle.
+    default: '25'
   bundle-ref:
     description: Git revision containing the bundles and any coverage policy.
     default: HEAD
@@ -53,6 +56,7 @@ runs:
         INCIDENT_BUNDLE_DIR: ${{ inputs.bundle-dir }}
         INCIDENT_CHANGED_SINCE: ${{ inputs.changed-since }}
         INCIDENT_ANNOTATIONS: ${{ inputs.annotations }}
+        INCIDENT_SUMMARY_MAX_BUNDLES: ${{ inputs.summary-max-bundles }}
         INCIDENT_BUNDLE_REF: ${{ inputs.bundle-ref }}
         INCIDENT_REPO_PATH: ${{ inputs.repo-path }}
         INCIDENT_BUNDLE_MAX_GAP: ${{ inputs.bundle-max-gap }}

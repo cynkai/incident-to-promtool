@@ -20,7 +20,7 @@ Use `timeline` to compare an alert's first firing across Git revisions. The GitH
 
 Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
 
-Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a directory. Add `--changed-since REF` to check bundles added or changed since a baseline commit. The GitHub Action accepts the same directory and baseline. [Directory verification](#git-디렉터리에서-번들-찾기) · [PR workflow](#pr에서-새-번들-검증)
+Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a directory. Add `--changed-since REF` to check bundles added or changed since a baseline commit. For large batches, the GitHub Action shows failures first in the step summary and provides the full report through `report-path`. [Directory verification](#git-디렉터리에서-번들-찾기) · [PR workflow](#pr에서-새-번들-검증)
 
 Rule replay uses Python 3.10+ and `promtool` 3.9+. With no local `promtool`, the demo downloads and verifies a pinned binary on Linux x64. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
@@ -327,6 +327,8 @@ with:
 
 `kubernetes` 모드는 PyYAML 6.0.3을 격리된 가상 환경에 설치합니다. 완료된 비교는 실행 요약을 남기며 `steps.compare.outputs.report-path`로 Markdown 경로, `steps.compare.outputs.json-report-path`로 JSON 경로, `steps.compare.outputs.junit-report-path`로 JUnit XML 경로, `steps.compare.outputs.newly-failed`로 새로 실패한 검사 건수(문자열)를 제공합니다. 게이트를 통과하지 못해도 이 출력들은 제공됩니다. 입력이나 실행 오류는 단계 로그에만 표시됩니다.
 
+비교 리포트가 단계 요약의 남은 공간을 넘으면 변경 전후의 체크포인트 일치 건수와 실행한 게이트의 판정을 요약합니다. 자세한 진단은 `report-path`의 전체 Markdown에서 확인할 수 있습니다.
+
 게이트가 실패한 경우에도 후속 단계에서 JSON을 읽으려면 해당 단계에 `if: ${{ always() && steps.compare.outputs.json-report-path != '' }}`를 지정합니다. JUnit XML에는 같은 조건에서 `junit-report-path`를 사용합니다.
 
 #### PR에서 최초 발화 지연 검사
@@ -420,6 +422,7 @@ jobs:
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
+          summary-max-bundles: 10
       - uses: actions/upload-artifact@v4
         if: ${{ always() && steps.verify.outputs.json-report-path != '' }}
         with:
@@ -436,9 +439,11 @@ jobs:
 
 필수 메트릭은 `bundle-required-metrics`에 한 줄에 하나씩 적습니다. ZIP마다 기준이 다르면 `bundle-coverage-policy`에 정책 경로를 지정합니다. 액션은 ZIP과 정책을 같은 커밋에서 읽습니다. [번들별 표본 검사 정책](#번들별-표본-검사-정책)
 
+`summary-max-bundles`는 단계 요약에 표시할 최대 ZIP 수입니다. 기본값은 `25`이고 위 예제처럼 양의 정수로 바꿀 수 있습니다. 검사한 ZIP 수가 설정값 이하이고 전체 Markdown을 추가해도 단계 요약이 1 MiB 이하이면 리포트를 그대로 표시합니다. 한도를 넘으면 전체 판정 건수와 함께 실패한 ZIP부터 보여주고, 남은 공간에 통과한 ZIP을 표시합니다. 각 그룹에서는 원래 검사 순서를 유지합니다. [GitHub 단계 요약 한도](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#step-isolation-and-limits)
+
 기본적으로 액션은 실패한 ZIP마다 오류 주석(annotation)을 하나씩, 한 번에 최대 10개까지 표시합니다. 워크스페이스 안에 체크아웃한 저장소에서는 주석에 해당 ZIP의 경로도 지정합니다. 검증 단계의 `with`에 `annotations: 'false'`를 넣으면 주석을 끌 수 있습니다.
 
-`passed` 출력은 모든 ZIP이 통과하면 문자열 `true`, 하나라도 실패하면 `false`입니다. 주석 설정과 개수 제한에 관계없이 완료된 검사에는 전체 Markdown, JSON, JUnit XML 리포트가 남습니다. 위 업로드 단계는 검사 단계가 실패해도 이 파일을 보관합니다. 잘못된 정책이나 Git ref로 검사를 시작할 수 없으면 단계 로그에서 원인을 확인할 수 있습니다.
+`passed` 출력은 모든 ZIP이 통과하면 문자열 `true`, 하나라도 실패하면 `false`입니다. 요약에서 줄여 표시한 긴 경로와 진단 문구는 `report-path`에서 전문을 확인할 수 있습니다. 위 업로드 단계는 검증이 실패해도 전체 Markdown, JSON, JUnit XML을 보관합니다. 잘못된 정책이나 Git ref로 검사를 시작할 수 없으면 단계 로그에서 원인을 확인할 수 있습니다.
 
 #### 기준 번들로 PR 검사
 

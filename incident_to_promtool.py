@@ -2770,19 +2770,46 @@ def verify_bundle_batch(paths, policies, repo, commit):
     return report, 2 if summary["errors"] else int(not report["passed"])
 
 
+def verification_provenance(report, display=str):
+    if "bundle_commit" in report:
+        yield f"Verified at Git commit `{report['bundle_commit']}`."
+    if selection := report.get("selection"):
+        directory = markdown_code(display(selection["directory"]))
+        yield f"Selected {len(report['bundles'])} of {selection['available']} ZIPs in {directory}."
+        if "base_commit" in selection:
+            yield f"Compared with Git commit `{selection['base_commit']}`."
+        if selection.get("policy_changed"):
+            yield "The coverage policy changed. All ZIPs in the directory were selected."
+    if policy := report.get("policy"):
+        yield f"Coverage policy {markdown_code(display(policy['path']))} (SHA-256 `{policy['sha256']}`)."
+
+
+VERIFICATION_TABLE = "| Bundle | Verified files | Result | Details |\n| --- | ---: | --- | --- |"
+
+
+def verification_counts(summary):
+    return (f"{summary['total']} bundles checked. {summary['passed']} passed, "
+            f"{summary['coverage_failed']} failed coverage, {summary['errors']} errors.")
+
+
+def verification_table_row(bundle, display=str):
+    status = bundle["status"]
+    files = len(bundle["verified_files"]) if "verified_files" in bundle else "—"
+    if status == "coverage_failed":
+        label = "Coverage failed"
+        detail = markdown_text(display(" ".join(coverage_failures(bundle["coverage"]))))
+    elif status == "error":
+        label, detail = "Error", markdown_code(display(bundle["error"]))
+    else:
+        label, detail = "Passed", "—"
+    return f"| {markdown_code(display(bundle['bundle_path']))} | {files} | {label} | {detail} |"
+
+
 def print_verification_report(report):
     if "bundles" in report:
         print("## Incident bundle verification\n")
-    if "bundle_commit" in report:
-        print(f"Verified at Git commit `{report['bundle_commit']}`.\n")
-    if selection := report.get("selection"):
-        print(f"Selected {len(report['bundles'])} of {selection['available']} ZIPs in {markdown_code(selection['directory'])}.\n")
-        if "base_commit" in selection:
-            print(f"Compared with Git commit `{selection['base_commit']}`.\n")
-        if selection.get("policy_changed"):
-            print("The coverage policy changed. All ZIPs in the directory were selected.\n")
-    if policy := report.get("policy"):
-        print(f"Coverage policy {markdown_code(policy['path'])} (SHA-256 `{policy['sha256']}`).\n")
+    for paragraph in verification_provenance(report):
+        print(paragraph, end="\n\n")
     if "bundles" not in report:
         files = report["verified_files"]
         print(f"Verified SHA-256 for {len(files)} files in bundle {markdown_code(report['bundle_path'])}.\n")
@@ -2792,23 +2819,13 @@ def print_verification_report(report):
             print()
             print_coverage_report(report["coverage"])
         return
-    summary = report["summary"]
-    print(f"{summary['total']} bundles checked. {summary['passed']} passed, "
-          f"{summary['coverage_failed']} failed coverage, {summary['errors']} errors.\n")
+    print(verification_counts(report["summary"]), end="\n\n")
     if not report["bundles"]:
         print("No ZIPs were added or changed in this directory.")
         return
-    print("| Bundle | Verified files | Result | Details |\n| --- | ---: | --- | --- |")
-    labels = {"passed": "Passed", "coverage_failed": "Coverage failed", "error": "Error"}
+    print(VERIFICATION_TABLE)
     for bundle in report["bundles"]:
-        status = bundle["status"]
-        files = len(bundle["verified_files"]) if "verified_files" in bundle else "—"
-        detail = "—"
-        if status == "coverage_failed":
-            detail = markdown_text(" ".join(coverage_failures(bundle["coverage"])))
-        elif status == "error":
-            detail = markdown_code(bundle["error"])
-        print(f"| {markdown_code(bundle['bundle_path'])} | {files} | {labels[status]} | {detail} |")
+        print(verification_table_row(bundle))
 
 
 def verify_bundle_main(argv):

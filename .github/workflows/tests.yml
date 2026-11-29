@@ -304,7 +304,7 @@ jobs:
           recording_rule="rules/payment recording.yml"
           bundle="incidents/payment baseline.zip"
           second_bundle="incidents/alternative baseline.zip"
-          candidate_bundle="incidents/payment candidate.zip"
+          candidate_bundle="incidents/candidate payment.zip"
           timing_policy="incidents/payment timing policy.json"
           coverage_policy="incidents/payment coverage policy.json"
           failing_coverage_policy="incidents/payment missing metric policy.json"
@@ -441,14 +441,15 @@ jobs:
           bundles: |
             incidents/alternative baseline.zip
             incidents/payment baseline.zip
-            incidents/payment candidate.zip
+            incidents/candidate payment.zip
           bundle-max-gap: 29s
-      - name: Verify the added and modified incident bundles
+      - name: Verify the added and modified bundles with a one-row summary
         id: verify-changed
         uses: ./verify-bundle
         continue-on-error: true
         with:
           annotations: 'false'
+          summary-max-bundles: '1'
           repo-path: ${{ runner.temp }}/composite-repo
           bundle-dir: incidents
           changed-since: HEAD^1
@@ -479,11 +480,11 @@ jobs:
           repo = Path(os.environ["RUNNER_TEMP"], "composite-repo")
           alternative = "incidents/alternative baseline.zip"
           baseline = "incidents/payment baseline.zip"
-          added = "incidents/payment candidate.zip"
+          added = "incidents/candidate payment.zip"
           for output, ref, rows, errors, failures in (
               ("BASELINE", "HEAD^1", [(alternative, "passed"), (baseline, "passed")], 0, 0),
               ("CANDIDATE", "HEAD", [(alternative, "error"), (baseline, "error"), (added, "coverage_failed")], 2, 1),
-              ("CHANGED", "HEAD", [(baseline, "error"), (added, "passed")], 1, 0),
+              ("CHANGED", "HEAD", [(added, "passed"), (baseline, "error")], 1, 0),
               ("UNCHANGED", "HEAD", [], 0, 0),
           ):
               files = json.loads(os.environ[output])
@@ -495,6 +496,8 @@ jobs:
               assert report["bundle_commit"] == commit and commit in markdown
               assert [(item["bundle_path"], item["status"]) for item in report["bundles"]] == rows
               assert all(path in markdown for path, _ in rows)
+              integrity = junit.findall("testsuite[@name='Bundle integrity']/testcase")
+              assert [case.get("classname") for case in integrity] == [path for path, _ in rows]
               assert len(junit.findall(".//error")) == errors and len(junit.findall(".//failure")) == failures
               if output != "CANDIDATE":
                   assert report["selection"]["directory"] == "incidents" and report["selection"]["available"] == 2

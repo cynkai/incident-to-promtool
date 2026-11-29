@@ -258,40 +258,9 @@ printf '::%s::\n' "$command_token"
 
 if [[ "$status" -le 1 ]]; then
     if [[ -s "$report" && -s "$json_report" && -s "$junit_report" ]] &&
-        report_values=$("$python" - "$json_report" "$timeline_mode" "$bundle_coverage_enabled" <<'PY'
-import json
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as source:
-        report = json.load(source)
-    count = report["summary"]["newly_failed"]
-    timeline_mode = sys.argv[2]
-    timeline_passed = None
-    if timeline_mode == "policy":
-        timeline_passed = report["timeline_policy"]["passed"]
-    elif timeline_mode == "single":
-        timeline = report["timeline"]
-        timeline_passed = timeline["passed"] if "passed" in timeline else timeline["gate"]["passed"]
-    bundle_coverage_enabled = sys.argv[3] == "1"
-    bundle_coverage_passed = report["bundle_coverage"]["passed"] if bundle_coverage_enabled else None
-except (OSError, ValueError, KeyError, TypeError):
-    sys.exit(1)
-if (
-    type(count) is not int or count < 0
-    or (timeline_mode != "disabled" and type(timeline_passed) is not bool)
-    or (bundle_coverage_enabled and type(bundle_coverage_passed) is not bool)
-):
-    sys.exit(1)
-print(
-    count,
-    "-" if timeline_passed is None else str(timeline_passed).lower(),
-    "-" if bundle_coverage_passed is None else str(bundle_coverage_passed).lower(),
-)
-PY
-    ); then
+        report_values=$("$python" -I "$INCIDENT_ACTION_PATH/scripts/replay_summary.py" \
+            "$report" "$json_report" "$GITHUB_STEP_SUMMARY" "$timeline_mode" "$bundle_coverage_enabled"); then
         IFS=' ' read -r newly_failed timeline_passed bundle_coverage_passed <<< "$report_values"
-        cat -- "$report" >> "$GITHUB_STEP_SUMMARY"
         {
             printf 'report-path=%s\njson-report-path=%s\njunit-report-path=%s\nnewly-failed=%s\n' \
                 "$report" "$json_report" "$junit_report" "$newly_failed"

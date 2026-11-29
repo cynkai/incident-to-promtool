@@ -1,6 +1,7 @@
 """Run bundle verification once and publish its reports to GitHub Actions."""
 
 from contextlib import ExitStack
+from itertools import chain, islice
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,12 @@ import tempfile
 
 ACTION_ROOT = Path(__file__).resolve().parents[1]
 # The isolated interpreter imports report helpers from the action's own checkout.
-sys.path.insert(0, str(ACTION_ROOT))
-from incident_to_promtool import coverage_failures, git_output, validate_committed_path
+sys.path[:0] = [str(ACTION_ROOT), str(ACTION_ROOT / "scripts")]
+from incident_to_promtool import (
+    VERIFICATION_TABLE, coverage_failures, git_output, validate_committed_path, verification_counts,
+    verification_provenance, verification_table_row,
+)
+from step_summary import append_step_summary, excerpt, fit_summary
 
 
 ANNOTATION_LIMIT = 10
@@ -33,9 +38,22 @@ def escape_command(value, *, property_value=False):
 
 def log_excerpt(value, limit):
     text = LOG_CONTROLS.sub(lambda match: ascii(match[0])[1:-1], value)
-    if len(text) <= limit:
-        return text
-    return text[:limit // 2] + "…" + text[-(limit // 2 - 1):]
+    return excerpt(text, limit)
+
+
+def compact_summary(report, max_bundles, budget):
+    def display(value):
+        return log_excerpt(value, 1024)
+
+    bundles = report["bundles"]
+    header = ["## Incident bundle verification", verification_counts(report["summary"]),
+              *verification_provenance(report, display)]
+    header.append(VERIFICATION_TABLE if bundles else "No ZIPs were added or changed in this directory.")
+    failed = (bundle for bundle in bundles if bundle["status"] != "passed")
+    passed = (bundle for bundle in bundles if bundle["status"] == "passed")
+    preview = islice(chain(failed, passed), min(max_bundles, len(bundles)))
+    rows = (verification_table_row(bundle, display) for bundle in preview)
+    return fit_summary(budget, "\n\n".join(header), rows, total_bundles=len(bundles))
 
 
 def checkout_prefix(repo, workspace):
@@ -47,9 +65,8 @@ def checkout_prefix(repo, workspace):
         return None
 
 
-def emit_annotations(machine, repo, workspace):
-    with machine.open("rb") as source:
-        failed = [row for row in json.load(source)["bundles"] if row["status"] != "passed"]
+def emit_annotations(report, repo, workspace):
+    failed = [row for row in report["bundles"] if row["status"] != "passed"]
     prefix = checkout_prefix(repo, workspace)
     for row in failed[:ANNOTATION_LIMIT]:
         path = row["bundle_path"]
@@ -80,6 +97,14 @@ def emit_annotations(machine, repo, workspace):
 
 
 def main():
+    raw_limit = os.environ.get("INCIDENT_SUMMARY_MAX_BUNDLES", "25").strip()
+    try:
+        max_bundles = int(raw_limit) if re.fullmatch(r"[0-9]+", raw_limit) else 0
+    except ValueError:
+        max_bundles = 0
+    if max_bundles < 1:
+        print("summary-max-bundles must be a positive integer.", file=sys.stderr)
+        return 2
     annotations = os.environ.get("INCIDENT_ANNOTATIONS", "true").strip().lower()
     if annotations not in ("true", "false"):
         print("annotations must be true or false.", file=sys.stderr)
@@ -137,14 +162,18 @@ def main():
                 print("Bundle verification did not produce complete reports.", file=sys.stderr)
             return 2
 
-        with markdown.open("rb") as source, open(os.environ["GITHUB_STEP_SUMMARY"], "ab") as summary:
-            shutil.copyfileobj(source, summary)
+        with machine.open("rb") as source:
+            report = json.load(source)
+        append_step_summary(
+            Path(os.environ["GITHUB_STEP_SUMMARY"]), markdown, lambda budget: compact_summary(report, max_bundles, budget),
+            prefer_compact=len(report["bundles"]) > max_bundles,
+        )
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
             print(f"report-path={markdown}", f"json-report-path={machine}", f"junit-report-path={junit}",
                   f"passed={'true' if status == 0 else 'false'}", sep="\n", file=outputs)
         cleanup.pop_all()
         if status != 0 and annotations == "true":
-            emit_annotations(machine, repo, workspace)
+            emit_annotations(report, repo, workspace)
         return status
 
 
