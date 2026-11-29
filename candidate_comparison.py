@@ -118,6 +118,8 @@ def evaluate_candidates(args, timing_index, passing_writer=None):
         replay_fixtures, baseline_rules = core.comparison_replay_inputs(fixtures, [before] * len(fixtures), timelines)
         promtool = core.require_promtool(args.promtool)
         baseline_failures = test_ruleset(promtool, replay_fixtures, baseline_rules, "before", "baseline")
+        if args.include_baseline:
+            passing_writer.add_baseline(before)
         for name, paths, rules, parameters in cases:
             failures = test_ruleset(
                 promtool, replay_fixtures, [rules] * len(replay_fixtures), "after", f"candidate {name!r}",
@@ -213,9 +215,13 @@ def candidates_main(argv):
     parser.add_argument("--include-evidence", action="store_true",
                         help="add each passing candidate's comparison Markdown and JSON to --export-passing, "
                              "including fixture paths, diagnostics and timing results. Raw samples are excluded.")
+    parser.add_argument("--include-baseline", action="store_true",
+                        help="add this comparison's ordered native baseline rule files to --export-passing")
     args = parser.parse_args(argv)
     if args.include_evidence and args.export_passing is None:
         parser.error("--include-evidence requires --export-passing FILE.zip")
+    if args.include_baseline and args.export_passing is None:
+        parser.error("--include-baseline requires --export-passing FILE.zip")
     if args.select_candidate is not None and args.from_passing is None:
         parser.error("--select-candidate requires --from-passing ZIP")
     has_values = args.pending_for is not None or args.keep_firing_for is not None

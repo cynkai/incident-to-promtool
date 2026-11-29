@@ -230,6 +230,11 @@ jobs:
               PATH='' "$cli" export-candidate ../passing-rules.zip --explain --format json > ../explained.json
               cmp -- after.rules.yml ../selected/rules-1.yml
               cmp -- ../explained.json ../selected/review.json
+              PATH='' "$cli" export-candidate ../passing-rules.zip --diff --against before.rules.yml > ../fixed.patch
+              mkdir ../patch-check
+              cp before.rules.yml ../patch-check/rules-1.yml
+              (cd ../patch-check && git apply --check ../fixed.patch && git apply ../fixed.patch)
+              cmp -- ../patch-check/rules-1.yml after.rules.yml
               PATH='' "$cli" export-candidate ../passing-rules.zip --explain \
                 --also-passed ../passing-rules.zip --format json > ../overlapping-reviews.json
               status=0
@@ -304,6 +309,7 @@ jobs:
             "$cli" demo --holdout --promtool "$RUNNER_TEMP/promtool" --output-dir held-out > holdout-demo.md
             cmp -- held-out/holdout.md "$GITHUB_WORKSPACE/demo/recovery/holdout-review.md"
             cmp -- held-out/winner-review.md "$GITHUB_WORKSPACE/demo/recovery/winner-review.md"
+            cmp -- held-out/winner.patch "$GITHUB_WORKSPACE/demo/recovery/winner.patch"
             "$cli" demo --sweep --for 0s --for 1m --keep-firing-for 0s --keep-firing-for 1m \
               --promtool "$RUNNER_TEMP/promtool" --save-passing --include-evidence --output-dir three-incidents > grid-demo.md
             (

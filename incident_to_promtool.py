@@ -3588,7 +3588,7 @@ def main():
         "snapshot --help for sample capture, "
         "inspect --help for sample coverage, timeline --help for firing times, "
         "compare --help and compare-bundle --help for rule comparisons, compare-candidates --help for multiple rulesets "
-        "or to retest a passing-rules archive, export-candidate --help to retrieve passing rules and their reports, "
+        "or to retest a passing-rules archive, export-candidate --help to inspect patches, reports and tested rules, "
         "and export-rules --help for Kubernetes manifests."
     )
     parser.add_argument("config", type=Path, help="incident window and expected alert states (JSON)")

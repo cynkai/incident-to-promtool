@@ -148,9 +148,10 @@ jobs:
         shell: bash
         run: |
           cli=("$RUNNER_TEMP/queue-sweep-venv/bin/python" "$GITHUB_WORKSPACE/incident_to_promtool.py")
-          "${cli[@]}" demo --holdout --output-dir "$RUNNER_TEMP/queue-replay" \
+          results="$RUNNER_TEMP/queue-replay"
+          "${cli[@]}" demo --holdout --output-dir "$results" \
             --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
-          cd "$RUNNER_TEMP/queue-replay"
+          cd "$results"
           python3 - <<'PY'
           import json
           from pathlib import Path
@@ -172,13 +173,24 @@ jobs:
           echo 'An independent replay of the exported rule on the spike matched its archived Markdown and JSON byte for byte.' >> "$GITHUB_STEP_SUMMARY"
 
           mkdir "$RUNNER_TEMP/offline-review"
-          cp training-passing.zip holdout-passing.zip "$RUNNER_TEMP/offline-review/"
+          cp holdout-passing.zip "$RUNNER_TEMP/offline-review/"
           cd "$RUNNER_TEMP/offline-review"
-          review=("${cli[0]}" -S "${cli[1]}" export-candidate holdout-passing.zip --explain --also-passed training-passing.zip)
-          PATH='' "${review[@]}" | cmp - "$RUNNER_TEMP/queue-replay/winner-review.md"
-          PATH='' "${review[@]}" --format json | cmp - "$RUNNER_TEMP/queue-replay/winner-review.json"
+          export_cli=("${cli[0]}" -S "${cli[1]}" export-candidate holdout-passing.zip)
+          PATH='' "${export_cli[@]}" --diff | cmp - "$results/winner.patch"
+          cp "$results/training-passing.zip" .
+          review=("${export_cli[@]}" --explain --also-passed training-passing.zip)
+          PATH='' "${review[@]}" | cmp - "$results/winner-review.md"
+          PATH='' "${review[@]}" --format json | cmp - "$results/winner-review.json"
+
+          mkdir "$RUNNER_TEMP/patch-check"
+          cd "$RUNNER_TEMP/patch-check"
+          cp "$results/baseline.rules.yml" rules-1.yml
+          git apply --check "$results/winner.patch"
+          git apply "$results/winner.patch"
+          cmp rules-1.yml "$results/selected-rules/rules-1.yml"
+          echo 'Applying `winner.patch` to the baseline produced the exact rule that passed the spike.' >> "$GITHUB_STEP_SUMMARY"
           echo >> "$GITHUB_STEP_SUMMARY"
-          cat "$RUNNER_TEMP/queue-replay/winner-review.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$results/winner-review.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Sweep queue alert durations
         if: ${{ inputs.scenario == 'sweep' }}

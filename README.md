@@ -2,7 +2,7 @@
 
 Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
 
-Would an alert tuned on two past incidents page you during a brief spike? Two of nine settings passed both synthetic payment queue backlogs. On a third incident held out of tuning, the rule with no firing delay was firing at both 1m and 2m, when the alert should have been quiet. The rule with a one-minute delay stayed quiet at all three checkpoints. [Review the winning rule across all three incidents](demo/recovery/winner-review.md) · [Compare the two finalists](demo/recovery/holdout-review.md) · [Run the example](#test-passing-rules-on-a-new-incident)
+Would an alert tuned on two past incidents page you during a brief spike? Two of nine settings passed both synthetic payment queue backlogs. On a third incident held out of tuning, the rule with no firing delay was firing at both 1m and 2m, when the alert should have been quiet. The rule with a one-minute delay stayed quiet at all three checkpoints. [Review the winning rule](demo/recovery/winner-review.md) · [See its YAML patch](demo/recovery/winner.patch) · [Run the example](#test-passing-rules-on-a-new-incident)
 
 ## Quickstart
 
@@ -94,7 +94,7 @@ incident-to-promtool demo --holdout --output-dir queue-holdout
 | `for=0s, keep_firing_for=1m` | Firing | Firing | Quiet |
 | `for=1m, keep_firing_for=1m` | Quiet | Quiet | Quiet |
 
-Open `training.md` and `holdout.md` inside `queue-holdout/` to see both decisions. To replay the second comparison yourself, run this inside that directory. It exits **1** because one of the two candidates fires on the spike.
+Open `training.md` and `holdout.md` inside `queue-holdout/` to see both decisions. To replay the second comparison yourself, run this inside that directory. It exits **1** because one of the two candidates fires on the spike. [Compare the two finalists](demo/recovery/holdout-review.md)
 
 ```sh
 incident-to-promtool compare-candidates spike.test.yml --capture-summary spike.capture.json \
@@ -112,6 +112,16 @@ incident-to-promtool export-candidate holdout-passing.zip --explain --also-passe
 Add `--format json` for the full comparison from each run. The CLI verifies the selected candidate's rule files in order and checks both archived reports against their SHA-256 digests. It also flags fixture bytes reused across stages and reports when a fixture digest was unavailable. To inspect the tested YAML, run `incident-to-promtool export-candidate holdout-passing.zip --output-dir selected-rules`. [See the generated review](demo/recovery/winner-review.md)
 
 To run it in a fork, select `holdout` in **Payment replay demo → Run workflow**. Download `payment-queue-holdout` for both comparisons, the incident inputs and the winning rule. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+
+### See exactly which rule lines change
+
+In the payment queue example, the winner keeps the baseline's `for: 1m` and adds `keep_firing_for: 1m`. The saved patch also shows indentation changes from the generated YAML. From inside `queue-holdout/`, reproduce it with the final ZIP and the CLI alone. [View the patch](demo/recovery/winner.patch)
+
+```sh
+incident-to-promtool export-candidate holdout-passing.zip --diff
+```
+
+For your own comparisons, add `--include-baseline` to `compare-candidates --export-passing FILE.zip` to save the exact native rule files that `promtool` used for the baseline. To compare the candidate with a local rule instead, run `incident-to-promtool export-candidate FILE.zip --diff --against current.rules.yml`. This also works with older archives. Repeat `--against` in replay order for multiple native files. An empty patch means the compared files match byte for byte.
 
 ### Run the demos from a clone
 
@@ -357,11 +367,11 @@ incident-to-promtool export-candidate passing-rules.zip --explain --format json
 incident-to-promtool export-candidate passing-rules.zip --output-dir review-copy --include-evidence
 ```
 
-`--explain`은 선택한 룰과 요청한 보고서의 SHA-256을 확인하고 저장된 결과를 출력합니다. 원본 장애 기록이나 `promtool`이 없는 곳에서도 사용할 수 있습니다. `review-copy/`에는 룰과 함께 `review.md`, `review.json`이 저장됩니다. 기존 룰 전용 ZIP(v1)은 목록 조회와 YAML 추출을 지원합니다. 보고서를 포함하려면 원본 입력으로 비교를 다시 실행해 `--include-evidence`가 적용된 ZIP(v2)을 만드세요.
+`--explain`은 선택한 룰과 요청한 보고서의 SHA-256을 확인하고 저장된 결과를 출력합니다. 원본 장애 기록이나 `promtool`이 없는 곳에서도 사용할 수 있습니다. `review-copy/`에는 룰과 함께 `review.md`, `review.json`이 저장됩니다. 기존 룰 전용 ZIP(v1)은 목록 조회와 YAML 추출을 지원합니다. `--include-evidence`를 추가하면 보고서도 저장됩니다.
 
 #### 통과한 후보를 새 장애에서 재검사
 
-`compare-candidates --from-passing ZIP`은 ZIP에 보관된 후보를 새 fixture와 이번 실행의 조건으로 검사합니다. `--before`에는 현재 기준 룰을 지정합니다. 룰 전용 ZIP(v1)과 판정 보고서를 포함한 ZIP(v2)을 모두 읽습니다. 이전 실행의 타이밍 제한을 이번 장애에서도 쓰려면 `--timeline-policy` 또는 개별 타이밍 조건을 지정하세요. 기본 체크포인트 게이트는 `strict`입니다.
+`compare-candidates --from-passing ZIP`은 ZIP에 보관된 후보를 새 fixture와 이번 실행의 조건으로 검사합니다. `--before`에는 현재 기준 룰을 지정합니다. 룰 전용 ZIP(v1), 판정 보고서를 담은 ZIP(v2), 기준 룰까지 보관한 ZIP(v3)을 모두 읽습니다. 이전 실행의 타이밍 제한을 이번 장애에서도 쓰려면 `--timeline-policy` 또는 개별 타이밍 조건을 지정하세요. 기본 체크포인트 게이트는 `strict`입니다.
 
 다음 예제는 `demo --holdout`이 저장한 `queue-holdout/`에서 실행합니다. 첫 두 장애에서 통과한 후보 중 하나를 골라 짧은 급증에 대해 다시 검사하고, 새 판정 근거를 보관합니다.
 
@@ -377,13 +387,23 @@ incident-to-promtool export-candidate spike-passing.zip --explain
 
 #### 같은 룰이 여러 장애에서 통과한 근거 확인
 
-룰을 채택하기 전, 보고서가 든 두 ZIP(v2)만으로 각 실행의 체크포인트와 타이밍 조건을 한 번에 읽을 수 있습니다. 위 예제의 두 ZIP이 있는 디렉터리에서 실행하세요.
+룰을 채택하기 전, 보고서가 든 두 ZIP만으로 각 실행의 체크포인트와 타이밍 조건을 한 번에 읽을 수 있습니다. 위 예제의 두 ZIP이 있는 디렉터리에서 실행하세요.
 
 ```sh
 incident-to-promtool export-candidate spike-passing.zip --explain --also-passed training-passing.zip
 ```
 
 마지막 ZIP에 후보가 여럿이면 `--candidate 'NAME'`으로 고르세요. `--also-passed`를 반복하면 입력한 순서대로 앞선 실행을 표시하고 마지막에 기본 인수로 준 ZIP을 표시합니다. 모든 ZIP에서 같은 이름의 후보와 룰 파일의 내용·순서가 일치해야 합니다. 동일한 fixture 바이트가 여러 실행에 쓰였으면 보고서에 중복이 표시됩니다. fixture 해시가 없어 중복 여부를 판단할 수 없는 경우도 구분합니다. `--format json`에는 실행별 원본 비교 결과가 들어갑니다. [결제 큐 예제 보고서](demo/recovery/winner-review.md)
+
+#### 시험한 기준 룰과 후보의 YAML 비교
+
+`compare-candidates` 실행 시 `--export-passing FILE.zip --include-baseline`을 지정하면 그 실행의 기준 룰을 ZIP에 보관합니다. 보고서도 보관하려면 `--include-evidence`를 함께 쓰세요. 아래 명령은 `demo --holdout`의 최종 ZIP에서 기준 룰과 우승 후보의 SHA-256을 검증한 뒤 패치를 출력합니다. [실제 패치](demo/recovery/winner.patch)
+
+```sh
+incident-to-promtool export-candidate holdout-passing.zip --diff
+```
+
+현재 운영 설정과 비교하려면 `--against current.rules.yml`을 추가하세요. 이 방식은 이전 ZIP(v1·v2)에서도 동작합니다. 입력은 네이티브 Prometheus 룰입니다. 파일이 여러 개면 평가 순서대로 `--against`를 반복하세요. 패치의 `rules-1.yml`, `rules-2.yml`은 각 순서의 파일에 대응합니다. 후보가 여러 개면 `--candidate 'NAME'`으로 선택하고, 비교한 내용이 같으면 빈 패치가 출력됩니다.
 
 ### 알람 발화 타임라인
 

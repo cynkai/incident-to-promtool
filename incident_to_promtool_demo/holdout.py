@@ -65,30 +65,33 @@ def run_holdout_demo(workspace, promtool, destination):
     if training is None:
         return 2
     holdout = compare_stage(workspace, "holdout", [
-        fixtures[-1], "--capture-summary", summaries[-1], "--from-passing", "training-passing.zip",
+        fixtures[-1], "--capture-summary", summaries[-1], "--from-passing", "training-passing.zip", "--include-baseline",
     ], promtool)
     if holdout is None:
         return 2
     summary = holdout_summary(training, holdout)
     if destination is not None:
-        winner_reports = {"winner-review.md": "markdown", "winner-review.json": "json"}
-        for filename, report_format in winner_reports.items():
+        explain = ("--explain", "--also-passed", "training-passing.zip")
+        winner_files = {
+            "winner-review.md": (*explain, "--format", "markdown"),
+            "winner-review.json": (*explain, "--format", "json"),
+            "winner.patch": ("--diff",),
+        }
+        for filename, arguments in winner_files.items():
             report = workspace / filename
             with report.open("wb") as output:
-                result = run_demo_cli(workspace, [
-                    "export-candidate", "holdout-passing.zip", "--explain", "--also-passed", "training-passing.zip",
-                    "--format", report_format,
-                ], stdout=output)
+                result = run_demo_cli(workspace, ["export-candidate", "holdout-passing.zip", *arguments], stdout=output)
             if result.returncode != 0:
                 return 2  # export-candidate already printed its diagnostic.
-            if not report.stat().st_size:
+            if filename != "winner.patch" and not report.stat().st_size:
                 raise ValueError(f"the combined winner review produced an empty {filename}")
         export_example(workspace, destination, (
-            *sources, *fixtures, *summaries, *stage_files("training"), *stage_files("holdout"), *winner_reports,
+            *sources, *fixtures, *summaries, *stage_files("training"), *stage_files("holdout"), *winner_files,
         ))
         print(f"Saved the three incidents and both stages' reports and passing rules in {destination}.", file=sys.stderr)
         summary += ("\n\n`winner-review.md` and `winner-review.json` identify the winning rule by SHA-256 "
-                    "and show which checks it passed in each stage.")
+                    "and show which checks it passed in each stage. `winner.patch` shows the changes from the tested "
+                    "holdout baseline to the winning rule.")
     else:
         summary += "\n\nUse `--output-dir NEW` to keep the incident inputs, reports and both passing-rule archives."
     print(summary)
