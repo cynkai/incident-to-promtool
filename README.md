@@ -2,7 +2,7 @@
 
 Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
 
-Try the payment queue replay on GitHub. In a fork, choose **Run workflow → sweep** and enter the `keep_firing_for` values you want to test. Both **1m** and **2m** avoid a second firing during a brief dip. A second incident requires faster recovery, leaving **1m** as the only one of the four default values that passes both replays. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+See five `keep_firing_for` values tested against two payment queue incidents. Both **1m** and **2m** avoid a second firing during a brief dip. A second incident requires faster recovery, leaving **1m** as the only tested value that passes both replays. In a fork, choose **Run workflow → sweep** to try your own values. [View the completed comparison](https://github.com/cynkai/incident-to-promtool/actions/runs/46283043697) · [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 ## Quickstart
 

@@ -61,7 +61,8 @@ def demo_main(argv):
     mode.add_argument("--flapping", action="store_true",
                       help="compare three alert retention choices across a brief queue dip and the final drain")
     mode.add_argument("--sweep", action="store_true",
-                      help="test keep_firing_for durations against both payment queue incidents")
+                      help="test keep_firing_for durations against both payment queue incidents (requires the sweep extra). "
+                           "The demo succeeds when all values have been evaluated.")
     parser.add_argument("--keep-firing-for", metavar="DURATION", action="append",
                         help="duration to test with --sweep (repeat for each value, default: 0s, 1m, 2m, 4m)")
     parser.add_argument("--output-dir", type=Path, metavar="NEW", help="save the replay inputs and reports in a new directory")
