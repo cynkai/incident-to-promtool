@@ -1,4 +1,5 @@
 name: Payment replay demo
+run-name: Payment replay with candidate hold ${{ inputs.candidate_for }}
 
 on:
   workflow_dispatch:
