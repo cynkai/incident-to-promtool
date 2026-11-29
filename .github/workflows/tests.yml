@@ -231,6 +231,12 @@ jobs:
               cmp -- after.rules.yml ../selected/rules-1.yml
               cmp -- ../explained.json ../selected/review.json
               PATH='' "$cli" export-candidate ../passing-rules.zip --diff --against before.rules.yml > ../fixed.patch
+              status=0
+              PATH='' "$cli" export-candidate ../passing-rules.zip --diff --rule-format kubernetes \
+                --against "$checkout/demo/kubernetes/after.yml" > no-yaml.patch 2> no-yaml.txt || status=$?
+              test "$status" -eq 2
+              test ! -s no-yaml.patch
+              grep -F 'PyYAML' no-yaml.txt
               mkdir ../patch-check
               cp before.rules.yml ../patch-check/rules-1.yml
               (cd ../patch-check && git apply --check ../fixed.patch && git apply ../fixed.patch)
@@ -479,6 +485,24 @@ jobs:
           [[ "$report" == *'| After | Passed | 2/2 |'* ]]
           "$cli" export-rules "$demo/kubernetes/after.yml" --output-dir rules
           "$RUNNER_TEMP/promtool" check rules rules/rules-1.yml
+          "$cli" compare-candidates payment.test.yml --rule-format kubernetes \
+            --before "$demo/kubernetes/before.yml" --candidate 'PaymentErrorsHigh 2m' "$demo/kubernetes/after.yml" \
+            --capture-summary summary.json --export-passing "$RUNNER_TEMP/checked-manifest.zip" \
+            --include-baseline --promtool "$RUNNER_TEMP/promtool" > /dev/null
+          PATH='' "$cli" export-candidate "$RUNNER_TEMP/checked-manifest.zip" --check-current \
+            --against "$demo/kubernetes/after.yml" --rule-format kubernetes --expect candidate --format json > checked-manifest.json
+          "$smoke/venv/bin/python" - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("checked-manifest.json").read_bytes())
+          assert report["rule_format"] == "kubernetes" and report["passed"]
+          assert report["status"] == "candidate"
+          slot, = report["files"]
+          assert slot["resource"] == {"document": 1, "namespace": "monitoring", "name": "payment-alerts"}
+          assert slot["current_sha256"] == hashlib.sha256(Path("rules/rules-1.yml").read_bytes()).hexdigest()
+          PY
 
           "$cli" bundle "$demo/alertmanager.incident.json" --matrix "$demo/incident.matrix.json" \
             --output payment.zip
@@ -523,6 +547,15 @@ jobs:
           archive: ${{ runner.temp }}/checked-rules.zip
           rules: demo/recovery/baseline.rules.yml
           expect: baseline
+
+      - name: Check the rendered payment alert against the candidate saved by the installed CLI
+        if: matrix.version == '3.11.0'
+        uses: ./check-current
+        with:
+          archive: ${{ runner.temp }}/checked-manifest.zip
+          rules: demo/kubernetes/after.yml
+          rule-format: kubernetes
+          expect: candidate
 
   composite-action:
     name: Composite Action smoke test

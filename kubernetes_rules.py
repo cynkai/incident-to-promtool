@@ -71,7 +71,7 @@ def _resources(document, location):
         return
     gvk = _gvk(document, location)
     if gvk == RULE_GVK:
-        yield document, location
+        yield document, location, None
         return
     if gvk not in (LIST_GVK, RULE_LIST_GVK):
         return
@@ -90,7 +90,7 @@ def _resources(document, location):
         else:
             item_gvk = _gvk(item, item_location)
         if item_gvk == RULE_GVK:
-            yield item, item_location
+            yield item, item_location, index
 
 
 def _rule_groups(resource, location):
@@ -119,8 +119,8 @@ def _rule_groups(resource, location):
     return native
 
 
-def convert_manifests(sources: list[tuple[str, bytes]]) -> list[bytes]:
-    """Return one native Prometheus rule-file document per PrometheusRule."""
+def iter_manifest_rules(sources):
+    """Yield the source label, resource location and native bytes of each PrometheusRule in order."""
     try:
         import yaml
     except ImportError as exc:
@@ -130,25 +130,39 @@ def convert_manifests(sources: list[tuple[str, bytes]]) -> list[bytes]:
         ) from exc
 
     loader = rules_yaml_loader(yaml)
-    rule_files = []
+    source_names = []
     found_groups = False
     for source, content in sources:
+        source_names.append(source)
         try:
             documents = list(yaml.load_all(content, Loader=loader))
         except (yaml.YAMLError, ValueError, OverflowError, RecursionError) as exc:
             raise ValueError(f"{source}: invalid Kubernetes YAML: {exc}") from exc
 
         for index, document in enumerate(documents, start=1):
-            for resource, location in _resources(document, f"{source}, document {index}"):
+            for resource, location, item in _resources(document, f"{source}, document {index}"):
                 groups = _rule_groups(resource, location)
                 try:
                     native = yaml.safe_dump({"groups": groups}, sort_keys=False, allow_unicode=True)
                 except (yaml.YAMLError, RecursionError) as exc:
                     raise ValueError(f"{location}: could not write native Prometheus rule YAML: {exc}") from exc
-                rule_files.append(native.encode("utf-8"))
                 found_groups = found_groups or bool(groups)
+                origin = {"document": index}
+                if item is not None:
+                    origin["item"] = item
+                metadata = resource.get("metadata")
+                if isinstance(metadata, dict):
+                    for field in ("name", "namespace"):
+                        value = metadata.get(field)
+                        if isinstance(value, str) and value.strip():
+                            origin[field] = value
+                yield source, origin, native.encode("utf-8")
 
     if not found_groups:
-        names = ", ".join(source for source, _ in sources) or "the supplied manifests"
+        names = ", ".join(source_names) or "the supplied manifests"
         raise ValueError(f"{names}: no {API_VERSION} PrometheusRules with nonempty spec.groups found")
-    return rule_files
+
+
+def convert_manifests(sources: list[tuple[str, bytes]]) -> list[bytes]:
+    """Return one native Prometheus rule-file document per PrometheusRule."""
+    return [native for _, _, native in iter_manifest_rules(sources)]

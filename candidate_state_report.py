@@ -7,13 +7,33 @@ from candidate_review_report import code
 
 
 STATE_DESCRIPTIONS = {
-    "unchanged": "The supplied files match both complete rule sets byte for byte.",
-    "baseline": "The supplied files match the complete recorded baseline in replay order.",
-    "candidate": "The supplied files match the complete archived candidate in replay order.",
+    "unchanged": "{inputs} match both complete rule sets byte for byte.",
+    "baseline": "{inputs} match the complete recorded baseline in replay order.",
+    "candidate": "{inputs} match the complete archived candidate in replay order.",
     "partial": "Some slots match only the baseline and others match only the candidate.",
     "drifted": "At least one file slot differs from both archived versions.",
 }
 DIGEST_FIELDS = ("baseline_sha256", "current_sha256", "candidate_sha256")
+
+
+def manifest_location(row):
+    if row["path"] is None:
+        return "No resource supplied"
+    labels = [code(row["path"])]
+    if resource := row.get("resource"):
+        position = f"document {resource['document']}"
+        if "item" in resource:
+            position += f", item {resource['item']}"
+        labels.append(position)
+        name = resource.get("name")
+        namespace = resource.get("namespace")
+        if name and namespace:
+            labels.append(code(f"{namespace}/{name}"))
+        elif name:
+            labels.append(code(name))
+        elif namespace:
+            labels.append(f"namespace {code(namespace)}")
+    return "<br>".join(labels)
 
 
 def render_current_check(report) -> str:
@@ -21,18 +41,24 @@ def render_current_check(report) -> str:
     expected = report["expectation"]
     passed = report["passed"]
     result = "Passed" if passed else "Failed"
+    kubernetes = report.get("rule_format") == "kubernetes"
+    inputs = "The extracted native rules" if kubernetes else "The supplied files"
     lines = [
         f"## Current rule files for {code(report['candidate'])}", "",
         f"**{result}** for {code('--expect ' + expected)}. Current state {code(status)}.",
-        STATE_DESCRIPTIONS[status], "",
+        STATE_DESCRIPTIONS[status].format(inputs=inputs), "",
     ]
     if not passed:
+        order = "manifest and resource order" if kubernetes else "supplied file order"
         if expected == "baseline" and status == "candidate":
             lines.append("The highlighted slots differ from the baseline. Use `--expect candidate` for a post-change check.")
         elif expected == "baseline":
-            lines.append("Check the highlighted slots against the recorded baseline and verify the supplied file order.")
+            lines.append(f"Check the highlighted slots against the recorded baseline and verify the {order}.")
         elif status == "partial" and expected == "either":
-            lines.append("Choose one complete rule set for the highlighted slots and verify the supplied file order.")
+            lines.append(f"Choose one complete rule set for the highlighted slots and verify the {order}.")
+        elif kubernetes:
+            lines.append("Review the highlighted slots. Use `--diff --rule-format kubernetes` with the same `--against` "
+                         "manifest paths to see the changes from the extracted native rules to the candidate.")
         else:
             lines.append("Review the highlighted slots. Use `--diff` with the same `--against` paths "
                          "to see the changes from the local files to the candidate.")
@@ -44,11 +70,20 @@ def render_current_check(report) -> str:
     width = 12
     for pair in pairwise(digests):
         width = max(width, len(commonprefix(pair)) + 1)
-    lines.extend(["SHA-256 prefixes are shown in replay order. An absent file has no digest.", "",
-                  "| Slot | Supplied path | Matches | Baseline | Current | Candidate |",
+    caption = "SHA-256 prefixes are shown in replay order. An absent file has no digest."
+    source_column = "Supplied path"
+    if kubernetes:
+        caption = ("Each current SHA-256 prefix identifies the exact native rule YAML bytes generated from a local "
+                   "Kubernetes `PrometheusRule`. Document and list item numbers start at 1.")
+        source_column = "Manifest and PrometheusRule"
+    lines.extend([caption, "",
+                  f"| Slot | {source_column} | Matches | Baseline | Current | Candidate |",
                   "| ---: | --- | --- | --- | --- | --- |"])
     for row in files:
-        path = code(row["path"]) if row["path"] is not None else "No file supplied"
+        if kubernetes:
+            path = manifest_location(row)
+        else:
+            path = code(row["path"]) if row["path"] is not None else "No file supplied"
         match = row["match"]
         if expected == "either":
             highlight = match == "neither" or (status == "partial" and match != "both")

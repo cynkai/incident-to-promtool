@@ -1,18 +1,42 @@
 """Run the current-rules check and publish completed JSON reports to GitHub Actions."""
 
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 
 ACTION_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ACTION_ROOT))
 from candidate_state_report import STATE_DESCRIPTIONS, render_current_check
+
+
+@contextmanager
+def check_python(rule_format):
+    if rule_format == "prometheus":
+        yield [sys.executable, "-E", "-S"]
+        return
+
+    # An active venv or system installation can supply PyYAML without network access.
+    probe = "import sys, yaml; sys.exit(yaml.__version__.split('.')[0] != '6')"
+    if subprocess.run([sys.executable, "-I", "-c", probe], stderr=subprocess.DEVNULL).returncode == 0:
+        yield [sys.executable, "-E", "-s"]
+        return
+
+    with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], prefix="current-rules-venv-") as directory:
+        python = Path(directory) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        try:
+            subprocess.run([sys.executable, "-I", "-m", "venv", directory], check=True)
+            subprocess.run([python, "-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-deps",
+                            "PyYAML==6.0.3"], check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError("Kubernetes rule checks require PyYAML 6. Could not install PyYAML==6.0.3 in a temporary "
+                             "environment. For offline runs, install it in the action's python3 environment.") from error
+        yield [str(python), "-E", "-s"]
 
 
 def publish_summary(report):
@@ -39,9 +63,12 @@ def main():
     rules = [line.removesuffix("\r") for line in os.environ.get("INCIDENT_RULES", "").split("\n") if line.strip()]
     if not archive or not rules:
         raise ValueError("provide an archive and at least one rule file")
+    rule_format = os.environ.get("INCIDENT_RULE_FORMAT", "prometheus")
+    if rule_format not in ("prometheus", "kubernetes"):
+        raise ValueError("rule-format must be prometheus or kubernetes")
     command = [
-        sys.executable, "-E", "-S", str(ACTION_ROOT / "incident_to_promtool.py"), "export-candidate",
-        "--check-current", "--format=json",
+        str(ACTION_ROOT / "incident_to_promtool.py"), "export-candidate",
+        "--check-current", "--format=json", f"--rule-format={rule_format}",
         f"--expect={os.environ.get('INCIDENT_EXPECT', 'either')}", *(f"--against={rule}" for rule in rules),
     ]
     if candidate := os.environ.get("INCIDENT_CANDIDATE"):
@@ -57,7 +84,8 @@ def main():
             token = secrets.token_hex(16)
             print(f"::stop-commands::{token}", flush=True)
             try:
-                code = subprocess.run(command, stdout=output).returncode
+                with check_python(rule_format) as python:
+                    code = subprocess.run([*python, *command], stdout=output).returncode
             finally:
                 print(f"::{token}::", flush=True)
         if code not in (0, 1):

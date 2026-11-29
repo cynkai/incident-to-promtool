@@ -24,6 +24,8 @@ The ten-minute replay checks that `PaymentErrorsHigh` is quiet at **1m30s** and 
 | Baseline (`for: 6m`) | 1/2 | 9m30s | Missed |
 | Default candidate (`for: 2m`) | 2/2 | 5m30s | Met |
 
+Deploying this alert with Helm or Kustomize? Check that the rendered `PrometheusRule` still has the rule that fired at 5m30s. [Verify a rendered PrometheusRule](#verify-a-rendered-prometheusrule)
+
 Try two hold times one second apart. The rule evaluates every 30 seconds. With `3m30s` it fires exactly at **7m**. With `3m31s` it first fires at **7m30s**, and the command exits **1**.
 
 ```sh
@@ -133,7 +135,7 @@ incident-to-promtool export-candidate holdout-passing.zip --output-dir winning-r
 incident-to-promtool export-candidate holdout-passing.zip --check-current --against winning-rules/rules-1.yml --expect candidate
 ```
 
-The check reads the local files and verifies the rule payloads in the ZIP. It compares exact bytes, including comments and line endings. With multiple files, repeat `--against` in replay order. The report identifies each file by its position, path and digest.
+The check reads the local files and verifies the rule payloads in the ZIP. For native Prometheus files it compares exact bytes, including comments and line endings. With multiple files, repeat `--against` in replay order. The report identifies each file by its position, path and digest. [Check rendered Kubernetes manifests](#verify-a-rendered-prometheusrule)
 
 | Reported state | What the supplied files match |
 | --- | --- |
@@ -157,6 +159,37 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 ```
 
 For multiple files use a YAML block scalar for `rules`, one path per line. If the archive contains multiple passing candidates, supply `candidate` with the exact name. The step publishes `status`, `passed` and `report-path` on both matches and mismatches. [Action inputs and outputs](check-current/action.yml)
+
+### Verify a rendered PrometheusRule
+
+In the payment example, reducing `PaymentErrorsHigh`'s `for` from 6m to 2m makes it fire at 5m30s, within the 7m deadline. A reviewer can check that a later Helm or Kustomize render still contains the tested rule. Run the example from a clone with `promtool` available.
+
+```sh
+python3 -m pip install '.[kubernetes]'
+incident-to-promtool demo/demo.json --matrix demo/incident.matrix.json --output payment.test.yml
+incident-to-promtool compare-candidates payment.test.yml --rule-format kubernetes \
+  --before demo/kubernetes/before.yml --candidate 'PaymentErrorsHigh 2m' demo/kubernetes/after.yml \
+  --timeline-alertname PaymentErrorsHigh --timeline-end 10m --timeline-fire-by 7m \
+  --export-passing passing-rules.zip --include-baseline --include-evidence
+incident-to-promtool export-candidate passing-rules.zip --check-current --expect candidate \
+  --rule-format kubernetes --against demo/kubernetes/after.yml
+```
+
+Supply the rendered manifests for your deployment in replay order. Each extracted `PrometheusRule` occupies one slot. The report gives its source file, document number, list item when applicable, and the resource name and namespace when present. The hash covers the native rule YAML produced by the same converter used during replay. A new `metadata.resourceVersion` leaves that hash unchanged. A change to a rule's `for` changes it. Exact output bytes and resource order matter.
+
+Use the same archive in CI after rendering the manifests.
+
+```yaml
+- name: Check rendered payment alert
+  uses: cynkai/incident-to-promtool/check-current@main
+  with:
+    archive: review/passing-rules.zip
+    rules: rendered/payment.yaml
+    rule-format: kubernetes
+    expect: candidate
+```
+
+The action reuses PyYAML 6 from the runner's Python environment when available. Otherwise Kubernetes mode installs it in a temporary virtual environment. For a runnable example in your fork, choose `kubernetes` in **Payment replay demo → Run workflow**. The `payment-kubernetes-review` artifact contains a metadata-only redeploy, an edited alert and the resulting reports. Use `--diff --rule-format kubernetes --against edited.yml` to inspect a patch for the extracted native `rules-N.yml` files. [Example drift report](demo/kubernetes/current-rules-drift.md) · [Run the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 ### Run the demos from a clone
 
@@ -438,7 +471,7 @@ incident-to-promtool export-candidate spike-passing.zip --explain --also-passed 
 incident-to-promtool export-candidate holdout-passing.zip --diff
 ```
 
-현재 운영 설정과 비교하려면 `--against current.rules.yml`을 추가하세요. 이 방식은 이전 ZIP(v1·v2)에서도 동작합니다. 입력은 네이티브 Prometheus 룰입니다. 파일이 여러 개면 평가 순서대로 `--against`를 반복하세요. 패치의 `rules-1.yml`, `rules-2.yml`은 각 순서의 파일에 대응합니다. 후보가 여러 개면 `--candidate 'NAME'`으로 선택하고, 비교한 내용이 같으면 빈 패치가 출력됩니다.
+현재 운영 설정과 비교하려면 `--against current.rules.yml`을 추가하세요. 이 방식은 이전 ZIP(v1·v2)에서도 동작합니다. 기본 입력은 네이티브 Prometheus 룰이며, 렌더링된 매니페스트에는 `--rule-format kubernetes`를 지정합니다. 파일이 여러 개면 평가 순서대로 `--against`를 반복하세요. 패치의 `rules-1.yml`, `rules-2.yml`은 각 순서의 네이티브 룰 파일에 대응합니다. 후보가 여러 개면 `--candidate 'NAME'`으로 선택하고, 비교한 내용이 같으면 빈 패치가 출력됩니다.
 
 #### 패치 전후에 로컬 룰의 상태 확인
 
@@ -449,7 +482,7 @@ incident-to-promtool export-candidate holdout-passing.zip --check-current \
   --against current.rules.yml --expect baseline --format json
 ```
 
-기댓값을 생략하면 기준 룰과 후보 중 어느 한쪽 전체와 일치할 때 통과합니다. 파일 여러 개 중 일부만 후보로 바뀌면 `partial`, 어느 쪽에도 없는 변경이 한 곳이라도 있으면 `drifted`입니다. 주석만 달라져도 감지합니다. 종료 코드 `0`은 일치, `1`은 판정이 완료된 불일치, `2`는 입력 오류입니다. [GitHub Actions에서 적용 전후 검사하기](#check-the-rules-before-and-after-a-change)
+기댓값을 생략하면 기준 룰과 후보 중 어느 한쪽 전체와 일치할 때 통과합니다. 파일 여러 개 중 일부만 후보로 바뀌면 `partial`, 어느 쪽에도 없는 변경이 한 곳이라도 있으면 `drifted`입니다. 네이티브 파일에서는 주석만 달라져도 감지합니다. 종료 코드 `0`은 일치, `1`은 판정이 완료된 불일치, `2`는 입력 오류입니다. [GitHub Actions에서 적용 전후 검사하기](#check-the-rules-before-and-after-a-change)
 
 ### 알람 발화 타임라인
 
@@ -938,6 +971,8 @@ python3 incident_to_promtool.py compare demo/generated/kubernetes.test.yml \
 `export-rules`의 출력 디렉터리는 새 경로여야 하며 상위 디렉터리는 미리 만듭니다. 입력에 등장하는 순서대로 리소스 하나당 `rules-1.yml`, `rules-2.yml` 형식의 `promtool` 룰 파일이 생성됩니다. 의존하는 기록 룰이 있으면 해당 매니페스트도 입력으로 제공하고, 테스트를 생성할 때 필요한 출력 파일을 `--rule-file`로 하나씩 지정하세요.
 
 렌더링된 다중 문서 YAML, Kubernetes `v1/List`, `monitoring.coreos.com/v1`의 `PrometheusRuleList`를 읽을 수 있습니다. 같은 입력에 들어 있는 다른 종류의 리소스는 건너뜁니다. Git 커밋 간 비교에도 `--rule-format kubernetes`를 추가하고 `--rule-file`에 매니페스트 경로를 지정합니다.
+
+검토를 통과한 후보와 배포용 매니페스트를 대조하려면 `export-candidate passing-rules.zip --check-current --expect candidate --rule-format kubernetes --against rendered.yml`을 실행하세요. 보고서에는 매니페스트 경로, 1부터 시작하는 문서·목록 항목 번호, 리소스에 기재된 네임스페이스와 이름이 표시됩니다. 비교 대상은 재생 때와 같은 방식으로 `spec.groups`에서 생성한 네이티브 YAML입니다. 공개 예제에서는 `metadata.resourceVersion`이 바뀐 재배포가 통과하고 `for: 2m`을 `4m`으로 바꾼 룰은 `drifted`로 판정됩니다. [재현 명령과 Action 설정](#verify-a-rendered-prometheusrule)
 
 평가는 매니페스트에 선언된 Prometheus 룰을 기준으로 합니다. Operator가 Prometheus에서 무시하는 Thanos Ruler 전용 `partial_response_strategy`는 내보낼 때 제외합니다. Operator admission 단계의 변경과 `enforcedNamespaceLabel` 적용은 범위 밖입니다. [Prometheus Operator API 문서](https://prometheus-operator.dev/docs/api-reference/api/)
 

@@ -107,7 +107,11 @@ def export_candidate_main(argv):
     mode.add_argument("--output-dir", type=Path, metavar="NEW",
                       help="new directory for rules-1.yml, rules-2.yml, etc.")
     parser.add_argument("--against", metavar="RULE", type=Path, action="append",
-                        help="local native rule files for --diff or --check-current (repeat in replay order)")
+                        help="local rule files or rendered manifests for --diff or --check-current "
+                             "(repeat in replay order)")
+    parser.add_argument("--rule-format", choices=("prometheus", "kubernetes"),
+                        help="format of --against files (default: prometheus). Kubernetes manifests are "
+                             "converted to the same native rule files used for replay")
     parser.add_argument("--expect", choices=("either", "baseline", "candidate"),
                         help="with --check-current, require an exact match to this version (default: either)")
     parser.add_argument("--candidate", metavar="NAME",
@@ -124,6 +128,8 @@ def export_candidate_main(argv):
         parser.error("--candidate requires --output-dir, --explain, --diff or --check-current")
     if args.against is not None and not (args.diff or args.check_current):
         parser.error("--against requires --diff or --check-current")
+    if args.rule_format is not None and not args.against:
+        parser.error("--rule-format requires --against RULE")
     if args.check_current and not args.against:
         parser.error("--check-current requires at least one --against RULE")
     if args.expect is not None and not args.check_current:
@@ -142,12 +148,14 @@ def export_candidate_main(argv):
         elif args.diff:
             from candidate_diff import candidate_rule_diff
 
-            sys.stdout.buffer.write(candidate_rule_diff(args.archive, args.candidate, args.against))
+            sys.stdout.buffer.write(candidate_rule_diff(args.archive, args.candidate, args.against,
+                                                       rule_format=args.rule_format or "prometheus"))
         elif args.check_current:
             from candidate_state import check_current_rules
             from candidate_state_report import render_current_check
 
-            report = check_current_rules(args.archive, args.candidate, args.against, args.expect or "either")
+            report = check_current_rules(args.archive, args.candidate, args.against, args.expect or "either",
+                                         rule_format=args.rule_format or "prometheus")
             document = review_json_bytes(report) if args.format == "json" else render_current_check(report).encode("utf-8")
             sys.stdout.buffer.write(document)
             return 0 if report["passed"] else 1
