@@ -26,6 +26,8 @@ The ten-minute replay checks that `PaymentErrorsHigh` is quiet at **1m30s** and 
 
 Deploying this alert with Helm or Kustomize? Check that the rendered `PrometheusRule` still has the rule that fired at 5m30s. [Verify a rendered PrometheusRule](#verify-a-rendered-prometheusrule) · [See the edits that made it miss the deadline](#explain-a-change-to-an-alert)
 
+Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. [Replay the receiver check](#check-which-alertmanager-receiver-matches)
+
 Try two hold times one second apart. The rule evaluates every 30 seconds. With `3m30s` it fires exactly at **7m**. With `3m31s` it first fires at **7m30s**, and the command exits **1**.
 
 ```sh
@@ -199,6 +201,37 @@ incident-to-promtool export-candidate passing-rules.zip --check-current \
 ```
 
 Run this in the same `named-rules/` directory. Each label or annotation change includes its exact `key`, `reference_value` and `current_value` in JSON. A missing key appears as `null`, and a configured empty value appears as `""`. In a Kubernetes manifest these settings live under `spec.groups`. A rule inherits group labels and overrides them by key. Templates appear as configured. The demo's `metadata-replay.md` shows the labels and annotations observed during replay.
+
+### Check which Alertmanager receiver matches
+
+Run this from a clone with `amtool` (from the Alertmanager release you use) on your `PATH`. The example replays the labels of a saved payment webhook against a local routing configuration. [Sample webhook](demo/alertmanager.webhook.json) · [Routing configuration](demo/payment-routing.yml)
+
+```sh
+python3 -m pip install '.[routing]'
+incident-to-promtool check-routing demo/alertmanager.webhook.json \
+  --config demo/payment-routing.yml --expect-receiver payments-oncall
+```
+
+To test a routing change on a pull request, supply your own webhook, proposed Alertmanager YAML and expected receiver. For routes that use `continue: true`, repeat `--expect-receiver` for every intended receiver. Each alert must match exactly that set. Exit code **0** means all alerts matched, **1** means at least one matched a different set, and **2** means the check could not run. Add `--format json` for per-alert labels, selected receivers and verdicts, or `--amtool PATH` to select a binary.
+
+The Kubernetes payment demo also exercises a **rule** change against the *same* routing configuration. Two `promtool test rules` checks confirm the labels and annotations at 7m on the recorded samples. The demo then passes those labels, including `alertname`, to `amtool`.
+
+| Payment rule | First firing | Severity at 7m | Selected receiver | Expected `payments-oncall` |
+| --- | --- | --- | --- | --- |
+| Reviewed | 5m30s | `page` | `payments-oncall` | Pass |
+| Edited | 5m30s | `warning` | `payments-triage` | Fail |
+
+Select `kubernetes` in the **Payment replay demo** workflow. From `named-rules/routing/` in the extracted `payment-kubernetes-review` artifact, rerun both label checks and the two receiver checks. The last command exits **1**. [Open the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+
+```sh
+promtool test rules reviewed-7m.test.yml edited-7m.test.yml
+incident-to-promtool check-routing reviewed.webhook.json --config alertmanager.yml --expect-receiver payments-oncall
+incident-to-promtool check-routing edited.webhook.json --config alertmanager.yml --expect-receiver payments-oncall
+```
+
+The check uses each alert's own labels, including any external labels present in the webhook. It ignores the webhook's historical `receiver` and runs `amtool` in its default matcher mode. The result describes label matching in the local route tree. Silences, inhibition, mute or active time intervals and notification delivery take effect separately in a running Alertmanager.
+
+Use a complete webhook with at least one alert. A positive `truncatedAlerts` count means the capture omitted alerts and the check exits **2**. Configured receiver names containing commas or line breaks also produce an input error because `amtool config routes test` prints receiver names as a single comma-separated line.
 
 ### Verify a rendered PrometheusRule
 
@@ -1449,6 +1482,8 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 - `resolved` 항목은 건너뜁니다. 일치하는 발화 알람이 없거나 `truncatedAlerts`가 0보다 큰 웹훅은 오류로 처리합니다. 조용해야 하는 시점은 `alerts: []`로 지정하세요.
 
 라우팅, 사일런스, 억제 설정은 웹훅에 포함된 알람 집합에 영향을 줍니다. 선택한 평가 시점에 해당 알람에서 기대하는 발화 인스턴스 전체를 담은 웹훅을 사용하세요.
+
+웹훅의 각 경보가 새 Alertmanager 설정에서 어느 수신자로 연결되는지는 `check-routing`으로 검사합니다. 예를 들어 결제 경보의 `severity`를 `page`에서 `warning`으로 바꾸면 최초 발화는 여전히 5분 30초지만, 예제 설정에서 수신자는 `payments-oncall`에서 `payments-triage`로 바뀝니다. [로컬에서 수신자 검사 실행](#check-which-alertmanager-receiver-matches)
 
 결제 예제는 조용한 시점을 수동으로 지정하고, 장애 시작 5분 시점의 발화 기대값은 합성 웹훅에서 읽습니다.
 

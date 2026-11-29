@@ -15,7 +15,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['3.9.0', '3.11.0']
+        include:
+          - version: '3.9.0'
+            amtool: '0.28.1'
+          - version: '3.11.0'
+            amtool: '0.35.1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -24,11 +28,19 @@ jobs:
         env:
           VERSION: ${{ matrix.version }}
         run: bash scripts/install-promtool.sh "$VERSION" "$RUNNER_TEMP"
+      - name: Download and verify amtool
+        env:
+          VERSION: ${{ matrix.amtool }}
+        run: |
+          bash scripts/install-amtool.sh "$VERSION" "$RUNNER_TEMP"
+          "$RUNNER_TEMP/amtool" --version | grep -F "amtool, version $VERSION ("
       - name: Set up test environment
         run: |
           python3 -m venv "$RUNNER_TEMP/test-venv"
           "$RUNNER_TEMP/test-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
       - name: Run tests
+        env:
+          AMTOOL: ${{ runner.temp }}/amtool
         run: |
           PROMTOOL="$RUNNER_TEMP/promtool" "$RUNNER_TEMP/test-venv/bin/python" -m unittest discover -s tests -v
       - name: Run the quickstart from outside the checkout
@@ -187,6 +199,29 @@ jobs:
           "$build_python" -m build --outdir "$smoke/dist"
           wheels=("$smoke"/dist/*.whl)
           [[ ${#wheels[@]} -eq 1 && -f ${wheels[0]} ]]
+          python3 -m venv "$smoke/routing-venv"
+          "$smoke/routing-venv/bin/python" -m pip install --disable-pip-version-check "${wheels[0]}[routing]"
+          (
+            cd "$smoke"
+            unset PYTHONPATH
+            routing=("$smoke/routing-venv/bin/incident-to-promtool" check-routing "$GITHUB_WORKSPACE/demo/alertmanager.webhook.json"
+                     --config "$GITHUB_WORKSPACE/demo/payment-routing.yml" --amtool "$RUNNER_TEMP/amtool" --format json)
+            "${routing[@]}" --expect-receiver payments-oncall > routing-pass.json
+            status=0
+            "${routing[@]}" --expect-receiver payments-triage > routing-fail.json || status=$?
+            test "$status" -eq 1
+            "$smoke/routing-venv/bin/python" -I - <<'PY'
+          import json
+          from pathlib import Path
+
+          for path, expected, passed in (("routing-pass.json", "payments-oncall", True),
+                                         ("routing-fail.json", "payments-triage", False)):
+              report = json.loads(Path(path).read_bytes())
+              alert, = report["alerts"]
+              assert report["expected_receivers"] == [expected] and report["passed"] is passed
+              assert alert["receivers"] == ["payments-oncall"] and alert["passed"] is passed
+          PY
+          )
           python3 -m venv "$smoke/venv"
           "$smoke/venv/bin/python" -m pip install --no-index --no-deps "${wheels[0]}"
           cli="$smoke/venv/bin/incident-to-promtool"
