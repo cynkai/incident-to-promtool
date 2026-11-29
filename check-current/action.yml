@@ -13,6 +13,9 @@ inputs:
   compare-rule-names:
     description: Report alert and recording rule name counts that differ from the baseline or candidate. Requires PyYAML 6.
     required: false
+  compare-rule-fields:
+    description: Report field changes such as expression and firing delay for rules uniquely matched by group, type and name against the baseline or candidate. Requires PyYAML 6.
+    required: false
   candidate:
     description: Exact passing candidate name. Optional when the archive has a single passing candidate.
     required: false
@@ -41,6 +44,7 @@ runs:
         INCIDENT_RULES: ${{ inputs.rules }}
         INCIDENT_RULE_FORMAT: ${{ inputs.rule-format }}
         INCIDENT_COMPARE_RULE_NAMES: ${{ inputs.compare-rule-names }}
+        INCIDENT_COMPARE_RULE_FIELDS: ${{ inputs.compare-rule-fields }}
         INCIDENT_CANDIDATE: ${{ inputs.candidate }}
         INCIDENT_EXPECT: ${{ inputs.expect }}
       run: python3 -I "$INCIDENT_ACTION_PATH/run.py"

@@ -117,6 +117,9 @@ def export_candidate_main(argv):
     parser.add_argument("--compare-rule-names", choices=("baseline", "candidate"),
                         help="with --check-current, also show which alert and recording rule name counts differ "
                              "from this archived version (requires PyYAML)")
+    parser.add_argument("--compare-rule-fields", choices=("baseline", "candidate"),
+                        help="with --check-current, show changes to expr and alert timing fields for rules "
+                             "matched by group, kind and name against this archived version (requires PyYAML)")
     parser.add_argument("--candidate", metavar="NAME",
                         help="exact passing candidate name (optional for a sole candidate)")
     parser.add_argument("--format", choices=("markdown", "json"),
@@ -139,6 +142,8 @@ def export_candidate_main(argv):
         parser.error("--expect requires --check-current")
     if args.compare_rule_names is not None and not args.check_current:
         parser.error("--compare-rule-names requires --check-current")
+    if args.compare_rule_fields is not None and not args.check_current:
+        parser.error("--compare-rule-fields requires --check-current")
     if args.format is not None and not (args.explain or args.check_current):
         parser.error("--format requires --explain or --check-current")
     if args.also_passed and not args.explain:
@@ -161,7 +166,8 @@ def export_candidate_main(argv):
 
             report = check_current_rules(args.archive, args.candidate, args.against, args.expect or "either",
                                          rule_format=args.rule_format or "prometheus",
-                                         compare_rule_names=args.compare_rule_names)
+                                         compare_rule_names=args.compare_rule_names,
+                                         compare_rule_fields=args.compare_rule_fields)
             document = review_json_bytes(report) if args.format == "json" else render_current_check(report).encode("utf-8")
             sys.stdout.buffer.write(document)
             return 0 if report["passed"] else 1

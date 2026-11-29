@@ -508,19 +508,34 @@ jobs:
           compare-rule-names: candidate
           expect: candidate
 
-      - name: Verify the missing alert and restore the three reviewed resources
+      - name: Identify changed fields on an alert with the same name
+        id: fields
+        continue-on-error: true
+        uses: ./check-current
+        with:
+          archive: kubernetes-review/named-rules/passing-rules.zip
+          rules: kubernetes-review/named-rules/changed-fields.yml
+          rule-format: kubernetes
+          compare-rule-names: candidate
+          compare-rule-fields: candidate
+          expect: candidate
+
+      - name: Verify the rule diagnostics, replay impact and restored resources
         env:
           VERDICT: ${{ steps.names.outcome }}/${{ steps.names.outputs.status }}/${{ steps.names.outputs.passed }}
           REPORT: ${{ steps.names.outputs.report-path }}
+          FIELD_VERDICT: ${{ steps.fields.outcome }}/${{ steps.fields.outputs.status }}/${{ steps.fields.outputs.passed }}
+          FIELD_REPORT: ${{ steps.fields.outputs.report-path }}
         shell: bash
         run: |
-          if [[ "$VERDICT" != failure/drifted/false ]]; then
-            echo "Unexpected verdict for the missing alert: $VERDICT" >&2
+          if [[ "$VERDICT" != failure/drifted/false || "$FIELD_VERDICT" != failure/drifted/false ]]; then
+            echo "Unexpected alert checks. Missing alert $VERDICT, edited fields $FIELD_VERDICT." >&2
             exit 1
           fi
           results=kubernetes-review/named-rules
           cp "$REPORT" "$results/current.json"
-          python3 - "$REPORT" <<'PY'
+          cp "$FIELD_REPORT" "$results/current-fields.json"
+          python3 - "$REPORT" "$FIELD_REPORT" <<'PY'
           import json
           import sys
           from pathlib import Path
@@ -533,14 +548,33 @@ jobs:
           if (first["match"] != "both" or shifted["match"] != "neither" or absent["current_sha256"] is not None
                   or shifted["current_sha256"] != absent["candidate_sha256"]):
               raise SystemExit("Expected the later recording rule to move from slot three to slot two.")
+
+          fields = json.loads(Path(sys.argv[2]).read_bytes())
+          expression = 'sum(rate(payment_http_requests_total{code="500"}[2m])) > '
+          changes = [
+              {"kind": "alert", "group": "payment", "name": "PaymentErrorsHigh",
+               "field": field, "reference_value": old, "current_value": new}
+              for field, old, new in (("expr", expression + "1", expression + "2"), ("for", "2m", "4m"))
+          ]
+          if (fields["rule_names"] != {"reference": "candidate", "changes": []}
+                  or fields["rule_fields"] != {"reference": "candidate", "changes": changes, "unpaired": []}):
+              raise SystemExit("Expected the same rule names and only the payment expression and duration to change.")
           PY
           cli=(python3 "$GITHUB_WORKSPACE/incident_to_promtool.py")
-          status=0
-          "${cli[@]}" export-candidate "$results/passing-rules.zip" --check-current --rule-format kubernetes \
-            --against "$results/without-payment.yml" --expect candidate --compare-rule-names candidate \
-            > "$results/current.md" || status=$?
-          if (( status != 1 )); then exit 1; fi
+          render_drift() {
+            local source=$1 report=$2 status=0
+            shift 2
+            "${cli[@]}" export-candidate "$results/passing-rules.zip" --check-current --rule-format kubernetes \
+              --against "$results/$source" --expect candidate --compare-rule-names candidate "$@" \
+              > "$results/$report" || status=$?
+            if (( status != 1 )); then echo "Expected drift in $source, got exit $status." >&2; return 1; fi
+          }
+          render_drift without-payment.yml current.md
+          render_drift changed-fields.yml current-fields.md --compare-rule-fields candidate
           cmp "$results/current.md" demo/kubernetes/missing-alert-name.md
+          cmp "$results/current-fields.md" demo/kubernetes/changed-rule-fields.md
+          sed -n '/^## Prometheus alert firing timeline$/,$p' "$results/field-replay.md" | cmp - demo/kubernetes/field-change-replay.md
+          cat "$results/field-replay.md" >> "$GITHUB_STEP_SUMMARY"
           cd "$results"
           "${cli[@]}" export-candidate passing-rules.zip --diff --rule-format kubernetes --against without-payment.yml > restore.patch
           check="$RUNNER_TEMP/named-rule-patch"
