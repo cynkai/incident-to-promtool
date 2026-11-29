@@ -1,0 +1,13 @@
+{
+  "start": "2025-01-01T00:00:00Z",
+  "end": "2025-01-01T00:12:00Z",
+  "sample_interval": "1m",
+  "evaluation_interval": "1m",
+  "selectors": ["worker_queue_depth{queue=\"payments\"}"],
+  "rule_files": ["baseline.rules.yml"],
+  "expectations": [
+    {"at": "0s", "alertname": "PaymentQueueBacklog", "alerts": []},
+    {"at": "2m", "alertname": "PaymentQueueBacklog", "alerts": [{"labels": {"queue": "payments"}}]},
+    {"at": "12m", "alertname": "PaymentQueueBacklog", "alerts": []}
+  ]
+}

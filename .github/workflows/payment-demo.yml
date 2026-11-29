@@ -1,16 +1,25 @@
 name: Payment replay demo
-run-name: Payment replay with candidate hold ${{ inputs.candidate_for }}
+run-name: ${{ (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario) || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
 
 on:
   workflow_dispatch:
     inputs:
+      scenario:
+        description: 'Choose the incident to replay.'
+        required: true
+        type: choice
+        default: firing
+        options:
+          - firing
+          - recovery
+          - flapping
       candidate_for:
-        description: 'How long the candidate alert condition must hold. Try 2m or 6m.'
+        description: 'Firing scenario only. How long the condition must hold. Try 2m or 6m.'
         required: true
         type: string
         default: '2m'
       compare_with_default:
-        description: 'Also compare the requested hold and the default 2m candidate side by side.'
+        description: 'Firing scenario only. Also compare the requested hold with the default 2m candidate.'
         type: boolean
         default: false
 
@@ -20,6 +29,7 @@ permissions:
 jobs:
   replay:
     name: Replay the payment incident
+    if: ${{ !inputs.scenario || inputs.scenario == 'firing' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -91,4 +101,30 @@ jobs:
         with:
           name: payment-candidates
           path: ${{ runner.temp }}/payment-candidates
+          if-no-files-found: error
+
+  queue:
+    name: Replay payment queue ${{ inputs.scenario }}
+    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download and verify promtool
+        run: bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
+
+      - name: Compare the queue alert rules
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          python3 incident_to_promtool.py demo "--$SCENARIO" --promtool "$RUNNER_TEMP/promtool" \
+            --output-dir "$RUNNER_TEMP/queue-replay" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the samples, rules, and comparison reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payment-queue-${{ inputs.scenario }}
+          path: ${{ runner.temp }}/queue-replay
           if-no-files-found: error

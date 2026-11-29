@@ -10,7 +10,7 @@ import sys
 SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent)]
 from incident_to_promtool import as_duration, coverage_failures, markdown_code, markdown_text, timeline_passed
-from replay_annotations import emit_replay_annotations, resolution_failure
+from replay_annotations import emit_replay_annotations, refire_failure, resolution_failure
 from replay_command import write_replay_script
 from step_summary import REPORT_OUTPUTS, append_step_summary, excerpt, fit_summary
 
@@ -59,6 +59,8 @@ def failure_examples(report):
             detail = f" ({', '.join(limits)})." if limits else "."
             if (resolution := check.get("resolution_gate")) and not resolution["passed"]:
                 detail += " " + resolution_failure(resolution, as_duration(check["end_offset_ms"]))
+            if (refires := check.get("refire_gate")) and not refires["passed"]:
+                detail += " " + refire_failure(refires, as_duration(check["end_offset_ms"]))
             yield f"\nTiming failure in {identifier(check['fixture_path'])} for {identifier(check['alertname'])}{detail}"
             break
     for check in report.get("bundle_coverage", {}).get("checks", ()):

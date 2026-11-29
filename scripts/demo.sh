@@ -2,11 +2,12 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: bash scripts/demo.sh [--timing | --coverage | --recovery] [--output-dir DIR]\n'
+    printf 'Usage: bash scripts/demo.sh [--timing | --coverage | --recovery | --flapping] [--output-dir DIR]\n'
     printf 'Use --timing to compare two versions of the payment alert against a firing deadline.\n'
     printf 'Use --coverage to replay two captures and see the effect of one missing scrape.\n'
     printf 'Use --recovery to compare when two payment queue alerts clear after the backlog drains.\n'
-    printf 'Use --output-dir with --coverage or --recovery to keep the replay inputs and reports in a new directory.\n'
+    printf 'Use --flapping to compare alert refires during a short dip in the queue backlog.\n'
+    printf 'Use --output-dir with --coverage, --recovery or --flapping to keep the replay inputs and reports.\n'
 }
 
 if [[ $# -eq 1 && ( $1 == -h || $1 == --help ) ]]; then
@@ -17,7 +18,7 @@ mode=checkpoints
 output_dir=
 while (( $# )); do
     case "$1" in
-        --timing|--coverage|--recovery)
+        --timing|--coverage|--recovery|--flapping)
             [[ $mode == checkpoints ]] || { usage >&2; exit 2; }
             mode=${1#--}
             ;;
@@ -30,7 +31,7 @@ while (( $# )); do
     esac
     shift
 done
-if [[ -n $output_dir && $mode != coverage && $mode != recovery ]]; then
+if [[ -n $output_dir && $mode != coverage && $mode != recovery && $mode != flapping ]]; then
     usage >&2
     exit 2
 fi
@@ -80,12 +81,12 @@ fi
         "$python" "$repo/scripts/demo-coverage.py" "$promtool" "$output_dir"
         exit
     fi
-    if [[ $mode == recovery ]]; then
-        recovery=("$python" "$repo/incident_to_promtool.py" demo --recovery --promtool "$promtool")
+    if [[ $mode == recovery || $mode == flapping ]]; then
+        queue_replay=("$python" "$repo/incident_to_promtool.py" demo "--$mode" --promtool "$promtool")
         if [[ -n $output_dir ]]; then
-            recovery+=(--output-dir "$output_dir")
+            queue_replay+=(--output-dir "$output_dir")
         fi
-        "${recovery[@]}"
+        "${queue_replay[@]}"
         exit
     fi
     incident="$repo/demo/demo.json"

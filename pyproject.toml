@@ -31,4 +31,7 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 "incident_to_promtool_demo.samples" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
-"incident_to_promtool_demo.samples.recovery" = ["incident.json", "incident.matrix.json", "baseline.rules.yml", "keep-firing.rules.yml"]
+"incident_to_promtool_demo.samples.recovery" = [
+    "incident.json", "incident.matrix.json", "baseline.rules.yml", "keep-firing.rules.yml",
+    "flapping.incident.json", "flapping.matrix.json", "long-hold.rules.yml",
+]

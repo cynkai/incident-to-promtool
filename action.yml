@@ -50,7 +50,7 @@ inputs:
     description: Show up to ten GitHub error annotations for failed checkpoint, timing, and sample coverage checks.
     default: 'true'
   timeline-alertname:
-    description: Alert name for the timing gate. Provide with timeline-end and at least one of timeline-max-delay, timeline-fire-by or timeline-resolve-by.
+    description: Alert name for the timing gate. Provide with timeline-end and at least one of timeline-max-delay, timeline-fire-by, timeline-resolve-by or timeline-max-refires.
     required: false
   timeline-end:
     description: Last inclusive evaluation offset for the timing gate, such as 10m.
@@ -63,6 +63,9 @@ inputs:
     required: false
   timeline-resolve-by:
     description: Latest allowed evaluation offset for the proposed alert to resolve and stay clear through timeline-end, such as 8m.
+    required: false
+  timeline-max-refires:
+    description: Maximum number of times the proposed alert may fire again after clearing. Use 0 to allow only its first firing.
     required: false
   timeline-fixture:
     description: Choose the timing gate fixture by its exact fixture path. Required for the timing gate when comparing multiple fixtures.
@@ -138,6 +141,7 @@ runs:
         INCIDENT_TIMELINE_MAX_DELAY: ${{ inputs.timeline-max-delay }}
         INCIDENT_TIMELINE_FIRE_BY: ${{ inputs.timeline-fire-by }}
         INCIDENT_TIMELINE_RESOLVE_BY: ${{ inputs.timeline-resolve-by }}
+        INCIDENT_TIMELINE_MAX_REFIRES: ${{ inputs.timeline-max-refires }}
         INCIDENT_TIMELINE_FIXTURE: ${{ inputs.timeline-fixture }}
         INCIDENT_TIMELINE_BUNDLE: ${{ inputs.timeline-bundle }}
         INCIDENT_TIMELINE_POLICY: ${{ inputs.timeline-policy }}

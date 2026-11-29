@@ -4,7 +4,8 @@ from collections import defaultdict
 from xml.etree import ElementTree
 
 from incident_to_promtool import (
-    XML_INVALID, as_duration, comparison_junit_suites, markdown_code, resolution_result, serialize_junit, timeline_passed,
+    XML_INVALID, as_duration, comparison_junit_suites, format_refire_count, markdown_code, refire_result,
+    resolution_result, serialize_junit, timeline_passed,
 )
 
 
@@ -52,16 +53,22 @@ def baseline_resolution(group):
 
 
 def print_timing_observations(candidates):
-    has_resolution = any(
-        "resolution_gate" in check for candidate in candidates for check in timeline_checks(candidate["comparison"])
-    )
+    checks = [check for candidate in candidates for check in timeline_checks(candidate["comparison"])]
+    has_resolution = any("resolution_gate" in check for check in checks)
+    has_refires = any("refire_gate" in check for check in checks)
     title = "First observed firing and final resolution" if has_resolution else "First observed firing"
+    if has_refires:
+        title = "First firing, final resolution and refires" if has_resolution else "First observed firing and refires"
     print(f"\n### {title}\n")
     print("Times are offsets from each test group's start.\n")
+    if has_refires:
+        print("Refires count new firing episodes after a quiet evaluation from 0s through each check's end.\n")
     headers = ["Candidate", "Incident fixture", "Alert", "Group", "Observation window",
                "Baseline first firing", "Candidate first firing"]
     if has_resolution:
         headers.append("Baseline final resolution")
+    if has_refires:
+        headers.append("Refires (baseline → candidate)")
     headers.append("Timing checks")
     table_row(headers)
     separators = ["---"] * len(headers)
@@ -75,6 +82,7 @@ def print_timing_observations(candidates):
         for check in timeline_checks(candidate["comparison"]):
             results = defaultdict(list)
             baseline_resolutions = {}
+            refire_counts = {}
             for key, limit_key, label in (
                 ("gate", "max_delay_ms", "Max delay"), ("deadline_gate", "fire_by_ms", "Fire by"),
             ):
@@ -87,12 +95,21 @@ def print_timing_observations(candidates):
                 for group in resolution["groups"]:
                     baseline_resolutions[group["group"]] = baseline_resolution(group)
                     results[group["group"]].append(f"Resolve by {limit} — {resolution_result(group)}")
+            if gate := check.get("refire_gate"):
+                for group in gate["groups"]:
+                    number = group["group"]
+                    before = format_refire_count(group["before_refires"])
+                    after = format_refire_count(group["after_refires"])
+                    refire_counts[number] = f"{before} → {after}"
+                    results[number].append(f"Max refires {gate['max_refires']} — {refire_result(group)}")
             window = f"{as_duration(check['start_offset_ms'])}–{as_duration(check['end_offset_ms'])}"
             for group in check["groups"]:
                 offsets = (group[side]["first_firing_offset_ms"] for side in ("before", "after"))
                 observed = [as_duration(offset) if offset is not None else "Not observed" for offset in offsets]
                 if has_resolution:
                     observed.append(baseline_resolutions.get(group["group"], "Not checked"))
+                if has_refires:
+                    observed.append(refire_counts.get(group["group"], "Not checked"))
                 table_row([
                     markdown_code(candidate["name"]), markdown_code(check["fixture_path"]), markdown_code(check["alertname"]),
                     group["group"], window, *observed, "<br>".join(results[group["group"]]) or "Not checked",

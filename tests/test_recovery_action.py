@@ -13,6 +13,7 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parents[1]
 PROMTOOL = shutil.which(os.environ.get("PROMTOOL", "promtool"))
 ALERT, FIXTURE = "PulseActive", "pulse.test.yml"
+REPEATED = "repeated pulse.test.yml"
 
 
 @unittest.skipUnless(PROMTOOL and shutil.which("git"), "Git and promtool are required for Action replay")
@@ -32,8 +33,10 @@ class RecoveryActionTests(unittest.TestCase):
             ],
         }]}
         (cls.repo / FIXTURE).write_text(json.dumps(fixture), encoding="utf-8")
+        fixture["tests"][0]["input_series"][0]["values"] = "0 1 1 0 1 0 1 0 0"
+        (cls.repo / REPEATED).write_text(json.dumps(fixture), encoding="utf-8")
         policy = {"schema_version": 1, "checks": [
-            {"alertname": ALERT, "end": "4m", "fire_by": "1m", "resolve_by": "3m"},
+            {"alertname": ALERT, "end": "4m", "fire_by": "1m", "resolve_by": "3m", "max_refires": 0},
         ]}
         (cls.repo / "timing.json").write_text(json.dumps(policy), encoding="utf-8")
         rule = f"groups:\n- name: pulse\n  rules:\n  - alert: {ALERT}\n    expr: pulse > 0\n"
@@ -76,9 +79,22 @@ class RecoveryActionTests(unittest.TestCase):
         result = subprocess.run(["bash", ROOT / "scripts/replay-action.sh"], env=env, capture_output=True,
                                 text=True, timeout=30)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        if status == 2:
+            self.assertFalse(outputs.exists())
+            self.assertEqual(summary.read_bytes(), prefix)
+            return {}, [], result.stderr
         values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
         annotations = [unquote(line) for line in result.stdout.splitlines() if line.startswith("::error ")]
         return values, annotations, summary.read_bytes()[len(prefix):].decode()
+
+    def assert_failure_replays(self, values):
+        script = Path(values["replay-script-path"])
+        replay = script.with_name("replayed.json")
+        command = ["sh", script, "--promtool", PROMTOOL, "--json-report", replay]
+        env = {**os.environ, "PATH": str(self.workspace) + os.pathsep + os.environ["PATH"]}
+        result = subprocess.run(command, cwd=self.repo, env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(replay.read_bytes(), Path(values["json-report-path"]).read_bytes())
 
     def test_resolution_only_failure_keeps_group_evidence_and_replays(self):
         values, annotations, preview = self.action(
@@ -92,13 +108,7 @@ class RecoveryActionTests(unittest.TestCase):
         for text in (annotation, preview):
             for expected in (ALERT, "group 1", "120s", "150s", "180s", "90s"):
                 self.assertIn(expected, text)
-        script = Path(values["replay-script-path"])
-        replay = script.with_name("replayed.json")
-        command = ["sh", script, "--promtool", PROMTOOL, "--json-report", replay]
-        env = {**os.environ, "PATH": str(self.workspace) + os.pathsep + os.environ["PATH"]}
-        result = subprocess.run(command, cwd=self.repo, env=env, capture_output=True, timeout=30)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(replay.read_bytes(), Path(values["json-report-path"]).read_bytes())
+        self.assert_failure_replays(values)
 
     def test_policy_accepts_recovery_at_the_deadline(self):
         values, annotations, _ = self.action(0, INCIDENT_TIMELINE_POLICY="timing.json")
@@ -106,6 +116,38 @@ class RecoveryActionTests(unittest.TestCase):
         check, = json.loads(Path(values["json-report-path"]).read_bytes())["timeline_policy"]["checks"]
         group, = check["resolution_gate"]["groups"]
         self.assertEqual((group["after_resolved_offset_ms"], group["status"]), (180_000, "passed"))
+        self.assertEqual(check["refire_gate"]["groups"][0]["after_refires"], 0)
+
+    def test_refire_only_gate_reports_first_excess_and_replays(self):
+        values, annotations, preview = self.action(
+            1, compact=True, INCIDENT_FIXTURE=REPEATED, INCIDENT_BEFORE_REF="HEAD", INCIDENT_AFTER_REF="HEAD^",
+            INCIDENT_TIMELINE_ALERTNAME=ALERT, INCIDENT_TIMELINE_END="4m", INCIDENT_TIMELINE_MAX_REFIRES="0",
+        )
+        self.assertEqual((values["newly-failed"], values["timeline-passed"]), ("0", "false"))
+        annotation, = annotations
+        for text in (annotation.lower(), preview.lower()):
+            for expected in ("group 1", "maximum refires 0", "refired 2 times", "120s", "baseline refired 0 times"):
+                self.assertIn(expected, text)
+        self.assert_failure_replays(values)
+
+    def test_refire_gate_distinguishes_silent_candidate_and_rejects_invalid_inputs(self):
+        timing = {"INCIDENT_TIMELINE_ALERTNAME": ALERT, "INCIDENT_TIMELINE_END": "4m"}
+        values, annotations, preview = self.action(
+            1, compact=True, INCIDENT_TIMELINE_MAX_REFIRES="0", INCIDENT_TIMELINE_FIRE_BY="60s",
+            INCIDENT_RULE_FILES="", INCIDENT_BEFORE_RULE_FILES="rules.yml", INCIDENT_AFTER_RULE_FILES="silent.yml", **timing,
+        )
+        self.assertEqual(values["timeline-passed"], "false")
+        annotation, = [line for line in annotations if "Alert timing failed" in line]
+        for text in (annotation.lower(), preview.lower()):
+            self.assertIn("maximum refires 0", text)
+            self.assertIn("no candidate firing observed through 240s", text)
+        for options, diagnostic in (
+            ({**timing, "INCIDENT_TIMELINE_MAX_REFIRES": "-1"}, "refires"),
+            ({"INCIDENT_TIMELINE_POLICY": "timing.json", "INCIDENT_TIMELINE_MAX_REFIRES": "0"}, "timeline-policy"),
+        ):
+            with self.subTest(options=options):
+                _, _, error = self.action(2, **options)
+                self.assertIn(diagnostic, error)
 
     def test_annotations_distinguish_continued_firing_from_no_candidate_firing(self):
         for options, reason in (

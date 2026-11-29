@@ -78,6 +78,20 @@ def resolution_failure(gate, end):
     return f"Resolve by {limit}. In group {group['group']}, {candidate}. {baseline}."
 
 
+def refire_failure(gate, end):
+    group = next(row for row in gate["groups"] if row["status"] != "passed")
+    after = group["after_refires"]
+    if after is None:
+        candidate = f"no candidate firing observed through {end}"
+    else:
+        excess = as_duration(group["first_excess_refire_offset_ms"])
+        candidate = f"candidate refired {after} {'time' if after == 1 else 'times'}, first exceeding the limit at {excess}"
+    before = group["before_refires"]
+    baseline = (f"No baseline firing observed through {end}" if before is None else
+                f"Baseline refired {before} {'time' if before == 1 else 'times'}")
+    return f"Maximum refires {gate['max_refires']}. In group {group['group']}, {candidate}. {baseline}."
+
+
 def timing_findings(report):
     checks = (report["timeline"],) if "timeline" in report else report.get("timeline_policy", {}).get("checks", ())
     for check in checks:
@@ -91,6 +105,8 @@ def timing_findings(report):
             reasons.append(deadline_failure(deadline, end))
         if (resolution := check.get("resolution_gate")) and not resolution["passed"]:
             reasons.append(resolution_failure(resolution, end))
+        if (refires := check.get("refire_gate")) and not refires["passed"]:
+            reasons.append(refire_failure(refires, end))
         bundle = check.get("bundle")
         path = bundle["path"] if bundle else check["fixture_path"]
         yield "Alert timing failed", path, " ".join(reasons)

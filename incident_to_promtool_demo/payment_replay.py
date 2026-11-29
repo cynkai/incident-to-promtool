@@ -52,13 +52,15 @@ def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
         description="Replay a captured payment error spike and check whether the candidate alert fires by 7m, "
-                    "or use --recovery to compare when two payment queue alerts clear.",
+                    "or use --recovery or --flapping to replay a payment queue incident.",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--candidate-for", metavar="DURATION",
                       help="how long the candidate alert condition must hold before firing (default: 2m)")
     mode.add_argument("--recovery", action="store_true",
                       help="demonstrate the 4m recovery deadline and succeed when only the held alert clears late")
+    mode.add_argument("--flapping", action="store_true",
+                      help="compare three alert retention choices across a brief queue dip and the final drain")
     parser.add_argument("--output-dir", type=Path, metavar="NEW", help="save the replay inputs and reports in a new directory")
     parser.add_argument("--promtool", metavar="PATH", default=os.environ.get("PROMTOOL") or "promtool",
                         help="promtool executable or path (default: PROMTOOL or promtool on PATH)")
@@ -80,10 +82,10 @@ def demo_main(argv):
     try:
         with TemporaryDirectory(prefix="incident-payment-") as temporary:
             workspace = Path(temporary)
-            if args.recovery:
-                from .recovery import run_recovery_demo
+            if args.recovery or args.flapping:
+                from .recovery import run_queue_demo
 
-                return run_recovery_demo(workspace, promtool, args.output_dir)
+                return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
             status = run_payment_replay(workspace, cli.as_duration(hold_ms), promtool)
             if args.output_dir is not None:
                 export_example(workspace, args.output_dir, CASE_FILES)
