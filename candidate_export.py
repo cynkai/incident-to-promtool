@@ -23,8 +23,10 @@ def list_candidates(archive):
     print_checkpoint_gate(manifest["gate"])
     if sweep := manifest.get("sweep"):
         print(f"Tested {', '.join(sweep['fields'])} for alert {sweep['alertname']!r}.")
-    if manifest["schema_version"] == 2:
+    if manifest["schema_version"] == 2 or manifest.get("include_evidence"):
         print("Use --explain to read the recorded Markdown or JSON evidence for a passing candidate.")
+    if "baseline_rules" in manifest:
+        print("Use --diff to compare a passing candidate with the recorded baseline.")
     if not candidates:
         print("No passing candidates in this archive.")
         return
@@ -86,15 +88,20 @@ def export_candidate(archive, name, destination, *, include_evidence=False):
 def export_candidate_main(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} export-candidate",
-        description="List passing candidates, read their recorded evidence, or export a tested native rule set.",
+        description="List passing candidates, inspect their evidence and rule changes, or export a tested native rule set.",
     )
     parser.add_argument("archive", type=Path, metavar="ARCHIVE", help="passing-rules archive from compare-candidates")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true", help="show the recorded checkpoint gate and passing candidates")
     mode.add_argument("--explain", action="store_true",
                       help="write the selected candidate's recorded report to stdout")
+    mode.add_argument("--diff", action="store_true",
+                      help="write a unified diff from the recorded native baseline to the selected candidate")
     mode.add_argument("--output-dir", type=Path, metavar="NEW",
                       help="new directory for rules-1.yml, rules-2.yml, etc.")
+    parser.add_argument("--against", metavar="RULE", type=Path, action="append",
+                        help="with --diff, use these local native rule files as the baseline, in the order given "
+                             "(repeat once per file)")
     parser.add_argument("--candidate", metavar="NAME",
                         help="exact passing candidate name (optional for a sole candidate)")
     parser.add_argument("--format", choices=("markdown", "json"),
@@ -106,7 +113,9 @@ def export_candidate_main(argv):
                         help="also export the recorded review.md and review.json with --output-dir")
     args = parser.parse_args(argv)
     if args.list and args.candidate is not None:
-        parser.error("--candidate requires --output-dir or --explain")
+        parser.error("--candidate requires --output-dir, --explain or --diff")
+    if args.against is not None and not args.diff:
+        parser.error("--against requires --diff")
     if args.format is not None and not args.explain:
         parser.error("--format requires --explain")
     if args.also_passed and not args.explain:
@@ -118,6 +127,10 @@ def export_candidate_main(argv):
             list_candidates(args.archive)
         elif args.explain:
             explain_candidate(args.archive, args.candidate, args.format or "markdown", args.also_passed)
+        elif args.diff:
+            from candidate_diff import candidate_rule_diff
+
+            sys.stdout.buffer.write(candidate_rule_diff(args.archive, args.candidate, args.against))
         else:
             export_candidate(args.archive, args.candidate, args.output_dir, include_evidence=args.include_evidence)
     except (OSError, ValueError) as exc:

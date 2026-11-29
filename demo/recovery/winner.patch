@@ -1,0 +1,18 @@
+diff --git a/rules-1.yml b/rules-1.yml
+--- a/rules-1.yml
++++ b/rules-1.yml
+@@ -1,7 +1,8 @@
+ groups:
+-  - name: payment-queue
+-    interval: 1m
+-    rules:
+-      - alert: PaymentQueueBacklog
+-        expr: worker_queue_depth{queue="payments"} > 100
+-        for: 1m
++- name: payment-queue
++  interval: 1m
++  rules:
++  - alert: PaymentQueueBacklog
++    expr: worker_queue_depth{queue="payments"} > 100
++    for: 1m
++    keep_firing_for: 1m

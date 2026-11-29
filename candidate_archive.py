@@ -59,6 +59,7 @@ class PassingRulesWriter:
         self.archive = archive
         self.include_evidence = include_evidence
         self.candidates = {}
+        self.baseline_rules = None
         self.members = set()
         self.finished = False
 
@@ -70,14 +71,26 @@ class PassingRulesWriter:
             self.members.add(member)
         return digest
 
+    def _store_rules(self, rules, label):
+        if not isinstance(rules, (list, tuple)) or not rules or not all(isinstance(rule, bytes) for rule in rules):
+            raise ValueError(f"{label} requires a nonempty list of native rule files")
+        return [self._store(rule) for rule in rules]
+
+    def add_baseline(self, rules):
+        if self.finished:
+            raise ValueError("passing rules archive already finalized")
+        if self.baseline_rules is not None:
+            raise ValueError("passing rules archive already has a baseline")
+        if type(self.include_evidence) is not bool:
+            raise ValueError("version 3 passing rules archive requires boolean include_evidence")
+        self.baseline_rules = self._store_rules(rules, "baseline")
+
     def add(self, name, rules, *, evidence=None):
         if self.finished:
             raise ValueError("passing rules archive already finalized")
         check_candidate_name(name)
         if name in self.candidates:
             raise ValueError(f"duplicate passing rules candidate {name!r}")
-        if not isinstance(rules, (list, tuple)) or not rules or not all(isinstance(rule, bytes) for rule in rules):
-            raise ValueError(f"candidate {name!r} requires a nonempty list of native rule files")
         if self.include_evidence:
             if not isinstance(evidence, dict) or evidence.keys() != EVIDENCE_EXTENSIONS.keys():
                 raise ValueError(f"candidate {name!r} requires both markdown and json evidence")
@@ -86,7 +99,7 @@ class PassingRulesWriter:
         elif evidence is not None:
             raise ValueError("passing rules archive writer requires include_evidence=True to store evidence")
 
-        row = {"name": name, "rules": [self._store(rule) for rule in rules]}
+        row = {"name": name, "rules": self._store_rules(rules, f"candidate {name!r}")}
         if self.include_evidence:
             row["evidence"] = {fmt: self._store(evidence[fmt], fmt) for fmt in EVIDENCE_EXTENSIONS}
         self.candidates[name] = row
@@ -97,6 +110,8 @@ class PassingRulesWriter:
         check_archive_options(gate, sweep)
         manifest = {"kind": KIND, "schema_version": 2 if self.include_evidence else 1,
                     "gate": gate, "candidates": list(self.candidates.values())}
+        if self.baseline_rules is not None:
+            manifest.update(schema_version=3, baseline_rules=self.baseline_rules, include_evidence=self.include_evidence)
         if sweep is not None:
             manifest["sweep"] = {"alertname": sweep["alertname"], "fields": sweep["fields"]}
         document = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8", "backslashreplace")
@@ -106,11 +121,25 @@ class PassingRulesWriter:
         self.finished = True
 
 
+def check_rule_digests(digests, label):
+    if (not isinstance(digests, list) or not digests
+            or not all(isinstance(digest, str) and SHA256.fullmatch(digest) for digest in digests)):
+        raise ValueError(f"{label} must contain lowercase SHA-256 digests")
+
+
 def manifest_candidates(manifest):
     if (not isinstance(manifest, dict) or manifest.get("kind") != KIND
-            or type(manifest.get("schema_version")) is not int or manifest["schema_version"] not in (1, 2)):
-        raise ValueError("expected a passing rules archive manifest with schema_version 1 or 2")
-    if set(manifest) - {"kind", "schema_version", "gate", "candidates", "sweep"}:
+            or type(manifest.get("schema_version")) is not int or manifest["schema_version"] not in (1, 2, 3)):
+        raise ValueError("expected a passing rules archive manifest with schema_version 1, 2 or 3")
+    allowed = {"kind", "schema_version", "gate", "candidates", "sweep"}
+    with_evidence = manifest["schema_version"] == 2
+    if manifest["schema_version"] == 3:
+        allowed.update(("baseline_rules", "include_evidence"))
+        check_rule_digests(manifest.get("baseline_rules"), "baseline_rules")
+        with_evidence = manifest.get("include_evidence")
+        if type(with_evidence) is not bool:
+            raise ValueError("version 3 passing rules archive requires boolean include_evidence")
+    if set(manifest) - allowed:
         raise ValueError("passing rules archive manifest contains unknown fields")
     if "sweep" in manifest and manifest["sweep"] is None:
         raise ValueError("passing rules archive sweep must be an object")
@@ -118,7 +147,6 @@ def manifest_candidates(manifest):
     if not isinstance(manifest.get("candidates"), list):
         raise ValueError("passing rules archive candidates must be an array")
     candidates = {}
-    with_evidence = manifest["schema_version"] == 2
     fields = {"name", "rules", "evidence"} if with_evidence else {"name", "rules"}
     for number, row in enumerate(manifest["candidates"], 1):
         if not isinstance(row, dict) or row.keys() != fields:
@@ -128,9 +156,7 @@ def manifest_candidates(manifest):
         check_candidate_name(name)
         if name in candidates:
             raise ValueError(f"duplicate passing rules candidate {name!r}")
-        if (not isinstance(rules, list) or not rules
-                or not all(isinstance(digest, str) and SHA256.fullmatch(digest) for digest in rules)):
-            raise ValueError(f"candidate {name!r} rules must contain lowercase SHA-256 digests")
+        check_rule_digests(rules, f"candidate {name!r} rules")
         # Read only the references validated here, even if a caller edits the public manifest.
         references = {"name": name, "rules": rules.copy()}
         if with_evidence:
@@ -161,6 +187,8 @@ class CandidateArchive:
     def __init__(self, archive, manifest, candidates, description):
         self.manifest = manifest
         self._version = manifest["schema_version"]
+        self._baseline_rules = tuple(manifest.get("baseline_rules", ()))
+        self._has_evidence = manifest.get("include_evidence", self._version == 2)
         self._archive = archive
         self._candidates = candidates
         self._description = description
@@ -187,24 +215,32 @@ class CandidateArchive:
             raise ValueError(f"unknown passing rules candidate {name!r}")
         return self._candidates[name]
 
-    def _read_content(self, name, digest, evidence_format=None):
+    def _read_content(self, label, digest, evidence_format=None):
         member = content_member(digest, evidence_format)
-        with zip_errors(f"{self._description}, candidate {name!r}"):
+        with zip_errors(f"{self._description}, {label}"):
             contents = read_member(self._archive, member, self._description)
         actual = hashlib.sha256(contents).hexdigest()
         if actual != digest:
             kind = f"{evidence_format} evidence" if evidence_format else "rule"
-            raise ValueError(f"candidate {name!r} {kind} SHA-256 mismatch: expected {digest}, actual {actual}")
+            raise ValueError(f"{label} {kind} SHA-256 mismatch: expected {digest}, actual {actual}")
         return contents
 
     def read_rules(self, candidate):
         row = self._select(candidate)
         for digest in row["rules"]:
-            yield self._read_content(row["name"], digest)
+            yield self._read_content(f"candidate {row['name']!r}", digest)
+
+    def read_baseline_rules(self):
+        if not self._baseline_rules:
+            raise ValueError(f"this version {self._version} archive contains no baseline rules. "
+                             "Use --diff --against RULE with local native files, or create an archive with "
+                             "compare-candidates --export-passing FILE --include-baseline.")
+        for digest in self._baseline_rules:
+            yield self._read_content("baseline", digest)
 
     def require_evidence(self):
-        if self._version == 1:
-            raise ValueError("this version 1 archive contains no candidate evidence. Create an archive with "
+        if not self._has_evidence:
+            raise ValueError(f"this version {self._version} archive contains no candidate evidence. Create an archive with "
                              "compare-candidates --export-passing FILE --include-evidence.")
 
     def read_evidence(self, candidate, format):
@@ -212,7 +248,7 @@ class CandidateArchive:
         if format not in ("markdown", "json"):
             raise ValueError("candidate evidence format must be markdown or json")
         row = self._select(candidate)
-        contents = self._read_content(row["name"], row["evidence"][format], format)
+        contents = self._read_content(f"candidate {row['name']!r}", row["evidence"][format], format)
         check_evidence_bytes(row["name"], format, contents)
         return contents
 
@@ -232,6 +268,7 @@ def open_candidate_archive(path):
                 raise ValueError(f"invalid passing rules archive manifest JSON: {exc}") from exc
             candidates = manifest_candidates(manifest)
             expected = {MANIFEST}
+            expected.update(rule_member(digest) for digest in manifest.get("baseline_rules", ()))
             for row in candidates.values():
                 expected.update(rule_member(digest) for digest in row["rules"])
                 expected.update(content_member(digest, fmt) for fmt, digest in row.get("evidence", {}).items())
