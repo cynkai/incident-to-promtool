@@ -4,13 +4,15 @@ import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
 import yaml
 
 
-CLI = [sys.executable, str(Path(__file__).resolve().parents[1] / "incident_to_promtool.py")]
+ROOT = Path(__file__).resolve().parents[1]
+CLI = [sys.executable, str(ROOT / "incident_to_promtool.py")]
 
 
 def recording(name, metric, expression):
@@ -46,7 +48,52 @@ def replay_edit(destination, promtool, source, report_name, first_firing_ms, fir
         raise SystemExit(f"Unexpected checkpoint or firing time in {report_name}.json.")
 
 
-def prepare(results, promtool):
+def check_payment_routing(destination, promtool, amtool):
+    routing = destination / "routing"
+    routing.mkdir()
+    shutil.copyfile(ROOT / "demo/payment-routing.yml", routing / "alertmanager.yml")
+    subprocess.run([*CLI, "export-rules", "../changed-metadata.yml", "--output-dir", "edited-rules"],
+                   cwd=routing, check=True)
+
+    original_fixture = json.loads((destination / "payment.test.yml").read_bytes())
+    for version, native in (("reviewed", "../native-candidate"), ("edited", "edited-rules")):
+        fixture = deepcopy(original_fixture)
+        group, = fixture["tests"]
+        checkpoint, = [row for row in group["alert_rule_test"]
+                       if row["eval_time"] == "420s" and row["alertname"] == "PaymentErrorsHigh"]
+        fixture["rule_files"] = [f"{native}/rules-{i}.yml" for i in (1, 2, 3)]
+        payment_group, = yaml.safe_load((routing / fixture["rule_files"][1]).read_bytes())["groups"]
+        alert, = payment_group["rules"]
+        checkpoint["exp_alerts"] = [{"exp_labels": alert["labels"], "exp_annotations": alert["annotations"]}]
+        group["alert_rule_test"] = [checkpoint]
+        (routing / f"{version}-7m.test.yml").write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
+
+    subprocess.run([promtool, "test", "rules", "reviewed-7m.test.yml", "edited-7m.test.yml"], cwd=routing, check=True)
+    for version, receiver in (("reviewed", "payments-oncall"), ("edited", "payments-triage")):
+        tested = json.loads((routing / f"{version}-7m.test.yml").read_bytes())
+        checkpoint, = tested["tests"][0]["alert_rule_test"]
+        firing, = checkpoint["exp_alerts"]
+        labels = {**firing["exp_labels"], "alertname": checkpoint["alertname"]}
+        webhook = {"alerts": [{"labels": labels, "annotations": firing["exp_annotations"]}]}
+        name = f"{version}.webhook.json"
+        (routing / name).write_text(json.dumps(webhook, indent=2) + "\n", encoding="utf-8")
+        passed = receiver == "payments-oncall"
+        for output_format, extension in (("json", "json"), ("markdown", "md")):
+            with (routing / f"{version}-route.{extension}").open("wb") as report:
+                result = subprocess.run([
+                    *CLI, "check-routing", name, "--config", "alertmanager.yml", "--expect-receiver", "payments-oncall",
+                    "--amtool", amtool, "--format", output_format,
+                ], cwd=routing, stdout=report)
+            if result.returncode != (0 if passed else 1):
+                raise SystemExit(f"Unexpected routing check exit {result.returncode} for {name}.")
+        report = json.loads((routing / f"{version}-route.json").read_bytes())
+        observed, = report["alerts"]
+        if (report["passed"] is not passed or report["expected_receivers"] != ["payments-oncall"]
+                or observed["labels"] != labels or observed["receivers"] != [receiver] or observed["passed"] is not passed):
+            raise SystemExit(f"Expected the tested {version} alert to match {receiver}.")
+
+
+def prepare(results, promtool, amtool):
     destination = results / "named-rules"
     destination.mkdir()
     requests = recording("payment-request-series", "payment:request_series", "count(payment_http_requests_total)")
@@ -93,6 +140,8 @@ def prepare(results, promtool):
                 first_firing_ms=None, firing_ticks=0, deadline_status="missing_after")
     replay_edit(destination, promtool, "changed-metadata.yml", "metadata-replay",
                 first_firing_ms=330_000, firing_ticks=10, deadline_status="passed")
+    if amtool is not None:
+        check_payment_routing(destination, promtool, amtool)
 
 
 def verify_diagnostics(directory):
@@ -133,8 +182,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--promtool", default="promtool")
     mode.add_argument("--verify-diagnostics", action="store_true", help="verify the three saved rule-state action reports")
+    parser.add_argument("--amtool", help="also check the receiver for each firing alert using this amtool executable")
     args = parser.parse_args()
     if args.verify_diagnostics:
         verify_diagnostics(args.results / "named-rules")
     else:
-        prepare(args.results, args.promtool)
+        prepare(args.results, args.promtool, args.amtool)

@@ -13,6 +13,7 @@ requires-python = ">=3.10"
 kubernetes = ["PyYAML>=6,<7"]
 planner = ["PyYAML>=6,<7"]
 review = ["PyYAML>=6,<7"]
+routing = ["PyYAML>=6,<7"]
 sweep = ["PyYAML>=6,<7"]
 
 [project.scripts]
@@ -23,7 +24,7 @@ Repository = "https://github.com/cynkai/incident-to-promtool"
 Issues = "https://github.com/cynkai/incident-to-promtool/issues"
 
 [tool.setuptools]
-py-modules = ["incident_to_promtool", "kubernetes_rules", "capture_planner", "fixture_inputs", "fixture_archive",
+py-modules = ["incident_to_promtool", "alertmanager_routing", "kubernetes_rules", "capture_planner", "fixture_inputs", "fixture_archive",
               "candidate_comparison", "candidate_reports", "candidate_archive", "candidate_export",
               "candidate_review", "candidate_review_report", "candidate_diff",
               "candidate_state", "candidate_state_report", "prometheus_rules", "rule_inventory", "rule_sweep"]

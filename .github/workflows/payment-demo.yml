@@ -373,9 +373,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install promtool and the Kubernetes YAML parser
+      - name: Install promtool, amtool and the Kubernetes YAML parser
         run: |
           bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
+          bash scripts/install-amtool.sh 0.35.1 "$RUNNER_TEMP"
           python3 -m venv "$RUNNER_TEMP/kubernetes-venv"
           "$RUNNER_TEMP/kubernetes-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
           echo "$RUNNER_TEMP/kubernetes-venv/bin" >> "$GITHUB_PATH"
@@ -494,8 +495,10 @@ jobs:
           echo 'Applying `edited-to-candidate.patch` to the exported native rule restores the tested two-minute firing delay.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Applying `removed-to-candidate.patch` in an empty directory recreates the tested native rule file.' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Replay the alert between two recording rules
-        run: python3 scripts/demo-kubernetes-rule-names.py kubernetes-review --promtool "$RUNNER_TEMP/promtool"
+      - name: Replay the alert and test routing for its observed labels
+        run: |
+          python3 scripts/demo-kubernetes-rule-names.py kubernetes-review \
+            --promtool "$RUNNER_TEMP/promtool" --amtool "$RUNNER_TEMP/amtool"
 
       - name: Identify the missing rule by name
         id: names
@@ -572,6 +575,10 @@ jobs:
             cat "$results/field-replay.md"
             echo '## Label and annotation edit'
             cat "$results/metadata-replay.md"
+            echo '## Reviewed alert routing at 7m'
+            cat "$results/routing/reviewed-route.md"
+            echo '## Edited alert routing at 7m'
+            cat "$results/routing/edited-route.md"
           } >> "$GITHUB_STEP_SUMMARY"
           cd "$results"
           "${cli[@]}" export-candidate passing-rules.zip --diff --rule-format kubernetes --against without-payment.yml > restore.patch
