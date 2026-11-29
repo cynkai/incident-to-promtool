@@ -31,6 +31,10 @@ on:
         description: 'Sweep only. Space- or tab-separated keep_firing_for durations. Clear to keep the baseline value.'
         type: string
         default: '0s 1m 2m 4m'
+      save_passing:
+        description: 'Sweep only. Save passing rule sets and replay the exported rules when exactly one candidate passes.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -143,6 +147,7 @@ jobs:
         env:
           FOR_VALUES: ${{ inputs.for_values }}
           KEEP_FIRING_FOR_VALUES: ${{ inputs.keep_firing_for_values }}
+          SAVE_PASSING: ${{ inputs.save_passing }}
         shell: bash
         run: |
           for values in "$FOR_VALUES" "$KEEP_FIRING_FOR_VALUES"; do
@@ -164,9 +169,56 @@ jobs:
             echo 'Enter at least one for or keep_firing_for duration.' >&2
             exit 2
           fi
+          if [[ "$SAVE_PASSING" == true ]]; then
+            options+=(--save-passing)
+          fi
 
           "$RUNNER_TEMP/queue-sweep-venv/bin/python" incident_to_promtool.py demo --sweep "${options[@]}" \
             --output-dir "$RUNNER_TEMP/queue-replay" --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify the exported passing rules
+        if: ${{ inputs.scenario == 'sweep' && inputs.save_passing }}
+        shell: python
+        run: |
+          import html
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          runner = Path(os.environ["RUNNER_TEMP"])
+          os.chdir(runner / "queue-replay")
+          cli = [runner / "queue-sweep-venv/bin/python", Path(os.environ["GITHUB_WORKSPACE"]) / "incident_to_promtool.py"]
+          export = [*cli, "export-candidate", "passing-rules.zip"]
+          subprocess.run([*export, "--list"], check=True)
+          report = json.loads(Path("review.json").read_bytes())
+          passing = [row for row in report["candidates"] if row["passed"]]
+          if len(passing) == 1:
+              candidate, = passing
+              subprocess.run([*export, "--output-dir", "selected-rules"], check=True)
+              original = candidate["comparison"]
+              fixtures = original["fixtures"]
+              with Path("selected-review.md").open("wb") as markdown:
+                  subprocess.run([
+                      *cli, "compare", *(row["path"] for row in fixtures), "--before", "baseline.rules.yml",
+                      "--after", "selected-rules/rules-1.yml", "--gate", "strict", "--timeline-policy", "sweep.policy.json",
+                      *(arg for row in fixtures for arg in ("--capture-summary", row["capture_summary"])),
+                      "--promtool", runner / "promtool", "--json-report", "selected-review.json",
+                  ], stdout=markdown, check=True)
+              replay = json.loads(Path("selected-review.json").read_bytes())
+              if replay != original:
+                  raise SystemExit("The exported rule replay disagrees with the original comparison.")
+              after = replay["summary"]["after"]
+              message = (f"Replayed <code>{html.escape(candidate['name'])}</code> from `selected-rules/rules-1.yml`. "
+                         f"It matched {after['matched']}/{after['total']} checkpoints and passed the timing policy. "
+                         "The artifact includes `selected-review.md` and `selected-review.json`.")
+          elif passing:
+              message = (f"Saved {len(passing)} passing candidates in `passing-rules.zip`. "
+                         "Run `incident-to-promtool export-candidate passing-rules.zip --list` to see the choices.")
+          else:
+              message = "No candidate passed all gates. The verified `passing-rules.zip` contains no rule sets."
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              print("\n### Passing rule exports\n", message, sep="\n", file=summary)
 
       - name: Upload the samples, rules, and comparison reports
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

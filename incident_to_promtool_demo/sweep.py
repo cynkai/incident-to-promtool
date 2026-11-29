@@ -14,9 +14,10 @@ QUEUE_TRACES = (
 )
 SPIKE_TRACE = ("spike.incident.json", "spike.matrix.json", "spike.test.yml", "spike.capture.json")
 REPORTS = ("review.md", "review.json", "review.xml")
+PASSING_RULES = "passing-rules.zip"
 
 
-def run_sweep_demo(workspace, promtool, destination, firing_durations, retention_durations):
+def run_sweep_demo(workspace, promtool, destination, firing_durations, retention_durations, *, save_passing=False):
     traces = (*QUEUE_TRACES, SPIKE_TRACE) if firing_durations else QUEUE_TRACES
     samples = sample_files().joinpath("recovery")
     sources = ["baseline.rules.yml", "sweep.policy.json"]
@@ -33,6 +34,11 @@ def run_sweep_demo(workspace, promtool, destination, firing_durations, retention
         summaries.append(summary)
     if not firing_durations and not retention_durations:
         retention_durations = ("0s", "1m", "2m", "4m")
+    outputs = list(REPORTS)
+    export_options = []
+    if save_passing:
+        outputs.append(PASSING_RULES)
+        export_options.extend(("--export-passing", PASSING_RULES))
     with (workspace / "review.md").open("wb") as markdown:
         comparison = run_demo_cli(workspace, [
             "compare-candidates", *fixtures, "--before", "baseline.rules.yml",
@@ -40,13 +46,13 @@ def run_sweep_demo(workspace, promtool, destination, firing_durations, retention
             "--timeline-policy", "sweep.policy.json", "--vary-alert", "PaymentQueueBacklog",
             *(f"--for={value}" for value in firing_durations or ()),
             *(f"--keep-firing-for={value}" for value in retention_durations or ()),
-            "--promtool", promtool, "--json-report", "review.json", "--junit-report", "review.xml",
+            "--promtool", promtool, "--json-report", "review.json", "--junit-report", "review.xml", *export_options,
         ], stdout=markdown)
     if comparison.returncode == 2:
         return 2  # The comparison already printed its input or engine diagnostic.
     if comparison.returncode not in (0, 1):
         raise ValueError(f"the comparison stopped with exit code {comparison.returncode}")
-    if any((workspace / name).stat().st_size == 0 for name in REPORTS):
+    if any((workspace / name).stat().st_size == 0 for name in outputs):
         raise ValueError("the sweep produced an incomplete report")
 
     descriptions = {
@@ -64,8 +70,14 @@ def run_sweep_demo(workspace, promtool, destination, firing_durations, retention
         context.append("- In `spike.test.yml`, queue depth crosses the threshold for one evaluation at 1m. "
                        "The alert must stay quiet at 1m, 2m and 3m.")
     if destination is not None:
-        export_example(workspace, destination, (*sources, *fixtures, *summaries, *REPORTS))
+        export_example(workspace, destination, (*sources, *fixtures, *summaries, *outputs))
         print(f"Saved the {count} incidents, policy and reports in {destination}.", file=sys.stderr)
+        if save_passing:
+            print("From the saved directory, list the passing candidates with\n"
+                  f"  incident-to-promtool export-candidate {PASSING_RULES} --list\n"
+                  "If one candidate passed, extract it with\n"
+                  f"  incident-to-promtool export-candidate {PASSING_RULES} --output-dir selected-rules\n"
+                  "If several passed, add --candidate 'exact name from the list'.", file=sys.stderr)
     print("\n".join(context) + "\n", flush=True)
     with (workspace / "review.md").open("rb") as markdown:
         shutil.copyfileobj(markdown, sys.stdout.buffer)

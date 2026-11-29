@@ -141,6 +141,69 @@ class SweepDemoTests(unittest.TestCase):
             flapping = row["comparison"]["timeline_policy"]["checks"][0]
             self.assertEqual(flapping["refire_gate"]["groups"][0]["after_refires"], 1)
 
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required to replay a saved rule set")
+    def test_saved_grid_winner_replays_all_three_incidents_after_relocation(self):
+        options = [f"--{field}={value}" for field in ("for", "keep-firing-for") for value in ("0s", "1m", "2m")]
+        demo = self.cli("demo", "--sweep", *options, "--save-passing", "--output-dir", "grid")
+        self.assertEqual(demo.returncode, 0, demo.stderr)
+        self.assertIn(b"export-candidate passing-rules.zip --list", demo.stderr)
+        moved = self.work / "moved grid"
+        (self.caller / "grid").rename(moved)
+        self.assertEqual(len(list(moved.iterdir())), 18)
+        report = json.loads((moved / "review.json").read_bytes())
+        winner, = [row for row in report["candidates"] if row["passed"]]
+        self.assertEqual(winner["parameter_values"], {"for": "1m", "keep_firing_for": "1m"})
+        listed = self.cli("export-candidate", "passing-rules.zip", "--list", cwd=moved)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(winner["name"].encode(), listed.stdout)
+        selected = self.cli("export-candidate", "passing-rules.zip", "--output-dir", "selected rules", cwd=moved)
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        replay = self.cli(
+            "compare", "queue.test.yml", "recovery.test.yml", "spike.test.yml", "--before", "baseline.rules.yml",
+            "--after", "selected rules/rules-1.yml", "--capture-summary", "capture.json",
+            "--capture-summary", "recovery.capture.json", "--capture-summary", "spike.capture.json",
+            "--timeline-policy", "sweep.policy.json", "--promtool", os.path.abspath(PROMTOOL),
+            "--json-report", "winner.json", cwd=moved,
+        )
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads((moved / "winner.json").read_bytes()), winner["comparison"])
+
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required to save passing rule sets")
+    def test_saved_sweeps_with_multiple_or_zero_passing_candidates(self):
+        import yaml
+
+        for folder, durations, winners in (("multiple", ["20s", "10s"], ["20s", "10s"]), ("none", ["4m"], [])):
+            with self.subTest(folder=folder):
+                options = [f"--keep-firing-for={value}" for value in durations]
+                demo = self.cli("demo", "--sweep", *options, "--output-dir", folder, "--save-passing")
+                self.assertEqual(demo.returncode, 0, demo.stderr)
+                saved = self.caller / folder
+                self.assertEqual(len(list(saved.iterdir())), 14)
+                report = json.loads((saved / "review.json").read_bytes())
+                self.assertEqual(report["sweep"]["passing_values"], winners)
+                listed = self.cli("export-candidate", "passing-rules.zip", "--list", cwd=saved)
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                select = ["export-candidate", "passing-rules.zip", "--output-dir", "selected"]
+                self.assertEqual(self.cli(*select, cwd=saved).returncode, 2)
+                self.assertFalse((saved / "selected").exists())
+                if winners:
+                    self.assertLess(listed.stdout.index(b"20s"), listed.stdout.index(b"10s"))
+                    result = self.cli(*select, "--candidate", "10s", cwd=saved)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    rules = yaml.safe_load((saved / "selected" / "rules-1.yml").read_bytes())
+                    self.assertEqual(rules["groups"][0]["rules"][0]["keep_firing_for"], "10s")
+                else:
+                    self.assertNotIn(b"4m", listed.stdout)
+
+    def test_save_passing_requires_a_sweep_and_a_destination(self):
+        for options in (["--save-passing", "--output-dir", "unpublished"], ["--sweep", "--save-passing"]):
+            with self.subTest(options=options):
+                result = self.cli("demo", *options, "--promtool", "absent-engine")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"--save-passing requires --sweep and --output-dir", result.stderr)
+                self.assertFalse(result.stdout)
+                self.assertEqual(list(self.caller.iterdir()), [])
+
     def test_sweep_options_are_exclusive_and_fail_without_exporting(self):
         for arguments in (["--for", "1m"], ["--keep-firing-for", "1m"], ["--sweep", "--candidate-for", "2m"],
                           ["--sweep", "--flapping"], ["--sweep", "--recovery"]):

@@ -64,32 +64,37 @@ def zip_errors(description):
         raise ValueError(f"could not read {description}: {exc}") from exc
 
 
-def read_member(archive, name):
+def read_member(archive, name, description="fixture input archive"):
     data = archive.read(name)
     if len(data) != archive.getinfo(name).file_size:
-        raise ValueError(f"fixture input archive member {name!r} has the wrong size")
+        raise ValueError(f"{description} member {name!r} has the wrong size")
     return data
 
 
-def read_archive_inventory(archive, archive_size):
+def stored_archive_members(archive, archive_size, description):
     names = set()
     for entry in archive.infolist():
         name = entry.filename
         if name in names:
-            raise ValueError(f"duplicate fixture input archive member {name!r}")
+            raise ValueError(f"duplicate {description} member {name!r}")
         names.add(name)
         kind = stat.S_IFMT(entry.external_attr >> 16) if entry.create_system == 3 else 0
         if (entry.orig_filename != name or entry.is_dir() or entry.external_attr & 0x10
                 or kind not in (0, stat.S_IFREG)):
-            raise ValueError(f"fixture input archive member {name!r} must be a regular file")
+            raise ValueError(f"{description} member {name!r} must be a regular file")
         if entry.flag_bits & (0x01 | 0x40):
-            raise ValueError(f"encrypted fixture input archive member {name!r}")
+            raise ValueError(f"encrypted {description} member {name!r}")
         if entry.compress_type != ZIP_STORED or entry.compress_size != entry.file_size or entry.file_size > archive_size:
-            raise ValueError(f"fixture input archive member {name!r} must use ZIP_STORED with a valid size")
+            raise ValueError(f"{description} member {name!r} must use ZIP_STORED with a valid size")
     if MANIFEST not in names:
-        raise ValueError(f"fixture input archive is missing {MANIFEST}")
+        raise ValueError(f"{description} is missing {MANIFEST}")
     if archive.getinfo(MANIFEST).file_size > MAX_MANIFEST_BYTES:
-        raise ValueError("fixture input archive manifest exceeds 16 MiB")
+        raise ValueError(f"{description} manifest exceeds 16 MiB")
+    return names
+
+
+def read_archive_inventory(archive, archive_size):
+    names = stored_archive_members(archive, archive_size, "fixture input archive")
     inventory = read_input_manifest(io.BytesIO(read_member(archive, MANIFEST)))
     for ordinal in range(1, len(inventory.files) + 1):
         name = member_name(ordinal)
