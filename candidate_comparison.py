@@ -1,27 +1,24 @@
 """Compare named candidate rulesets against a single evaluation of the baseline."""
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
-import re
 import sys
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
+from candidate_archive import PassingRulesWriter, check_candidate_name
 from candidate_reports import candidate_junit_report, print_candidate_report
 from fixture_inputs import open_regular_input
 import incident_to_promtool as core
 
 
-NAME_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-
-
 def group_candidates(pairs):
     candidates = {}
     for name, filename in pairs:
-        if not name.strip() or NAME_CONTROLS.search(name):
-            raise ValueError(f"invalid candidate name {name!r}: use a nonblank name without control characters or line breaks")
+        check_candidate_name(name)
         candidates.setdefault(name, []).append(Path(filename))
     return candidates
 
@@ -80,7 +77,7 @@ def sweep_candidates(variants):
         yield name, rules, parameters
 
 
-def evaluate_candidates(args, timing_index):
+def evaluate_candidates(args, timing_index, passing_writer=None):
     candidates = group_candidates(args.candidate or ())
     fixtures, timelines, policy, inventory = core.load_comparison_inputs(args, timing_index)
     before, proposed = snapshot_rule_sets(args.before, candidates, args.rule_format)
@@ -107,10 +104,13 @@ def evaluate_candidates(args, timing_index):
             )
         except (OSError, ValueError, TypeError) as exc:
             raise ValueError(f"candidate {name!r}: {exc}") from exc
+        passed = core.comparison_passed(comparison)
+        if passed and passing_writer is not None:
+            passing_writer.add(name, rules)
         paths = args.before if args.vary_alert is not None else candidates[name]
         results.append({
             "name": name, "rule_files": [str(path) for path in paths],
-            "passed": core.comparison_passed(comparison), "comparison": comparison, **parameters,
+            "passed": passed, "comparison": comparison, **parameters,
         })
     report = {
         "schema_version": 1, "passed": all(row["passed"] for row in results),
@@ -132,6 +132,25 @@ def evaluate_candidates(args, timing_index):
         report["fixture_inputs_sha256"] = inventory.sha256()
         report["fixture_inputs"] = inventory.files
     return fixtures, report
+
+
+@contextmanager
+def staged_candidate_results(args, timing_index):
+    destination = args.export_passing
+    if destination is None:
+        fixtures, report = evaluate_candidates(args, timing_index)
+        yield fixtures, report, ()
+        return
+    with core.staged_output_file(destination, "wb") as output:
+        with output, ZipFile(output, "w") as archive:
+            writer = PassingRulesWriter(archive)
+            fixtures, report = evaluate_candidates(args, timing_index, writer)
+            sweep = report.get("sweep")
+            if sweep is not None:
+                fields = sweep["fields"] if "fields" in sweep else [sweep["field"]]
+                sweep = {"alertname": sweep["alertname"], "fields": fields}
+            writer.finish(args.gate, sweep=sweep)
+        yield fixtures, report, (("passing rules archive", destination, Path(output.name)),)
 
 
 def candidates_main(argv):
@@ -159,6 +178,8 @@ def candidates_main(argv):
                         help="format for all baseline and candidate rule files (default: prometheus)")
     core.add_comparison_timeline_options(parser, "fixture", path_type=Path)
     core.add_comparison_report_options(parser)
+    parser.add_argument("--export-passing", type=Path, metavar="FILE.zip",
+                        help="write a new ZIP containing the evaluated native rule files for each passing candidate")
     args = parser.parse_args(argv)
     has_values = args.pending_for is not None or args.keep_firing_for is not None
     if has_values != (args.vary_alert is not None):
@@ -170,14 +191,18 @@ def candidates_main(argv):
     timing_index = core.comparison_timeline_index(parser, args, args.fixtures, args.timeline_fixture, "fixture")
     try:
         core.validate_report_paths(args.json_report, args.junit_report)
-        for destination in (args.json_report, args.junit_report):
-            if destination is not None and os.path.lexists(destination):
-                raise ValueError(f"report already exists: {destination}")
-        fixtures, report = evaluate_candidates(args, timing_index)
-        with redirect_stdout(StringIO()) as markdown:
-            print_candidate_report(report)
-        junit = candidate_junit_report(fixtures, report) if args.junit_report is not None else None
-        core.write_reports(report, args.json_report, args.junit_report, junit)
+        destinations = [path for path in (args.json_report, args.junit_report, args.export_passing) if path is not None]
+        if args.export_passing is not None and len({Path(os.path.realpath(p)) for p in destinations}) != len(destinations):
+            raise ValueError("JSON, JUnit and the passing rules archive require distinct output paths")
+        for destination in destinations:
+            if os.path.lexists(destination):
+                kind = "passing rules archive" if destination == args.export_passing else "report"
+                raise ValueError(f"{kind} already exists: {destination}")
+        with staged_candidate_results(args, timing_index) as (fixtures, report, staged_outputs):
+            with redirect_stdout(StringIO()) as markdown:
+                print_candidate_report(report)
+            junit = candidate_junit_report(fixtures, report) if args.junit_report is not None else None
+            core.write_reports(report, args.json_report, args.junit_report, junit, staged_outputs=staged_outputs)
         sys.stdout.write(markdown.getvalue())
         return int(not report["passed"])
     except (OSError, ValueError, TypeError) as exc:

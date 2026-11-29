@@ -70,9 +70,15 @@ def demo_main(argv):
                         help="retention duration to test with --sweep (repeat for more values). "
                              "With neither duration option, test 0s, 1m, 2m and 4m.")
     parser.add_argument("--output-dir", type=Path, metavar="NEW", help="save the replay inputs and reports in a new directory")
+    parser.add_argument("--save-passing", action="store_true",
+                        help="with --sweep and --output-dir, save passing-rules.zip. From the saved directory, "
+                             "run 'incident-to-promtool export-candidate passing-rules.zip' with --list to list "
+                             "candidates or --output-dir NEW to extract one. Choose among several with --candidate NAME.")
     parser.add_argument("--promtool", metavar="PATH", default=os.environ.get("PROMTOOL") or "promtool",
                         help="promtool executable or path (default: PROMTOOL or promtool on PATH)")
     args = parser.parse_args(argv)
+    if args.save_passing and (not args.sweep or args.output_dir is None):
+        parser.error("--save-passing requires --sweep and --output-dir NEW")
     if args.keep_firing_for is not None and not args.sweep:
         parser.error("--keep-firing-for requires --sweep")
     if args.firing_durations is not None and not args.sweep:
@@ -97,7 +103,8 @@ def demo_main(argv):
             if args.sweep:
                 from .sweep import run_sweep_demo
 
-                return run_sweep_demo(workspace, promtool, args.output_dir, args.firing_durations, args.keep_firing_for)
+                return run_sweep_demo(workspace, promtool, args.output_dir, args.firing_durations,
+                                      args.keep_firing_for, save_passing=args.save_passing)
             if args.recovery or args.flapping:
                 from .recovery import run_queue_demo
 

@@ -1990,18 +1990,20 @@ def validate_report_paths(json_report, junit_report):
         raise ValueError("JSON and JUnit reports require distinct output paths")
 
 
-def write_reports(report, json_report, junit_report, junit_document):
+def write_reports(report, json_report, junit_report, junit_document, *, staged_outputs=()):
+    """Publish reports and any caller-staged (label, destination, source) files together."""
     reports = []
     if json_report is not None:
-        reports.append(("JSON", json_report, json_document(report)))
+        reports.append(("JSON report", json_report, json_document(report)))
     if junit_report is not None:
-        reports.append(("JUnit", junit_report, junit_document))
+        reports.append(("JUnit report", junit_report, junit_document))
     with ExitStack() as resources:
         staged = []
         for kind, destination, document in reports:
             with resources.enter_context(staged_output_file(destination, "wb")) as output:
                 output.write(document)
             staged.append((kind, destination, Path(output.name)))
+        staged.extend(staged_outputs)
 
         published = []
         try:
@@ -2009,7 +2011,7 @@ def write_reports(report, json_report, junit_report, junit_document):
                 try:
                     os.link(source, destination)
                 except FileExistsError as exc:
-                    raise ValueError(f"{kind} report already exists: {destination}") from exc
+                    raise ValueError(f"{kind} already exists: {destination}") from exc
                 published.append((source, destination))
         except BaseException:
             for source, destination in reversed(published):
@@ -3566,6 +3568,10 @@ def main():
         from candidate_comparison import candidates_main
 
         return candidates_main(sys.argv[2:])
+    if sys.argv[1:2] == ["export-candidate"]:
+        from candidate_export import export_candidate_main
+
+        return export_candidate_main(sys.argv[2:])
     if sys.argv[1:2] == ["compare-bundle"]:
         return compare_bundle_main(sys.argv[2:])
     if sys.argv[1:2] == ["export-rules"]:
@@ -3578,7 +3584,8 @@ def main():
         "snapshot --help for sample capture, "
         "inspect --help for sample coverage, timeline --help for firing times, "
         "compare --help and compare-bundle --help for rule comparisons, compare-candidates --help for multiple rulesets "
-        "or combinations of for and keep_firing_for, and export-rules --help for Kubernetes manifests."
+        "or combinations of for and keep_firing_for, export-candidate --help to retrieve passing rules, "
+        "and export-rules --help for Kubernetes manifests."
     )
     parser.add_argument("config", type=Path, help="incident window and expected alert states (JSON)")
     add_capture_source_options(parser)
