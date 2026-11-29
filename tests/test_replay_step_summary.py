@@ -74,5 +74,6 @@ class ReplayStepSummaryTests(unittest.TestCase):
                     preview = body[len(prior):].decode("utf-8")
                     for expected in ("1/2", "0 newly failed", "1 still failing", "(regressions) **Passed**",
                                      "Timing policy **Failed**", "Bundle sample coverage **Failed**", commit,
-                                     "PaymentErrorsHigh", "ledger.zip", "29s", "fire by 420s", "report-path"):
+                                     "PaymentErrorsHigh", "ledger.zip", "29s", "fire by 420s", "report-path",
+                                     "replay-script-path"):
                         self.assertIn(expected, preview)

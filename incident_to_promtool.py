@@ -1121,18 +1121,32 @@ def verify_capture_summary(path, checksum, summary, summary_bytes):
     return data
 
 
-def load_replay_fixtures(paths, summaries, repo, commit):
+def load_replay_fixtures(paths, summaries, repo, commit, *, input_digest=None, validation_errors=None):
     identities = {path.as_posix() if commit else os.path.realpath(path, strict=True) for path in paths}
     if len(identities) != len(paths):
         raise ValueError("each incident fixture must be supplied only once")
     fixtures = []
     for path, summary in zip(paths, summaries or [None] * len(paths)):
         contents = read_replay_bytes(path, repo, commit, "fixture")
-        checksum = hashlib.sha256(contents).hexdigest() if commit or summary is not None else None
+        include_checksum = commit is not None or summary is not None
+        checksum = hashlib.sha256(contents).hexdigest() if include_checksum or input_digest is not None else None
+        if input_digest is not None:
+            input_digest.update(b"F" + bytes.fromhex(checksum))
         if summary is not None:
             summary_bytes = read_replay_bytes(summary, repo, commit, "capture summary")
-            verify_capture_summary(path, checksum, summary, summary_bytes)
-        fixtures.append(load_replay_fixture(path, contents, checksum, summary))
+            if input_digest is not None:
+                input_digest.update(b"S" + hashlib.sha256(summary_bytes).digest())
+        if validation_errors:
+            continue
+        try:
+            if summary is not None:
+                verify_capture_summary(path, checksum, summary, summary_bytes)
+            fixtures.append(load_replay_fixture(path, contents, checksum if include_checksum else None, summary))
+        except ValueError as exc:
+            if validation_errors is None:
+                raise
+            # Finish hashing all inputs so drift is reported even when a changed fixture no longer validates.
+            validation_errors.append(exc)
     return fixtures
 
 
@@ -1959,7 +1973,7 @@ def write_reports(report, json_report, junit_report, junit_document):
 def compare(
     fixtures, baseline_rule_sets, after, executable, revisions, gate, json_report, fixture_commit,
     *, bundles=(), junit_report=None, rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
-    bundle_coverage=None,
+    bundle_coverage=None, fixture_inputs_sha256=None,
 ):
     validate_report_paths(json_report, junit_report)
     promtool = require_promtool(executable)
@@ -1989,6 +2003,8 @@ def compare(
     report = build_comparison_report(
         fixtures, before_failures[:fixture_count], after_failures[:fixture_count], revisions, gate, fixture_commit,
     )
+    if fixture_inputs_sha256 is not None:
+        report["fixture_inputs_sha256"] = fixture_inputs_sha256
     if len(bundles) == 1:
         report["bundle"] = bundles[0]
     elif bundles:
@@ -2500,8 +2516,16 @@ def comparison_timeline_index(parser, args, paths, selection, source):
     return paths.index(selection)
 
 
-def load_checks_policy(path, repo, commit, label):
+def read_checks_policy_source(path, repo, commit, label):
     contents = read_replay_bytes(path, repo, commit, label)
+    origin = {"path": str(path), "sha256": hashlib.sha256(contents).hexdigest()}
+    if commit is not None:
+        origin["commit"] = commit
+    return contents, origin
+
+
+def load_checks_policy(path, repo, commit, label, *, source=None):
+    contents, origin = source if source is not None else read_checks_policy_source(path, repo, commit, label)
     try:
         document = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_json_object)
     except (ValueError, RecursionError) as exc:
@@ -2514,9 +2538,6 @@ def load_checks_policy(path, repo, commit, label):
     checks = document.get("checks")
     if not isinstance(checks, list) or not checks:
         raise ValueError(f"{path}: {label} requires a nonempty checks array")
-    origin = {"path": str(path), "sha256": hashlib.sha256(contents).hexdigest()}
-    if commit is not None:
-        origin["commit"] = commit
     return checks, origin
 
 
@@ -2562,8 +2583,8 @@ def prepare_bundle_coverage_policies(path, bundles, repo, commit, *, shared_poli
     return policies, origin
 
 
-def prepare_policy_timelines(path, fixtures, paths, repo, commit):
-    checks, origin = load_checks_policy(path, repo, commit, "timeline policy")
+def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_source=None):
+    checks, origin = load_checks_policy(path, repo, commit, "timeline policy", source=policy_source)
     positions = {source: index for index, source in enumerate(paths)}
     required = {"alertname", "end"}
     limits = {"max_delay", "fire_by"}
@@ -2608,9 +2629,9 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit):
     return timelines, origin
 
 
-def prepare_comparison_timelines(args, fixtures, index, paths, *, repo=None, commit=None):
+def prepare_comparison_timelines(args, fixtures, index, paths, *, repo=None, commit=None, policy_source=None):
     if args.timeline_policy is not None:
-        return prepare_policy_timelines(args.timeline_policy, fixtures, paths, repo, commit)
+        return prepare_policy_timelines(args.timeline_policy, fixtures, paths, repo, commit, policy_source=policy_source)
     if index is None:
         return (), None
     max_delay = duration_ms(args.timeline_max_delay) if args.timeline_max_delay is not None else None
@@ -2629,20 +2650,50 @@ def compare_main(argv):
     parser.add_argument("fixtures", metavar="fixture", type=Path, nargs="+", help="test fixtures generated by this CLI")
     add_rule_comparison_options(parser)
     parser.add_argument(
+        "--fixture-inputs-sha256", metavar="record|HEX",
+        help="record or verify the SHA-256 of working fixtures, capture summaries and timeline policy in input order",
+    )
+    parser.add_argument(
         "--capture-summary", type=Path, action="append",
         help="verify the fixture hash against this capture summary (one per fixture, in the same order)",
     )
     add_comparison_timeline_options(parser, "fixture", path_type=Path)
     add_comparison_report_options(parser)
     args = parser.parse_args(argv)
+    expected = args.fixture_inputs_sha256
+    if expected is not None:
+        if args.fixture_ref is not None:
+            parser.error("--fixture-inputs-sha256 cannot be used with --fixture-ref")
+        if expected != "record" and not SHA256_HEX.fullmatch(expected):
+            parser.error("--fixture-inputs-sha256 must be 'record' or a 64-digit hexadecimal SHA-256")
     if args.capture_summary is not None and len(args.capture_summary) != len(args.fixtures):
         parser.error("provide one --capture-summary per incident fixture, in the same order")
     timing_index = comparison_timeline_index(parser, args, args.fixtures, args.timeline_fixture, "fixture")
     try:
         sources = load_comparison_rules(parser, args)
-        fixtures = load_replay_fixtures(args.fixtures, args.capture_summary, sources.repo, sources.fixture_commit)
+        input_digest = hashlib.sha256() if expected is not None else None
+        validation_errors = [] if expected not in (None, "record") else None
+        fixtures = load_replay_fixtures(
+            args.fixtures, args.capture_summary, sources.repo, sources.fixture_commit,
+            input_digest=input_digest, validation_errors=validation_errors,
+        )
+        policy_source = None
+        fixture_inputs_sha256 = None
+        if input_digest is not None:
+            if args.timeline_policy is not None:
+                policy_source = read_checks_policy_source(args.timeline_policy, sources.repo, None, "timeline policy")
+                input_digest.update(b"P" + bytes.fromhex(policy_source[1]["sha256"]))
+            fixture_inputs_sha256 = input_digest.hexdigest()
+            if expected != "record" and expected.lower() != fixture_inputs_sha256:
+                raise ValueError(
+                    f"fixture inputs SHA-256 mismatch: expected {expected}, actual {fixture_inputs_sha256}. "
+                    "Restore the original fixtures, capture summaries and timeline policy in the same input order."
+                )
+        if validation_errors:
+            raise validation_errors[0]
         timelines, policy = prepare_comparison_timelines(
             args, fixtures, timing_index, args.fixtures, repo=sources.repo, commit=sources.fixture_commit,
+            policy_source=policy_source,
         )
         before_rules = comparison_rule_bytes(sources.before, args.rule_format)
         after_rules = comparison_rule_bytes(sources.after, args.rule_format)
@@ -2651,6 +2702,7 @@ def compare_main(argv):
             gate=args.gate, json_report=args.json_report, fixture_commit=sources.fixture_commit,
             junit_report=args.junit_report, rule_paths=sources.rule_paths,
             show_rule_paths=args.before_rule_file is not None, timelines=timelines, timeline_policy=policy,
+            fixture_inputs_sha256=fixture_inputs_sha256,
         )
     except (OSError, ValueError, TypeError) as exc:
         parser.exit(2, f"error: {exc}\n")

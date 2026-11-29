@@ -136,6 +136,7 @@ else
     if [[ -n "$fixture_ref" ]]; then
         comparison_arguments+=(--fixture-ref="$fixture_ref")
     else
+        comparison_arguments+=(--fixture-inputs-sha256=record)
         for fixture_path in "${fixture_paths[@]}"; do
             if [[ ! -f "$fixture_path" ]]; then
                 printf 'Incident fixture file not found: %q\n' "$fixture_path" >&2
@@ -256,26 +257,29 @@ report="$report_dir/review.md"
 json_report="$report_dir/review.json"
 junit_report="$report_dir/review.xml"
 status=0
+replay_arguments=(
+    "${comparison_arguments[@]}" --rule-format="$INCIDENT_RULE_FORMAT" --gate="$gate"
+    "${rule_arguments[@]}" -- "${input_paths[@]}"
+)
 command_token=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
 # Prevent diagnostic text from repository content from being read as runner commands.
 printf '::stop-commands::%s\n' "$command_token"
-"$python" "$INCIDENT_ACTION_PATH/incident_to_promtool.py" \
-    "${comparison_arguments[@]}" \
-    --promtool="$promtool" --rule-format="$INCIDENT_RULE_FORMAT" --gate "$gate" \
-    --json-report "$json_report" --junit-report "$junit_report" \
-    "${rule_arguments[@]}" -- "${input_paths[@]}" > "$report" || status=$?
+"$python" "$INCIDENT_ACTION_PATH/incident_to_promtool.py" "${replay_arguments[0]}" \
+    --promtool="$promtool" --json-report "$json_report" --junit-report "$junit_report" \
+    "${replay_arguments[@]:1}" > "$report" || status=$?
 printf '::%s::\n' "$command_token"
 
 if [[ "$status" -le 1 ]]; then
     if [[ -s "$report" && -s "$json_report" && -s "$junit_report" ]] &&
         "$python" -I "$INCIDENT_ACTION_PATH/scripts/replay_summary.py" \
-            "$report" "$json_report" "$junit_report" "$timeline_mode" "$bundle_coverage_enabled" "$annotations"; then
+            "$report" "$json_report" "$junit_report" "$timeline_mode" "$bundle_coverage_enabled" "$annotations" \
+            "${replay_arguments[@]}"; then
         exit "$status"
     fi
     printf 'Could not read complete Markdown, JSON, and JUnit XML comparison reports.\n' >&2
     status=2
 fi
 
-rm -f -- "$report" "$json_report" "$junit_report"
+rm -f -- "$report" "$json_report" "$junit_report" "$report_dir/replay.sh"
 rmdir -- "$report_dir"
 exit "$status"

@@ -773,6 +773,8 @@ jobs:
           fixture, = report["fixtures"]
           assert fixture["sha256"] == fixture_sha256
           PY
+      - name: Download and verify promtool for bundle replay and coverage checks
+        run: bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
       - name: Compare a committed bundle using rules from both refs
         id: bundled-refs
         continue-on-error: true
@@ -785,6 +787,7 @@ jobs:
           after-rule-files: |
             rules/bundle candidate regressed.yml
           rule-format: kubernetes
+          promtool-path: ${{ runner.temp }}/promtool
           gate: regressions
           timeline-alertname: PaymentErrorsHigh
           timeline-end: 10m
@@ -838,8 +841,24 @@ jobs:
           failure = junit.find("testsuite[@name='Alert firing delay']/testcase/failure")
           assert failure is not None and failure.attrib["type"] == "max-delay"
           PY
-      - name: Download and verify promtool for bundle coverage checks
-        run: bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
+      - name: Reproduce the failed bundle comparison after moving HEAD
+        env:
+          REPLAY_SCRIPT_PATH: ${{ steps.bundled-refs.outputs.replay-script-path }}
+          JSON_REPORT_PATH: ${{ steps.bundled-refs.outputs.json-report-path }}
+          JUNIT_REPORT_PATH: ${{ steps.bundled-refs.outputs.junit-report-path }}
+        run: |
+          replay=$(mktemp -d "$RUNNER_TEMP/bundle-replay.XXXXXXXX")
+          python3 -m venv "$replay/venv"
+          "$replay/venv/bin/python" -m pip install --disable-pip-version-check '.[kubernetes]' 'PyYAML==6.0.3'
+          git clone --quiet --no-local "$GITHUB_WORKSPACE/verification-checkout" "$replay/checkout"
+          cd "$replay/checkout"
+          git checkout --quiet --detach HEAD^1
+          status=0
+          PATH="$replay/venv/bin:$PATH" sh "$REPLAY_SCRIPT_PATH" --promtool "$RUNNER_TEMP/promtool" \
+            --json-report "$replay/review.json" --junit-report "$replay/review.xml" || status=$?
+          test "$status" -eq 1
+          cmp -- "$JSON_REPORT_PATH" "$replay/review.json"
+          cmp -- "$JUNIT_REPORT_PATH" "$replay/review.xml"
       - name: Compare two committed bundles to a proposed Kubernetes rule
         id: bundled-batch
         uses: ./

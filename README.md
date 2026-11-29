@@ -18,7 +18,7 @@ Run `bash scripts/demo.sh --timing` for the same offline payment replay with a s
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
-When a rule change fails replay, GitHub Checks shows the alert, the failed checkpoint or timing limit, and the incident fixture or ZIP that reproduced it. Sample coverage failures show the gap or missing metric. [Pull request checks](#github-actions에서-pr-검사)
+When a rule change fails replay, GitHub Checks shows the alert, the failed checkpoint or timing limit, and the incident fixture or ZIP that reproduced it. Sample coverage failures show the gap or missing metric. The failed comparison report includes a local replay command with the same Git commits and checks. [Pull request checks](#github-actions에서-pr-검사) · [Reproduce a CI result locally](#ci-결과를-로컬에서-재현)
 
 Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
 
@@ -335,6 +335,31 @@ with:
 GitHub Checks의 오류 주석은 어떤 장애로 실패를 재현했는지 보여줍니다. 예를 들어 결제 경보가 다시 울리지 않으면 해당 테스트 파일이나 ZIP의 주석에 `PaymentErrorsHigh`, 테스트 그룹, 검사 시점과 promtool의 기대값·관측값이 표시됩니다. 발화 시간 검사는 허용 시간과 관측 결과를, 표본 검사는 공백 구간이나 누락된 메트릭을 표시합니다. 한 단계에 최대 10개를 표시하며, 여러 종류의 검사가 실패하면 각 종류의 실패를 먼저 하나씩 보여줍니다. `gate: regressions`에서는 새로 실패한 체크포인트만 주석 대상입니다.
 
 게이트가 실패한 경우에도 후속 단계에서 JSON을 읽으려면 해당 단계에 `if: ${{ always() && steps.compare.outputs.json-report-path != '' }}`를 지정합니다. JUnit XML에는 같은 조건에서 `junit-report-path`를 사용합니다.
+
+#### CI 결과를 로컬에서 재현
+
+실패한 비교의 실행 요약과 Markdown 보고서에는 **Reproduce locally**가 표시됩니다. 명령에는 CI에서 실제로 읽은 기준·수정 커밋 SHA, 검사한 장애 목록, 룰과 정책 옵션이 들어갑니다. 규칙 저장소의 로컬 복제본에 해당 커밋이 있어야 합니다. PR의 머지 커밋으로 검사했다면 그 커밋이 포함된 Git ref도 가져옵니다. 로컬에는 CI와 같은 버전의 CLI와 `promtool`을 준비합니다. 액션이 기본 설치하는 `promtool`은 3.11.0입니다. [CLI 설치](#install-the-cli-from-github)
+
+비교가 완료되면 성공·실패 모두 `replay-script-path` 출력으로 같은 검사를 실행할 POSIX 셸 스크립트가 제공됩니다. 명령이 길거나 파일 이름에 줄바꿈이 있으면 스크립트를 사용합니다. 위 비교 단계 다음에 아래 단계를 추가하면 GitHub Actions 실행 화면에서 스크립트를 내려받을 수 있습니다.
+
+```yaml
+- name: Save local replay script
+  if: ${{ always() && steps.compare.outputs.replay-script-path != '' }}
+  uses: actions/upload-artifact@v4
+  with:
+    name: incident-replay
+    path: ${{ steps.compare.outputs.replay-script-path }}
+```
+
+아티팩트를 풀고 규칙 저장소에서 아래 명령을 실행합니다. ZIP과 `fixture-ref`로 지정한 파일은 스크립트에 기록된 커밋에서 읽습니다. 작업 트리에서 읽은 테스트를 재현하려면 CI에서 사용한 테스트 파일, 지정한 캡처 요약과 타이밍 정책을 같은 경로에 준비하고 같은 저장소 하위 디렉터리에서 실행합니다. 워크플로가 생성하거나 수정한 파일도 해당 시점의 내용이 필요합니다. 스크립트는 이 입력들의 SHA-256을 확인하며, 내용이 달라지면 기대한 해시와 실제 해시를 출력하고 룰을 실행하기 전에 종료 코드 `2`를 반환합니다.
+
+```sh
+sh /path/to/replay.sh
+```
+
+로컬 JSON과 JUnit도 저장하려면 `sh /path/to/replay.sh --json-report local.json --junit-report local.xml`처럼 새 출력 경로를 넘깁니다. `promtool` 실행 파일을 직접 지정하려면 `--promtool /path/to/promtool`을 사용합니다.
+
+CLI에서 같은 검사를 구성하려면 작업 트리의 `compare` 명령에 `--fixture-inputs-sha256=record --json-report review.json`을 추가합니다. 이후 실행에 `--fixture-inputs-sha256=<해시>`를 주면 JSON의 `fixture_inputs_sha256`과 같은 입력인지 검사합니다. 해시는 입력 순서와 파일 바이트를 반영하므로 공백만 바뀐 파일도 구분합니다. Git에 고정된 fixture에는 `--fixture-ref`를 사용합니다.
 
 #### PR에서 최초 발화 지연 검사
 

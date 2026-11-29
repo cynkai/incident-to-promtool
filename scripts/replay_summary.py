@@ -1,6 +1,7 @@
-"""Publish the comparison step summary, Action outputs, and failed checks."""
+"""Publish the comparison, its local replay command, and failed checks."""
 
 import json
+from itertools import chain
 import os
 from pathlib import Path
 import sys
@@ -10,7 +11,8 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent)]
 from incident_to_promtool import as_duration, coverage_failures, markdown_code, markdown_text, timeline_passed
 from replay_annotations import emit_replay_annotations
-from step_summary import append_step_summary, excerpt, fit_summary
+from replay_command import write_replay_script
+from step_summary import REPORT_OUTPUTS, append_step_summary, excerpt, fit_summary
 
 
 def action_values(report, timeline_mode, coverage_enabled):
@@ -64,7 +66,7 @@ def failure_examples(report):
             break
 
 
-def compact_summary(report, timing, coverage, budget):
+def compact_summary(report, timing, coverage, budget, reproduction):
     counts, gate = report["summary"], report["gate"]
     before, after = counts["before"], counts["after"]
     header = [
@@ -82,22 +84,37 @@ def compact_summary(report, timing, coverage, budget):
         header.append(f"Compared commits `{commits['before']}` and `{commits['after']}`.")
     if commit := report.get("fixture_commit"):
         header.append(f"Fixtures from commit `{commit}`.")
-    return fit_summary(budget, "\n\n".join(header), failure_examples(report))
+    rows = failure_examples(report)
+    footer = REPORT_OUTPUTS
+    if reproduction:
+        rows = chain(rows, ("\n" + reproduction,))
+        footer += " The local replay script is available from `replay-script-path`."
+    return fit_summary(budget, "\n\n".join(header), rows, footer=footer)
 
 
 def main():
-    markdown, machine, junit, timeline_mode, coverage_enabled, annotations = sys.argv[1:]
+    markdown, machine, junit, timeline_mode, coverage_enabled, annotations = sys.argv[1:7]
     with open(machine, encoding="utf-8") as source:
         report = json.load(source)
     count, timing, coverage = action_values(report, timeline_mode, coverage_enabled == "1")
-    append_step_summary(
-        Path(os.environ["GITHUB_STEP_SUMMARY"]), Path(markdown), lambda budget: compact_summary(report, timing, coverage, budget),
+    markdown_path = Path(markdown)
+    script_path = markdown_path.with_name("replay.sh")
+    reproduction = write_replay_script(
+        script_path, sys.argv[7:], report, installed_promtool=not os.environ.get("INCIDENT_PROMTOOL_PATH"),
     )
-    if annotations == "true" and (not report["gate"]["passed"] or timing is False or coverage is False):
+    failed = not report["gate"]["passed"] or timing is False or coverage is False
+    if failed:
+        with markdown_path.open("a", encoding="utf-8") as output:
+            print("\n" + reproduction.rstrip("\n"), file=output)
+    append_step_summary(
+        Path(os.environ["GITHUB_STEP_SUMMARY"]), markdown_path,
+        lambda budget: compact_summary(report, timing, coverage, budget, reproduction if failed else None),
+    )
+    if annotations == "true" and failed:
         emit_replay_annotations(report, Path.cwd(), Path(os.environ.get("GITHUB_WORKSPACE") or "."))
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
         print(f"report-path={markdown}", f"json-report-path={machine}", f"junit-report-path={junit}",
-              f"newly-failed={count}", sep="\n", file=outputs)
+              f"replay-script-path={script_path}", f"newly-failed={count}", sep="\n", file=outputs)
         if timing is not None:
             print(f"timeline-passed={str(timing).lower()}", file=outputs)
         if coverage is not None:

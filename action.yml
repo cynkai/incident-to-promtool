@@ -88,6 +88,9 @@ outputs:
   junit-report-path:
     description: Path to the generated JUnit XML report on the runner, when rule comparison completes.
     value: ${{ steps.replay.outputs.junit-report-path }}
+  replay-script-path:
+    description: Path to a POSIX shell script that reruns the completed comparison with the recorded Git commit IDs.
+    value: ${{ steps.replay.outputs.replay-script-path }}
   newly-failed:
     description: Number of checkpoints that passed before and failed after the rule changes.
     value: ${{ steps.replay.outputs.newly-failed }}
