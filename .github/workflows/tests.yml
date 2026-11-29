@@ -294,6 +294,7 @@ jobs:
                 --capture-summary spike.capture.json --timeline-policy sweep.policy.json \
                 --promtool "$RUNNER_TEMP/promtool" --json-report selected.json > replay.md
               cmp -- selected/review.md replay.md
+              cmp -- selected/review.md "$GITHUB_WORKSPACE/demo/recovery/example-review.md"
               cmp -- selected/review.json selected.json
             )
             "$smoke/venv/bin/python" -I - <<'PY'
