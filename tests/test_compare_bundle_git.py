@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "incident_to_promtool.py"
 DEMO = ROOT / "demo"
 BUNDLE_PATH = "archived captures/payment [first].zip"
+SECOND_BUNDLE = "archived captures/payment [second].zip"
 RULE_PATH = "rules/payment alert [candidate].yml"
 BUNDLE_LINK = "archived captures/linked.zip"
 RULE_LINK = "rules/linked.yml"
@@ -38,19 +39,20 @@ class CompareBundleGitIntegrationTests(unittest.TestCase):
         cls.candidate = cls.repo / RULE_PATH
         cls.candidate.parent.mkdir()
 
-        result = subprocess.run(
-            [
-                sys.executable, CLI, "bundle", DEMO / "demo.json", "--matrix", DEMO / "incident.matrix.json",
-                "--rule-file", DEMO / "before.rules.yml", "--output", cls.bundle,
-            ],
-            cwd=cls.workspace, capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode:
-            raise AssertionError(f"Could not generate historical bundle:\n{result.stdout}{result.stderr}")
+        for path, rule in ((cls.bundle, "before.rules.yml"), (cls.repo / SECOND_BUNDLE, "after.rules.yml")):
+            result = subprocess.run(
+                [
+                    sys.executable, CLI, "bundle", DEMO / "demo.json", "--matrix", DEMO / "incident.matrix.json",
+                    "--rule-file", DEMO / rule, "--output", path,
+                ],
+                cwd=cls.workspace, capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode:
+                raise AssertionError(f"Could not generate historical bundle:\n{result.stdout}{result.stderr}")
         with ZipFile(cls.bundle) as archive:
             cls.fixture_sha = hashlib.sha256(archive.read("incident.test.yml")).hexdigest()
         (cls.repo / BUNDLE_LINK).symlink_to(cls.bundle.name)
-        cls.git("add", "--", BUNDLE_PATH, BUNDLE_LINK)
+        cls.git("add", "--", BUNDLE_PATH, SECOND_BUNDLE, BUNDLE_LINK)
         cls.git("commit", "--quiet", "-m", "Archive original incident bundle")
         cls.before = cls.git("rev-parse", "HEAD").strip()
 
@@ -82,16 +84,16 @@ class CompareBundleGitIntegrationTests(unittest.TestCase):
     def git_options(self, bundle_ref="HEAD^", after_ref="HEAD", rule_path=RULE_PATH):
         return ("--bundle-ref", bundle_ref, "--after-ref", after_ref, "--rule-file", rule_path)
 
-    def compare(self, name, *options, bundle_path=BUNDLE_PATH, cwd=None, promtool=None):
+    def compare(self, name, *options, bundle_path=BUNDLE_PATH, additional_bundles=(), cwd=None, promtool=None, env=None):
         if promtool is None and self.promtool is None:
             self.skipTest("promtool unavailable; set PROMTOOL to its path")
         report = self.workspace / f"{name}.report.json"
         result = subprocess.run(
             [
-                sys.executable, CLI, "compare-bundle", bundle_path,
+                sys.executable, CLI, "compare-bundle", bundle_path, *additional_bundles,
                 "--promtool", promtool or self.promtool, "--json-report", report, *options,
             ],
-            cwd=cwd or self.candidate.parent, capture_output=True, text=True, timeout=30,
+            cwd=cwd or self.candidate.parent, env=env, capture_output=True, text=True, timeout=30,
         )
         return result, report
 
@@ -141,6 +143,33 @@ class CompareBundleGitIntegrationTests(unittest.TestCase):
                 self.assertEqual(fixture["capture_summary"], f"{BUNDLE_PATH}!capture.json")
                 self.assertEqual(fixture["sha256"], self.fixture_sha)
                 self.assertEqual(self.repository_state(), state)
+
+    def test_committed_bundles_share_one_git_batch_reader(self):
+        archive_paths = (BUNDLE_PATH, SECOND_BUNDLE)
+        archive_ids = self.git("rev-parse", *(f"{self.before}:{path}" for path in archive_paths)).splitlines()
+        trace = self.workspace / "compare-batch.trace.jsonl"
+        result, report_path = self.compare(
+            "pinned-batch", *self.git_options(), additional_bundles=(SECOND_BUNDLE,),
+            env={**os.environ, "GIT_TRACE2_EVENT": str(trace)},
+        )
+
+        self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["commits"], {"before": self.before, "after": self.after})
+        self.assertEqual([bundle["path"] for bundle in report["bundles"]], list(archive_paths))
+        self.assertEqual(report["gate"], {"mode": "strict", "passed": True})
+        self.assertEqual(report["summary"]["before"], {"matched": 3, "total": 4})
+        self.assertEqual(report["summary"]["after"], {"matched": 4, "total": 4})
+
+        cat_file_calls = []
+        for line in trace.read_text(encoding="utf-8").splitlines():
+            event = json.loads(line)
+            if event["event"] == "start" and "cat-file" in event["argv"]:
+                argv = event["argv"]
+                cat_file_calls.append(argv[argv.index("cat-file") + 1:])
+        self.assertEqual(cat_file_calls.count(["--batch"]), 1, cat_file_calls)
+        for archive_id in archive_ids:
+            self.assertNotIn(["blob", archive_id], cat_file_calls)
 
     def test_refs_must_contain_the_actual_requested_file(self):
         self.assert_preflight_error(

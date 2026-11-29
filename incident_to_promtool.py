@@ -843,15 +843,84 @@ def write_bundle(args):
     return summary
 
 
+def git_command(repo, *args):
+    return ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), *args]
+
+
 def git_output(repo, *args, stdout=subprocess.PIPE):
     result = subprocess.run(
-        ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), *args],
-        stdout=stdout, stderr=subprocess.PIPE, check=False,
+        git_command(repo, *args), stdout=stdout, stderr=subprocess.PIPE, check=False,
     )
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(detail or f"git {args[0]} exited with {result.returncode}")
     return result.stdout
+
+
+def try_copy_batch_blob(process, object_id, destination):
+    oid = object_id.encode("ascii")
+    process.stdin.write(oid + b"\n")
+    process.stdin.flush()
+    header = process.stdout.readline(256)
+    if header == oid + b" missing\n":
+        # No body follows. Keep this reader for the next archive.
+        return False
+    prefix = oid + b" blob "
+    size = header[len(prefix):-1]
+    if not header.startswith(prefix) or not header.endswith(b"\n") or not size.isdigit():
+        raise ValueError("invalid Git batch blob header")
+    remaining = int(size)
+    while remaining:
+        chunk = process.stdout.read(min(remaining, 1024 * 1024))
+        if not chunk:
+            raise ValueError("incomplete Git batch blob")
+        destination.write(chunk)
+        remaining -= len(chunk)
+    if process.stdout.read(1) != b"\n":
+        raise ValueError("invalid Git batch blob terminator")
+    return True
+
+
+@contextmanager
+def git_blob_batch(repo):
+    """Copy pinned blobs into seekable destinations with one Git process."""
+    process = None
+    use_batch = True
+
+    def close_process(abort):
+        nonlocal process
+        if process is not None:
+            with suppress(BrokenPipeError), process:
+                if abort:
+                    process.kill()
+            process = None
+
+    def copy_blob(object_id, destination):
+        nonlocal process, use_batch
+        if use_batch:
+            try:
+                if process is None:
+                    process = subprocess.Popen(
+                        git_command(repo, "cat-file", "--batch"), stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    )
+                if try_copy_batch_blob(process, object_id, destination):
+                    return
+            except (ValueError, OSError):
+                # A partial frame cannot be reused. Retry this object with Git's own diagnostic.
+                close_process(abort=True)
+                use_batch = False
+                destination.seek(0)
+                destination.truncate()
+        git_output(repo, "cat-file", "blob", object_id, stdout=destination)
+
+    try:
+        yield copy_blob
+    except BaseException:
+        close_process(abort=True)
+        raise
+    else:
+        close_process(abort=False)
 
 
 def resolve_commit(repo, ref):
@@ -872,15 +941,56 @@ def committed_entry_metadata(repo, revision, path):
     return metadata if name == os.fsencode(path) else None
 
 
-def committed_file_id(repo, revision, path, label):
-    validate_committed_path(path, label)
-    metadata = committed_entry_metadata(repo, revision, path)
+def regular_file_id(metadata, revision, path, label):
     if metadata is None:
         raise ValueError(f"{label} path {path!r} was not found at Git commit {revision}")
     mode, kind, object_id = metadata.decode("ascii").split()
     if kind != "blob" or mode not in ("100644", "100755"):
         raise ValueError(f"{label} path {path!r} is not a regular file at Git commit {revision}")
     return object_id
+
+
+def committed_file_id(repo, revision, path, label):
+    validate_committed_path(path, label)
+    return regular_file_id(committed_entry_metadata(repo, revision, path), revision, path, label)
+
+
+def bundle_path_batches(paths):
+    # Mixing a directory and its descendant makes ls-tree recurse through siblings.
+    by_depth = {}
+    for path in paths:
+        try:
+            validate_committed_path(path, "bundle")
+        except ValueError:
+            continue
+        by_depth.setdefault(path.count("/"), []).append(path)
+
+    for level in by_depth.values():
+        batch, size = [], 0
+        for path in level:
+            cost = len(os.fsencode(path)) + 3  # Allow for argument separators and quoting.
+            if batch and size + cost > 16 * 1024:
+                yield batch
+                batch, size = [], 0
+            batch.append(path)
+            size += cost
+        yield batch
+
+
+def committed_bundle_entries(repo, commit, paths):
+    entries = {}
+    for batch in bundle_path_batches(paths):
+        try:
+            listing = git_output(repo, "ls-tree", "--full-tree", "-z", commit, "--", *batch)
+        except (OSError, ValueError):
+            # Retry paths individually if the shared lookup failed.
+            continue
+        found = {}
+        for row in listing.split(b"\0"):
+            metadata, _, name = row.partition(b"\t")
+            found[name] = metadata
+        entries.update((path, found.get(os.fsencode(path))) for path in batch)
+    return entries
 
 
 def committed_bundle_inventory(repo, commit, directory):
@@ -919,7 +1029,7 @@ def discover_verification_bundles(repo, commit, directory, base_commit, policy_p
         if not selection.get("policy_changed"):
             previous = current if base_commit == commit else committed_bundle_inventory(repo, base_commit, directory)
 
-    paths, selected = [], []
+    paths, selected = [], {}
     for name in sorted(current):
         try:
             path = name.decode("utf-8")
@@ -927,7 +1037,7 @@ def discover_verification_bundles(repo, commit, directory, base_commit, policy_p
             raise ValueError(f"bundle path {name!r} at Git commit {commit} must use UTF-8") from exc
         paths.append(path)
         if current[name] != previous.get(name):
-            selected.append(path)
+            selected[path] = current[name]
     return paths, selected, selection
 
 
@@ -1027,13 +1137,35 @@ def load_replay_fixtures(paths, summaries, repo, commit):
 
 
 @contextmanager
-def open_bundle_archive(path, *, repo=None, commit=None):
+def batch_bundle_source(repo, commit, paths, entries=None):
+    if commit is None or not paths or (len(paths) == 1 and entries is None):
+        yield None
+        return
+    if entries is None:
+        entries = committed_bundle_entries(repo, commit, paths)
+    with git_blob_batch(repo) as copy_blob:
+        def copy_bundle(path, destination):
+            if path in entries:
+                validate_committed_path(path, "bundle")
+                object_id = regular_file_id(entries[path], commit, path, "bundle")
+            else:
+                object_id = committed_file_id(repo, commit, path, "bundle")
+            copy_blob(object_id, destination)
+
+        yield copy_bundle
+
+
+@contextmanager
+def open_bundle_archive(path, *, repo=None, commit=None, copy_bundle=None):
     with ExitStack() as stack:
         source = path
         if commit is not None:
-            object_id = committed_file_id(repo, commit, path, "bundle")
             source = stack.enter_context(TemporaryFile())
-            git_output(repo, "cat-file", "blob", object_id, stdout=source)
+            if copy_bundle is None:
+                object_id = committed_file_id(repo, commit, path, "bundle")
+                git_output(repo, "cat-file", "blob", object_id, stdout=source)
+            else:
+                copy_bundle(path, source)
             source.seek(0)
         try:
             archive = stack.enter_context(ZipFile(source))
@@ -1138,10 +1270,12 @@ def read_bundle_coverage(archive, path, manifest, policy):
     return build_coverage_report(samples, start, end, policy)
 
 
-def load_bundle_replay(path, *, repo=None, commit=None, include_archived_rules=True, coverage_policy=None):
+def load_bundle_replay(
+    path, *, repo=None, commit=None, include_archived_rules=True, coverage_policy=None, copy_bundle=None,
+):
     fixture_path = f"{path}!{BUNDLE_FIXTURE}"
     summary_path = f"{path}!{BUNDLE_CAPTURE_SUMMARY}"
-    with open_bundle_archive(path, repo=repo, commit=commit) as (archive, names):
+    with open_bundle_archive(path, repo=repo, commit=commit, copy_bundle=copy_bundle) as (archive, names):
         manifest = read_bundle_manifest(archive, path, names)
         contents = read_bundle_member(archive, path, BUNDLE_FIXTURE, manifest)
         summary = read_bundle_member(archive, path, BUNDLE_CAPTURE_SUMMARY, manifest)
@@ -1160,9 +1294,9 @@ def load_bundle_replay(path, *, repo=None, commit=None, include_archived_rules=T
     return fixture, rules, {"path": str(path), "rule_files": rule_paths}, coverage
 
 
-def verify_bundle(path, coverage_policy=None, *, repo=None, commit=None):
+def verify_bundle(path, coverage_policy=None, *, repo=None, commit=None, copy_bundle=None):
     report = {"schema_version": 1, "bundle_path": str(path)}
-    with open_bundle_archive(path, repo=repo, commit=commit) as (archive, names):
+    with open_bundle_archive(path, repo=repo, commit=commit, copy_bundle=copy_bundle) as (archive, names):
         manifest = read_bundle_manifest(archive, path, names)
         if manifest is None:
             raise ValueError(f"{path}: missing {BUNDLE_MANIFEST}; full verification requires a manifest")
@@ -2579,13 +2713,14 @@ def compare_bundle_main(argv):
         )
         before = None
         include_archived_rules = not (scoped_paths or args.before)
-        replays = [
-            load_bundle_replay(
-                path if git_mode else Path(path), repo=repo, commit=bundle_commit,
-                include_archived_rules=include_archived_rules, coverage_policy=coverage_policies[path],
-            )
-            for path in args.bundles
-        ]
+        with batch_bundle_source(repo, bundle_commit, args.bundles) as copy_bundle:
+            replays = [
+                load_bundle_replay(
+                    path if git_mode else Path(path), repo=repo, commit=bundle_commit, copy_bundle=copy_bundle,
+                    include_archived_rules=include_archived_rules, coverage_policy=coverage_policies[path],
+                )
+                for path in args.bundles
+            ]
         if git_mode:
             candidate_paths = args.after_rule_file if scoped_paths else args.rule_file
             after = read_committed_rules(repo, revisions[1], candidate_paths)
@@ -2747,25 +2882,26 @@ def select_verification_bundles(args, repo, commit):
         path is not None and os.path.realpath(path) in identities for path in (args.json_report, args.junit_report)
     ):
         raise ValueError("report paths must be distinct from input bundle paths")
-    return paths, paths, None
+    return paths, None, None
 
 
-def verify_bundle_batch(paths, policies, repo, commit):
+def verify_bundle_batch(paths, policies, repo, commit, entries=None):
     bundles = []
     summary = {"total": len(paths), "passed": 0, "coverage_failed": 0, "errors": 0}
-    for path in paths:
-        try:
-            result = verify_bundle(path, policies[path], repo=repo, commit=commit)
-        except (OSError, ValueError, TypeError, RecursionError) as exc:
-            bundles.append({"bundle_path": path, "status": "error", "error": str(exc)})
-            summary["errors"] += 1
-            continue
-        result.pop("schema_version")
-        passed = "coverage" not in result or coverage_passed(result["coverage"])
-        status = "passed" if passed else "coverage_failed"
-        result["status"] = status
-        summary[status] += 1
-        bundles.append(result)
+    with batch_bundle_source(repo, commit, paths, entries) as copy_bundle:
+        for path in paths:
+            try:
+                result = verify_bundle(path, policies[path], repo=repo, commit=commit, copy_bundle=copy_bundle)
+            except (OSError, ValueError, TypeError, RecursionError) as exc:
+                bundles.append({"bundle_path": path, "status": "error", "error": str(exc)})
+                summary["errors"] += 1
+                continue
+            result.pop("schema_version")
+            passed = "coverage" not in result or coverage_passed(result["coverage"])
+            status = "passed" if passed else "coverage_failed"
+            result["status"] = status
+            summary[status] += 1
+            bundles.append(result)
     report = {"schema_version": 1, "passed": summary["passed"] == len(paths), "summary": summary, "bundles": bundles}
     return report, 2 if summary["errors"] else int(not report["passed"])
 
@@ -2860,7 +2996,8 @@ def verify_bundle_main(argv):
         shared_policy = parse_coverage_policy(args.max_gap, args.required_metrics)
         repo = args.repo or Path(".")
         commit = resolve_commit(repo, args.bundle_ref) if args.bundle_ref is not None else None
-        available, paths, selection = select_verification_bundles(args, repo, commit)
+        available, entries, selection = select_verification_bundles(args, repo, commit)
+        paths = available if entries is None else list(entries)
         policies, origin = prepare_bundle_coverage_policies(
             args.bundle_coverage_policy, available, repo, commit, shared_policy=shared_policy,
         )
@@ -2869,7 +3006,7 @@ def verify_bundle_main(argv):
             report = verify_bundle(path, policies[paths[0]], repo=repo, commit=commit)
             status = int("coverage" in report and not coverage_passed(report["coverage"]))
         else:
-            report, status = verify_bundle_batch(paths, policies, repo, commit)
+            report, status = verify_bundle_batch(paths, policies, repo, commit, entries)
         if selection is not None:
             report["selection"] = selection
         if commit is not None:

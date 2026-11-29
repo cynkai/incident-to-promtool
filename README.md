@@ -721,6 +721,8 @@ incident-to-promtool verify-bundle --bundle-dir incidents --changed-since 'HEAD^
 
 `--bundle-dir`는 저장소 루트 기준의 디렉터리 이름이며 `.`은 저장소 전체를 가리킵니다. 기본 후보 커밋은 `HEAD`입니다. 다른 커밋은 `--bundle-ref`, 다른 저장소는 `--repo`로 지정합니다. 하위 디렉터리까지 탐색해 확장자가 `.zip`인 파일을 대소문자 구분 없이 찾아 Git 경로순으로 검사합니다. 디렉터리 검증에 쓰는 ZIP 경로는 UTF-8이어야 합니다. ZIP 경로가 심볼릭 링크면 해당 항목에 오류를 기록합니다.
 
+전체 디렉터리를 검사할 때는 커밋의 파일 목록을 한 번 조회하고 ZIP을 하나씩 읽습니다. Linux에서 서로 다른 작은 결제 장애 ZIP 384개(합계 약 1 MiB)에 `--max-gap 30s`와 필수 메트릭 검사를 적용했습니다. 같은 저장소에서 이전 버전(`214f2cd`)과 교대로 5회 측정한 실행 시간 중앙값은 1.56초에서 0.34초로 줄었고, 검증 중 Git 프로세스 실행 횟수는 770회에서 3회로 줄었습니다.
+
 `--changed-since BASE`는 지정한 두 커밋의 트리를 직접 비교합니다. 후보에 추가된 경로와 내용·파일 모드가 바뀐 ZIP을 선택하며 이름을 바꾼 ZIP은 새 경로로 검사합니다. 삭제한 경로는 후보 목록에서 빠집니다. 후보 디렉터리에 ZIP이 하나도 없으면 오류 `2`입니다. ZIP이 있지만 변경된 대상이 없으면 검사 건수가 0인 리포트를 출력하고 `0`으로 종료합니다.
 
 `--bundle-coverage-policy`는 후보 디렉터리의 모든 ZIP과 대조합니다. 정책 파일이 새로 추가되거나 바뀌면 모든 ZIP을 다시 검사합니다. 공통 옵션 `--max-gap`이나 `--require-metric`을 바꿔 기존 ZIP에도 적용할 때는 디렉터리 전체 검사를 실행합니다. JSON의 `selection.directory`와 `selection.available`은 탐색 경로와 발견한 ZIP 수이고, `summary.total`은 이번 검사 건수입니다. `--changed-since`를 쓰면 `selection.base_commit`에 기준 커밋을, 파일 정책도 함께 쓰면 `selection.policy_changed`에 정책 변경 여부를 기록합니다.
@@ -756,7 +758,7 @@ python3 incident_to_promtool.py compare-bundle \
   --json-report review.json
 ```
 
-이때 JSON의 `commits.before`는 ZIP을 읽은 커밋, `commits.after`는 수정 룰을 읽은 커밋입니다.
+여러 ZIP을 지정하면 Git 프로세스 하나가 `--bundle-ref`의 ZIP 내용을 입력 순서대로 읽습니다. JSON의 `commits.before`는 ZIP을 읽은 커밋, `commits.after`는 수정 룰을 읽은 커밋입니다.
 
 ##### 현재 기준 룰로 비교
 
