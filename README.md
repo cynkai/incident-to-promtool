@@ -18,7 +18,7 @@ Run `bash scripts/demo.sh --timing` for the same offline payment replay with a s
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
-When a rule change fails replay, GitHub Checks shows the alert, the failed checkpoint or timing limit, and the incident fixture or ZIP that reproduced it. Sample coverage failures show the gap or missing metric. The failed comparison report includes a local replay command with the same Git commits and checks. [Pull request checks](#github-actions에서-pr-검사) · [Reproduce a CI result locally](#ci-결과를-로컬에서-재현)
+When a rule change fails replay, GitHub Checks shows the alert, the failed checkpoint or timing limit, and the incident fixture or ZIP that reproduced it. Sample coverage failures show the gap or missing metric. The failed comparison report includes a local replay command with the same Git commits and checks. For working-tree fixtures, `incident-to-promtool verify-inputs review.json` identifies changed or missing files before you run promtool. [Pull request checks](#github-actions에서-pr-검사) · [Reproduce a CI result locally](#ci-결과를-로컬에서-재현)
 
 Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
 
@@ -343,12 +343,14 @@ GitHub Checks의 오류 주석은 어떤 장애로 실패를 재현했는지 보
 비교가 완료되면 성공·실패 모두 `replay-script-path` 출력으로 같은 검사를 실행할 POSIX 셸 스크립트가 제공됩니다. 명령이 길거나 파일 이름에 줄바꿈이 있으면 스크립트를 사용합니다. 위 비교 단계 다음에 아래 단계를 추가하면 GitHub Actions 실행 화면에서 스크립트를 내려받을 수 있습니다.
 
 ```yaml
-- name: Save local replay script
+- name: Save local replay script and comparison report
   if: ${{ always() && steps.compare.outputs.replay-script-path != '' }}
   uses: actions/upload-artifact@v4
   with:
     name: incident-replay
-    path: ${{ steps.compare.outputs.replay-script-path }}
+    path: |
+      ${{ steps.compare.outputs.replay-script-path }}
+      ${{ steps.compare.outputs.json-report-path }}
 ```
 
 아티팩트를 풀고 규칙 저장소에서 아래 명령을 실행합니다. ZIP과 `fixture-ref`로 지정한 파일은 스크립트에 기록된 커밋에서 읽습니다. 작업 트리에서 읽은 테스트를 재현하려면 CI에서 사용한 테스트 파일, 지정한 캡처 요약과 타이밍 정책을 같은 경로에 준비하고 같은 저장소 하위 디렉터리에서 실행합니다. 워크플로가 생성하거나 수정한 파일도 해당 시점의 내용이 필요합니다. 스크립트는 이 입력들의 SHA-256을 확인하며, 내용이 달라지면 기대한 해시와 실제 해시를 출력하고 룰을 실행하기 전에 종료 코드 `2`를 반환합니다.
@@ -360,6 +362,20 @@ sh /path/to/replay.sh
 로컬 JSON과 JUnit도 저장하려면 `sh /path/to/replay.sh --json-report local.json --junit-report local.xml`처럼 새 출력 경로를 넘깁니다. `promtool` 실행 파일을 직접 지정하려면 `--promtool /path/to/promtool`을 사용합니다.
 
 CLI에서 같은 검사를 구성하려면 작업 트리의 `compare` 명령에 `--fixture-inputs-sha256=record --json-report review.json`을 추가합니다. 이후 실행에 `--fixture-inputs-sha256=<해시>`를 주면 JSON의 `fixture_inputs_sha256`과 같은 입력인지 검사합니다. 해시는 입력 순서와 파일 바이트를 반영하므로 공백만 바뀐 파일도 구분합니다. Git에 고정된 fixture에는 `--fixture-ref`를 사용합니다.
+
+##### 복원해야 할 입력 파일 찾기
+
+작업 트리를 사용한 새 비교 보고서는 `fixture_inputs`에 테스트 파일, 캡처 요약, 타이밍 정책의 역할·경로·SHA-256을 기록합니다. 내려받은 `review.json`으로 로컬 파일만 점검하려면 아래 명령을 실행합니다. Git과 promtool 없이도 실행할 수 있습니다.
+
+```sh
+incident-to-promtool verify-inputs /path/to/review.json
+```
+
+상대 입력 경로의 기준은 명령을 실행한 디렉터리입니다. 다른 곳에서 실행할 때는 `--base-dir ./checkout/oncall`처럼 CI가 사용했던 작업 디렉터리를 지정합니다. 모두 일치하면 검사 건수와 전체 해시를 표시하고 `0`으로 종료합니다. 누락·변경·읽기 오류가 있으면 종료 코드는 `2`이며, 복원할 파일을 역할과 경로로 최대 10개까지 표시하고 나머지 건수를 알려줍니다.
+
+예를 들어 `payment.test.yml`에 빈 줄이 추가되고 `summary.json`이 빠졌다면 같은 실행에 `changed fixture #1 'payment.test.yml'`와 `missing capture summary #1 'summary.json'`이 함께 표시됩니다.
+
+CI가 생성한 `replay.sh`와 복사 가능한 재실행 명령에도 파일별 해시가 들어갑니다. 직접 `compare`를 호출할 때는 `--fixture-inputs-manifest /path/to/review.json`을 더하면 같은 진단을 받습니다. 해시 검사는 명령에 지정한 입력의 역할·순서·바이트를 대조하므로 다른 디렉터리에서도 사용할 수 있습니다. 타이밍 정책에 `source`를 지정했다면 그 경로와 명령의 테스트 경로가 일치해야 합니다. 전체 해시만 들어 있는 이전 보고서는 기존 `--fixture-inputs-sha256=<해시>`로 검사할 수 있습니다.
 
 #### PR에서 최초 발화 지연 검사
 

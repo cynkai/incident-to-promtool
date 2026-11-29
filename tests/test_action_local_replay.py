@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -86,6 +87,7 @@ class ActionLocalReplayTests(unittest.TestCase):
 
         cls.bin_dir = cls.workspace / "installed tools"
         cls.bin_dir.mkdir()
+        (cls.bin_dir / "promtool").symlink_to(Path(PROMTOOL).resolve())
         shim = cls.bin_dir / "incident-to-promtool"
         shim.write_text(
             f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'incident_to_promtool.py'))} \"$@\"\n",
@@ -125,7 +127,7 @@ class ActionLocalReplayTests(unittest.TestCase):
             self.assertIn("Reproduce locally", summary.read_text(encoding="utf-8"))
         return values
 
-    def rerun(self, values, status, cwd):
+    def rerun(self, values, status, cwd, *, inline=None):
         with tempfile.TemporaryDirectory() as directory:
             download = Path(directory)
             script = download / "downloaded replay.sh"
@@ -134,16 +136,17 @@ class ActionLocalReplayTests(unittest.TestCase):
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("GITHUB_", "RUNNER_", "INCIDENT_"))}
             env["PATH"] = f"{self.bin_dir}{os.pathsep}{env['PATH']}"
-            result = subprocess.run(
-                ["sh", script, f"--promtool={PROMTOOL}", "--json-report", machine, "--junit-report", junit],
-                cwd=cwd, env=env, text=True, capture_output=True, timeout=30,
-            )
+            command = (["sh", "-c", inline] if inline is not None else
+                       ["sh", script, f"--promtool={PROMTOOL}", "--json-report", machine, "--junit-report", junit])
+            result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, status, result.stdout + result.stderr)
             if status == 2:
                 self.assertEqual(result.stdout, "")
                 self.assertFalse(machine.exists())
                 self.assertFalse(junit.exists())
                 return result.stderr
+            if inline is not None:
+                return result.stdout
             self.assertEqual(machine.read_bytes(), Path(values["json-report-path"]).read_bytes())
             self.assertEqual(junit.read_bytes(), Path(values["junit-report-path"]).read_bytes())
             return json.loads(machine.read_bytes())
@@ -215,10 +218,31 @@ class ActionLocalReplayTests(unittest.TestCase):
         self.assertIn(f"expected {expected}", diagnostic.lower())
         self.assertIn(f"actual {actual}", diagnostic.lower())
 
+        local_summary = self.clone / SUBDIR / LOCAL_SUMMARY
+        ci_summary = self.repo / SUBDIR / LOCAL_SUMMARY
+        self.addCleanup(shutil.copyfile, ci_summary, local_summary)
+        local_summary.unlink()
+        expected_summary = hashlib.sha256(ci_summary.read_bytes()).hexdigest()
+        expected_policy = hashlib.sha256(ci_policy.read_bytes()).hexdigest()
+        actual_policy = hashlib.sha256(local_policy.read_bytes()).hexdigest()
+        for command in (None, inline):
+            with self.subTest(inline=command is not None):
+                diagnostic = self.rerun(failed, 2, self.clone / SUBDIR, inline=command)
+                summary_error, = [line for line in diagnostic.splitlines() if LOCAL_SUMMARY in line]
+                policy_error, = [line for line in diagnostic.splitlines() if policy in line]
+                self.assertIn("missing capture summary", summary_error)
+                self.assertIn(f"expected {expected_summary}, actual unavailable", summary_error)
+                self.assertIn("changed timeline policy", policy_error)
+                self.assertIn(f"expected {expected_policy}, actual {actual_policy}", policy_error)
+                self.assertNotIn(LOCAL_FIXTURE, diagnostic)
+
+        shutil.copyfile(ci_summary, local_summary)
         shutil.copyfile(ci_policy, local_policy)
         report = self.rerun(failed, 1, self.clone / SUBDIR)
         self.assertTrue(report["gate"]["passed"])
         self.assertFalse(report["timeline_policy"]["passed"])
+        self.assertEqual(self.rerun(failed, 1, self.clone / SUBDIR, inline=inline).strip(),
+                         markdown.partition("### Reproduce locally")[0].strip())
 
     def test_input_error_does_not_publish_a_replay_script(self):
         self.run_action(2, INCIDENT_FIXTURE="not a captured fixture", INCIDENT_RULE_FILES=RULES, INCIDENT_FIXTURE_REF="HEAD")

@@ -167,6 +167,18 @@ jobs:
             --format json --max-gap 30s > coverage.json
           "$cli" "$demo/alertmanager.incident.json" --matrix payment.matrix.json \
             --output payment.test.yml --summary-format json > summary.json
+          "$cli" compare payment.test.yml --before "$demo/after.rules.yml" --after "$demo/after.rules.yml" \
+            --gate regressions --capture-summary summary.json --fixture-inputs-sha256 record \
+            --json-report inputs-review.json --promtool "$RUNNER_TEMP/promtool" > /dev/null
+          "$cli" verify-inputs inputs-review.json
+          mkdir drifted
+          cp payment.test.yml drifted/payment.test.yml
+          echo >> drifted/payment.test.yml
+          input_status=0
+          "$cli" verify-inputs inputs-review.json --base-dir drifted 2> drift.txt || input_status=$?
+          test "$input_status" -eq 2
+          grep -F 'payment.test.yml' drift.txt
+          grep -F 'summary.json' drift.txt
           "$cli" timeline payment.test.yml --before "$demo/before.rules.yml" --after "$demo/after.rules.yml" \
             --alertname PaymentErrorsHigh --end 10m --max-delay 0s \
             --format json --promtool "$RUNNER_TEMP/promtool" > timeline.json

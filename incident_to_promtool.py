@@ -1094,10 +1094,24 @@ def load_replay_fixture(path, contents, checksum, capture_summary):
     return ReplayFixture(path, data, checkpoint_keys, checksum, capture_summary)
 
 
-def read_replay_bytes(path, repo, commit, label):
-    if commit is not None:
-        return read_committed_file(repo, commit, path.as_posix(), label)
-    return path.read_bytes()
+def read_replay_source(path, repo, commit, label, *, checksum=False, inventory=None, collect_unreadable=False):
+    if collect_unreadable:
+        from fixture_inputs import open_regular_input
+
+        try:
+            with open_regular_input(path) as source:
+                contents = source.read()
+        except OSError as exc:
+            inventory.unreadable(label.replace(" ", "_"), path, exc)
+            return None, None
+    elif commit is not None:
+        contents = read_committed_file(repo, commit, path.as_posix(), label)
+    else:
+        contents = path.read_bytes()
+    digest = hashlib.sha256(contents).hexdigest() if checksum or inventory is not None else None
+    if inventory is not None:
+        inventory.add(label.replace(" ", "_"), path, digest)
+    return contents, digest
 
 
 def load_capture_summary(path, contents):
@@ -1121,22 +1135,29 @@ def verify_capture_summary(path, checksum, summary, summary_bytes):
     return data
 
 
-def load_replay_fixtures(paths, summaries, repo, commit, *, input_digest=None, validation_errors=None):
-    identities = {path.as_posix() if commit else os.path.realpath(path, strict=True) for path in paths}
+def load_replay_fixtures(
+    paths, summaries, repo, commit, *, inventory=None, collect_unreadable=False, validation_errors=None,
+):
+    identities = {path.as_posix() if commit else os.path.realpath(path, strict=not collect_unreadable) for path in paths}
     if len(identities) != len(paths):
-        raise ValueError("each incident fixture must be supplied only once")
+        error = ValueError("each incident fixture must be supplied only once")
+        if not collect_unreadable:
+            raise error
+        validation_errors.append(error)
     fixtures = []
     for path, summary in zip(paths, summaries or [None] * len(paths)):
-        contents = read_replay_bytes(path, repo, commit, "fixture")
         include_checksum = commit is not None or summary is not None
-        checksum = hashlib.sha256(contents).hexdigest() if include_checksum or input_digest is not None else None
-        if input_digest is not None:
-            input_digest.update(b"F" + bytes.fromhex(checksum))
+        contents, checksum = read_replay_source(
+            path, repo, commit, "fixture", checksum=include_checksum,
+            inventory=inventory, collect_unreadable=collect_unreadable,
+        )
         if summary is not None:
-            summary_bytes = read_replay_bytes(summary, repo, commit, "capture summary")
-            if input_digest is not None:
-                input_digest.update(b"S" + hashlib.sha256(summary_bytes).digest())
-        if validation_errors:
+            summary_bytes, _ = read_replay_source(
+                summary, repo, commit, "capture summary", inventory=inventory, collect_unreadable=collect_unreadable,
+            )
+            if summary_bytes is None:
+                continue
+        if validation_errors or contents is None:
             continue
         try:
             if summary is not None:
@@ -1973,7 +1994,7 @@ def write_reports(report, json_report, junit_report, junit_document):
 def compare(
     fixtures, baseline_rule_sets, after, executable, revisions, gate, json_report, fixture_commit,
     *, bundles=(), junit_report=None, rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
-    bundle_coverage=None, fixture_inputs_sha256=None,
+    bundle_coverage=None, fixture_inputs=None,
 ):
     validate_report_paths(json_report, junit_report)
     promtool = require_promtool(executable)
@@ -2003,8 +2024,9 @@ def compare(
     report = build_comparison_report(
         fixtures, before_failures[:fixture_count], after_failures[:fixture_count], revisions, gate, fixture_commit,
     )
-    if fixture_inputs_sha256 is not None:
-        report["fixture_inputs_sha256"] = fixture_inputs_sha256
+    if fixture_inputs is not None:
+        report["fixture_inputs_sha256"] = fixture_inputs.sha256()
+        report["fixture_inputs"] = fixture_inputs.files
     if len(bundles) == 1:
         report["bundle"] = bundles[0]
     elif bundles:
@@ -2516,9 +2538,13 @@ def comparison_timeline_index(parser, args, paths, selection, source):
     return paths.index(selection)
 
 
-def read_checks_policy_source(path, repo, commit, label):
-    contents = read_replay_bytes(path, repo, commit, label)
-    origin = {"path": str(path), "sha256": hashlib.sha256(contents).hexdigest()}
+def read_checks_policy_source(path, repo, commit, label, *, inventory=None, collect_unreadable=False):
+    contents, checksum = read_replay_source(
+        path, repo, commit, label, checksum=True, inventory=inventory, collect_unreadable=collect_unreadable,
+    )
+    if contents is None:
+        return None
+    origin = {"path": str(path), "sha256": checksum}
     if commit is not None:
         origin["commit"] = commit
     return contents, origin
@@ -2642,6 +2668,18 @@ def prepare_comparison_timelines(args, fixtures, index, paths, *, repo=None, com
     return ((index, timeline),), None
 
 
+def load_fixture_inputs_manifest(path):
+    from fixture_inputs import read_input_manifest
+
+    try:
+        if str(path) == "-":
+            return read_input_manifest(sys.stdin.buffer)
+        with Path(path).open("rb") as source:
+            return read_input_manifest(source)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"fixture input manifest {str(path)!r}: {exc}") from exc
+
+
 def compare_main(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} compare",
@@ -2654,6 +2692,10 @@ def compare_main(argv):
         help="record or verify the SHA-256 of working fixtures, capture summaries and timeline policy in input order",
     )
     parser.add_argument(
+        "--fixture-inputs-manifest", metavar="REVIEW.json|-",
+        help="check working inputs against a recorded comparison report or read it from standard input (-)",
+    )
+    parser.add_argument(
         "--capture-summary", type=Path, action="append",
         help="verify the fixture hash against this capture summary (one per fixture, in the same order)",
     )
@@ -2661,6 +2703,12 @@ def compare_main(argv):
     add_comparison_report_options(parser)
     args = parser.parse_args(argv)
     expected = args.fixture_inputs_sha256
+    manifest = args.fixture_inputs_manifest
+    if manifest is not None:
+        if args.fixture_ref is not None:
+            parser.error("--fixture-inputs-manifest cannot be used with --fixture-ref")
+        if expected == "record":
+            parser.error("--fixture-inputs-manifest cannot be used with --fixture-inputs-sha256=record")
     if expected is not None:
         if args.fixture_ref is not None:
             parser.error("--fixture-inputs-sha256 cannot be used with --fixture-ref")
@@ -2670,23 +2718,37 @@ def compare_main(argv):
         parser.error("provide one --capture-summary per incident fixture, in the same order")
     timing_index = comparison_timeline_index(parser, args, args.fixtures, args.timeline_fixture, "fixture")
     try:
+        expected_inputs = load_fixture_inputs_manifest(manifest) if manifest is not None else None
+        if expected_inputs is not None:
+            recorded_digest = expected_inputs.sha256()
+            if expected is not None and expected.lower() != recorded_digest:
+                raise ValueError(f"--fixture-inputs-sha256 {expected} differs from the manifest SHA-256 {recorded_digest}")
+            expected = recorded_digest
         sources = load_comparison_rules(parser, args)
-        input_digest = hashlib.sha256() if expected is not None else None
+        inventory = None
+        if expected is not None:
+            from fixture_inputs import InputInventory, describe_drift
+
+            inventory = InputInventory()
         validation_errors = [] if expected not in (None, "record") else None
         fixtures = load_replay_fixtures(
             args.fixtures, args.capture_summary, sources.repo, sources.fixture_commit,
-            input_digest=input_digest, validation_errors=validation_errors,
+            inventory=inventory, collect_unreadable=expected_inputs is not None, validation_errors=validation_errors,
         )
         policy_source = None
-        fixture_inputs_sha256 = None
-        if input_digest is not None:
-            if args.timeline_policy is not None:
-                policy_source = read_checks_policy_source(args.timeline_policy, sources.repo, None, "timeline policy")
-                input_digest.update(b"P" + bytes.fromhex(policy_source[1]["sha256"]))
-            fixture_inputs_sha256 = input_digest.hexdigest()
-            if expected != "record" and expected.lower() != fixture_inputs_sha256:
+        if inventory is not None and args.timeline_policy is not None:
+            policy_source = read_checks_policy_source(
+                args.timeline_policy, sources.repo, None, "timeline policy",
+                inventory=inventory, collect_unreadable=expected_inputs is not None,
+            )
+        if expected_inputs is not None:
+            if drift := describe_drift(expected_inputs, inventory):
+                raise ValueError(drift)
+        elif expected not in (None, "record"):
+            actual = inventory.sha256()
+            if expected.lower() != actual:
                 raise ValueError(
-                    f"fixture inputs SHA-256 mismatch: expected {expected}, actual {fixture_inputs_sha256}. "
+                    f"fixture inputs SHA-256 mismatch: expected {expected}, actual {actual}. "
                     "Restore the original fixtures, capture summaries and timeline policy in the same input order."
                 )
         if validation_errors:
@@ -2702,7 +2764,7 @@ def compare_main(argv):
             gate=args.gate, json_report=args.json_report, fixture_commit=sources.fixture_commit,
             junit_report=args.junit_report, rule_paths=sources.rule_paths,
             show_rule_paths=args.before_rule_file is not None, timelines=timelines, timeline_policy=policy,
-            fixture_inputs_sha256=fixture_inputs_sha256,
+            fixture_inputs=inventory,
         )
     except (OSError, ValueError, TypeError) as exc:
         parser.exit(2, f"error: {exc}\n")
@@ -3150,11 +3212,45 @@ def inspect_main(argv):
     return int(not coverage_passed(report))
 
 
+def verify_inputs_main(argv):
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} verify-inputs",
+        description="Check local working files against the individual SHA-256 hashes in a comparison report.",
+    )
+    parser.add_argument("report", help="recorded comparison JSON, or '-' to read it from stdin")
+    parser.add_argument("--base-dir", type=Path, default=Path("."),
+                        help="directory for relative input paths (default: current working directory)")
+    args = parser.parse_args(argv)
+    from fixture_inputs import InputInventory, describe_drift, open_regular_input
+
+    try:
+        if not args.base_dir.is_dir():
+            raise ValueError(f"input base directory does not exist or is not a directory: {str(args.base_dir)!r}")
+        expected = load_fixture_inputs_manifest(args.report)
+        actual = InputInventory()
+        for row in expected.files:
+            role, path = row["role"], row["path"]
+            try:
+                with open_regular_input(args.base_dir / path) as source:
+                    actual.add(role, path, stream_sha256(source))
+            except (OSError, UnicodeError) as exc:
+                actual.unreadable(role, path, exc)
+        if diagnostic := describe_drift(expected, actual):
+            raise ValueError(diagnostic)
+    except (OSError, ValueError) as exc:
+        parser.exit(2, f"error: {exc}\n")
+    count = len(actual.files)
+    print(f"Verified {count} working input{'s' if count != 1 else ''} (SHA-256 {actual.sha256()}).")
+    return 0
+
+
 def main():
     if sys.argv[1:2] == ["bundle"]:
         return bundle_main(sys.argv[2:])
     if sys.argv[1:2] == ["verify-bundle"]:
         return verify_bundle_main(sys.argv[2:])
+    if sys.argv[1:2] == ["verify-inputs"]:
+        return verify_inputs_main(sys.argv[2:])
     if sys.argv[1:2] == ["plan-capture"]:
         return plan_capture_main(sys.argv[2:])
     if sys.argv[1:2] == ["snapshot"]:
@@ -3171,7 +3267,7 @@ def main():
         return export_rules_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
         description=__doc__, epilog="See bundle --help for portable captures, verify-bundle --help for archive checks, "
-        "plan-capture --help for metric selectors, "
+        "verify-inputs --help for local replay inputs, plan-capture --help for metric selectors, "
         "snapshot --help for sample capture, "
         "inspect --help for sample coverage, timeline --help for firing times, "
         "compare --help and compare-bundle --help for rule comparisons, "

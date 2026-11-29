@@ -1,5 +1,6 @@
 """Generate a portable local command for a completed GitHub Action comparison."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,15 @@ def working_directory_note():
     return note
 
 
+def fixture_manifest_redirect(report):
+    digest = json.dumps(report["fixture_inputs_sha256"], ensure_ascii=True)
+    rows = ",\n".join(json.dumps(row, ensure_ascii=True, separators=(",", ":")) for row in report["fixture_inputs"])
+    # Each input occupies a JSON object line, so a path cannot become the delimiter.
+    return (" <<'INCIDENT_FIXTURE_INPUTS'\n"
+            f'{{"fixture_inputs_sha256":{digest},"fixture_inputs":[\n{rows}\n]}}\n'
+            "INCIDENT_FIXTURE_INPUTS")
+
+
 def write_replay_script(path: Path, argv: list[str], report: dict, *, installed_promtool: bool) -> str:
     """Write the full script and return the Markdown section for a failed review."""
     separator = argv.index("--")
@@ -45,7 +55,7 @@ def write_replay_script(path: Path, argv: list[str], report: dict, *, installed_
             option = f"{name}={report['commits']['after']}"
         elif name == "--fixture-ref":
             option = f"{name}={report['fixture_commit']}"
-        elif option == "--fixture-inputs-sha256=record":
+        elif name == "--fixture-inputs-sha256":
             option = f"{name}={report['fixture_inputs_sha256']}"
         pinned.append(option)
 
@@ -57,6 +67,7 @@ def write_replay_script(path: Path, argv: list[str], report: dict, *, installed_
     if "--rule-format=kubernetes" in options:
         guidance.append("Install PyYAML 6.0.3 in the CLI's Python environment for Kubernetes rules.")
 
+    redirect = ""
     working = mode == "compare" and not any(option.startswith("--fixture-ref=") for option in options)
     if working:
         guidance.append(working_directory_note())
@@ -71,6 +82,13 @@ def write_replay_script(path: Path, argv: list[str], report: dict, *, installed_
         if "--fixture-inputs-sha256=record" in options:
             guidance.append("The CLI verifies the recorded SHA-256 of these inputs and exits with status 2 "
                             "before replay if the local inputs differ.")
+        if "fixture_inputs" in report and "fixture_inputs_sha256" in report:
+            expected = f"--fixture-inputs-sha256={report['fixture_inputs_sha256']}"
+            if expected not in pinned:
+                pinned.append(expected)
+            pinned.append("--fixture-inputs-manifest=-")
+            redirect = fixture_manifest_redirect(report)
+            guidance.append("Use the reported input paths and expected hashes to identify changed files.")
     command = ["incident-to-promtool " + shlex.quote(mode), *map(shlex.quote, pinned)]
     positional = list(map(shlex.quote, inputs))
     continuation = " \\\n  "
@@ -78,7 +96,7 @@ def write_replay_script(path: Path, argv: list[str], report: dict, *, installed_
         "#!/bin/sh",
         *("# " + line for line in guidance),
         "# Usage: sh replay.sh [--promtool PATH] [--json-report FILE] [--junit-report FILE]",
-        "exec " + continuation.join([*command, '"$@"', *positional]),
+        "exec " + continuation.join([*command, '"$@"', *positional]) + redirect,
     ]
     path.write_bytes(os.fsencode("\n".join(script) + "\n"))
 
@@ -88,7 +106,7 @@ def write_replay_script(path: Path, argv: list[str], report: dict, *, installed_
         "The complete command is in the `replay-script-path` Action output. "
         "Run `sh replay.sh`, optionally adding `--promtool PATH`, `--json-report FILE` or `--junit-report FILE`.",
     ])
-    direct = continuation.join([*command, *positional])
+    direct = continuation.join([*command, *positional]) + redirect
     if len(os.fsencode(direct)) <= INLINE_COMMAND_BYTES and all(markdown_safe(arg) for arg in [mode, *pinned, *inputs]):
         longest = max((len(run) for run in re.findall(r"`+", direct)), default=0)
         fence = "`" * max(3, longest + 1)

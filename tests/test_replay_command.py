@@ -25,18 +25,83 @@ class ReplayCommandTests(unittest.TestCase):
         self.script = self.directory / "replay.sh"
         recorder = self.directory / "incident-to-promtool"
         recorder.write_text(
-            "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "print(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}))\n",
             encoding="utf-8",
         )
         recorder.chmod(0o755)
 
-    def recorded_arguments(self, *shell_arguments):
+    def recorded_command(self, *shell_arguments):
         result = subprocess.run(
             ["sh", *shell_arguments], cwd=self.directory,
             env={**os.environ, "PATH": str(self.directory) + os.pathsep + os.environ["PATH"]},
-            check=True, capture_output=True, text=True, timeout=10,
+            input="", check=True, capture_output=True, text=True, timeout=10,
         )
         return json.loads(result.stdout)
+
+    def recorded_arguments(self, *shell_arguments):
+        return self.recorded_command(*shell_arguments)["argv"]
+
+    def test_heredoc_round_trips_input_names_in_script_and_pasted_command(self):
+        paths = ["--fixture-inputs-manifest=-", "INCIDENT_FIXTURE_INPUTS", "목표 '$PATH' `기록`.yml"]
+        summaries = ['capture/"EOF" $HOME & 끝.json', "EOF", "plain.json"]
+        policy = "정책 <<'EOF'.json"
+        rows = []
+        for i, (path, summary) in enumerate(zip(paths, summaries, strict=True)):
+            rows.append({"role": "fixture", "path": path, "sha256": f"{i:064x}"})
+            rows.append({"role": "capture_summary", "path": summary, "sha256": "2" * 64})
+        rows.append({"role": "timeline_policy", "path": policy, "sha256": "3" * 64})
+        digest = "ab" * 32
+        report = {"commits": {"before": "a" * 40, "after": "b" * 40},
+                  "fixture_inputs": rows, "fixture_inputs_sha256": digest}
+        options = [f"--capture-summary={name}" for name in summaries] + [f"--timeline-policy={policy}"]
+        argv = ["compare", "--before-ref=base", "--after-ref=head", "--fixture-inputs-sha256=record",
+                *options, "--", *paths]
+        markdown = write_replay_script(self.script, argv, report, installed_promtool=True)
+        command, = [match["command"] for match in SHELL_BLOCK.finditer(markdown)]
+        override = "--promtool=my tool"
+        for recorded, extras in (
+            (self.recorded_command(self.script, override), [override]),
+            (self.recorded_command("-c", command, "sh", "irrelevant arguments"), []),
+        ):
+            arguments = recorded["argv"]
+            separator = arguments.index("--")
+            self.assertEqual(arguments[separator + 1:], paths)
+            for option in options:
+                self.assertIn(option, arguments[:separator])
+            self.assertEqual([arg for arg in arguments[:separator] if arg.startswith("--promtool")], extras)
+            self.assertIn("--fixture-inputs-manifest=-", arguments[:separator])
+            self.assertIn(f"--fixture-inputs-sha256={digest}", arguments[:separator])
+            manifest = json.loads(recorded["stdin"])
+            self.assertEqual(manifest["fixture_inputs_sha256"], digest)
+            self.assertEqual(manifest["fixture_inputs"], rows)
+
+    def test_manifest_size_limits_inline_command_but_not_full_script(self):
+        digest = "1" * 64
+        for count in (128, 1600):
+            with self.subTest(count=count):
+                paths = [f"f{i:x}" for i in range(count)]
+                argv = ["compare", "--before-ref=base", "--after-ref=head", "--fixture-inputs-sha256=record",
+                        "--", *paths]
+                report = {"commits": {"before": "a" * 40, "after": "b" * 40}, "fixture_inputs_sha256": digest}
+                if count == 128:
+                    old_markdown = write_replay_script(self.script, argv, report, installed_promtool=False)
+                    old_command, = [match["command"] for match in SHELL_BLOCK.finditer(old_markdown)]
+                    for run in (self.recorded_command(self.script), self.recorded_command("-c", old_command)):
+                        self.assertEqual(run["stdin"], "")
+                        self.assertIn(f"--fixture-inputs-sha256={digest}", run["argv"])
+                        self.assertNotIn("--fixture-inputs-manifest=-", run["argv"])
+
+                rows = [{"role": "fixture", "path": path, "sha256": f"{i:064x}"} for i, path in enumerate(paths)]
+                report["fixture_inputs"] = rows
+                markdown = write_replay_script(self.script, argv, report, installed_promtool=False)
+                self.assertIsNone(SHELL_BLOCK.search(markdown))
+                self.assertIn("replay-script-path", markdown)
+                run = self.recorded_command(self.script)
+                self.assertEqual(run["argv"][run["argv"].index("--") + 1:], paths)
+                self.assertIn("--fixture-inputs-manifest=-", run["argv"])
+                self.assertGreater(len(run["stdin"].encode()), (8 if count == 128 else 128) * 1024)
+                self.assertEqual(json.loads(run["stdin"])["fixture_inputs"], rows)
 
     def test_pinned_fixtures_and_extra_options_survive_shell_and_markdown(self):
         before, after, fixture = "a" * 40, "b" * 40, "c" * 40
@@ -71,15 +136,20 @@ class ReplayCommandTests(unittest.TestCase):
 
     def test_control_characters_keep_exact_artifact_arguments_and_hide_inline_command(self):
         before, after = "1" * 40, "2" * 40
-        report = {"commits": {"before": before, "after": after}}
+        digest = "d" * 64
+        report = {"commits": {"before": before, "after": after}, "fixture_inputs_sha256": digest}
         for separator in ("\n", "\r", "\u2028"):
             with self.subTest(separator=repr(separator)):
-                path = f"fixture-start{separator}```sh{separator}한글_'end.yml"
-                argv = ["compare", "--before-ref=base", "--after-ref=head", "--gate=strict", "--", path]
+                path = f"fixture-start{separator}INCIDENT_FIXTURE_INPUTS{separator}```sh{separator}한글_'end.yml"
+                rows = [{"role": "fixture", "path": path, "sha256": "3" * 64}]
+                report["fixture_inputs"] = rows
+                argv = ["compare", "--before-ref=base", "--after-ref=head", "--gate=strict",
+                        "--fixture-inputs-sha256=record", "--", path]
                 markdown = write_replay_script(self.script, argv, report, installed_promtool=False)
 
-                expected = ["compare", f"--before-ref={before}", f"--after-ref={after}", "--gate=strict", "--", path]
-                self.assertEqual(self.recorded_arguments(self.script), expected)
+                run = self.recorded_command(self.script)
+                self.assertEqual(run["argv"][run["argv"].index("--") + 1:], [path])
+                self.assertEqual(json.loads(run["stdin"])["fixture_inputs"], rows)
                 self.assertIn("replay-script-path", markdown)
                 self.assertNotIn("fixture-start", markdown)
                 self.assertNotIn("incident-to-promtool compare", markdown)
