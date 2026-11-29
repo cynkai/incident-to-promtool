@@ -419,9 +419,7 @@ jobs:
         with:
           repo-path: ${{ runner.temp }}/composite-repo
           bundle-ref: HEAD^1
-          bundles: |
-            incidents/payment baseline.zip
-            incidents/alternative baseline.zip
+          bundle-dir: incidents
           bundle-coverage-policy: incidents/payment coverage policy.json
       - name: Verify missing, corrupt, and undersampled evidence at HEAD
         id: verify-candidate
@@ -434,13 +432,31 @@ jobs:
             incidents/payment baseline.zip
             incidents/payment candidate.zip
           bundle-max-gap: 29s
+      - name: Verify the added and modified incident bundles
+        id: verify-changed
+        uses: ./verify-bundle
+        continue-on-error: true
+        with:
+          repo-path: ${{ runner.temp }}/composite-repo
+          bundle-dir: incidents
+          changed-since: HEAD^1
+      - name: Verify a revision with no changed bundles
+        id: verify-unchanged
+        uses: ./verify-bundle
+        with:
+          repo-path: ${{ runner.temp }}/composite-repo
+          bundle-dir: incidents
+          changed-since: HEAD
       - name: Check verification reports on success and failure
         env:
           BASELINE: ${{ toJSON(steps.verify-baseline.outputs) }}
           CANDIDATE: ${{ toJSON(steps.verify-candidate.outputs) }}
           CANDIDATE_OUTCOME: ${{ steps.verify-candidate.outcome }}
+          CHANGED: ${{ toJSON(steps.verify-changed.outputs) }}
+          CHANGED_OUTCOME: ${{ steps.verify-changed.outcome }}
+          UNCHANGED: ${{ toJSON(steps.verify-unchanged.outputs) }}
         run: |
-          test "$CANDIDATE_OUTCOME" = failure
+          [[ "$CANDIDATE_OUTCOME" == failure && "$CHANGED_OUTCOME" == failure ]]
           python3 - <<'PY'
           import json
           import os
@@ -449,20 +465,34 @@ jobs:
           from xml.etree import ElementTree
 
           repo = Path(os.environ["RUNNER_TEMP"], "composite-repo")
-          for output, ref, statuses, errors, failures in (
-              ("BASELINE", "HEAD^1", ["passed", "passed"], 0, 0),
-              ("CANDIDATE", "HEAD", ["error", "error", "coverage_failed"], 2, 1),
+          alternative = "incidents/alternative baseline.zip"
+          baseline = "incidents/payment baseline.zip"
+          added = "incidents/payment candidate.zip"
+          for output, ref, rows, errors, failures in (
+              ("BASELINE", "HEAD^1", [(alternative, "passed"), (baseline, "passed")], 0, 0),
+              ("CANDIDATE", "HEAD", [(alternative, "error"), (baseline, "error"), (added, "coverage_failed")], 2, 1),
+              ("CHANGED", "HEAD", [(baseline, "error"), (added, "passed")], 1, 0),
+              ("UNCHANGED", "HEAD", [], 0, 0),
           ):
               files = json.loads(os.environ[output])
               report = json.loads(Path(files["json-report-path"]).read_bytes())
               markdown = Path(files["report-path"]).read_text(encoding="utf-8")
               junit = ElementTree.parse(files["junit-report-path"]).getroot()
               commit = subprocess.check_output(["git", "rev-parse", ref], cwd=repo, text=True).strip()
-              assert files["passed"] == str(all(status == "passed" for status in statuses)).lower()
+              assert files["passed"] == str(all(status == "passed" for _, status in rows)).lower()
               assert report["bundle_commit"] == commit and commit in markdown
-              assert [item["status"] for item in report["bundles"]] == statuses
-              assert all(item["bundle_path"] in markdown for item in report["bundles"])
+              assert [(item["bundle_path"], item["status"]) for item in report["bundles"]] == rows
+              assert all(path in markdown for path, _ in rows)
               assert len(junit.findall(".//error")) == errors and len(junit.findall(".//failure")) == failures
+              if output != "CANDIDATE":
+                  assert report["selection"]["directory"] == "incidents" and report["selection"]["available"] == 2
+              if output in ("CHANGED", "UNCHANGED"):
+                  base = "HEAD^1" if output == "CHANGED" else "HEAD"
+                  base_commit = subprocess.check_output(["git", "rev-parse", base], cwd=repo, text=True).strip()
+                  assert report["selection"]["base_commit"] == base_commit and base_commit in markdown
+              if output == "UNCHANGED":
+                  assert report["summary"]["total"] == 0
+                  assert junit.get("tests") == "0" and not junit.findall(".//testcase")
           PY
       - name: Compare the fixed rule
         id: fixed

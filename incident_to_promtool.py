@@ -861,17 +861,74 @@ def resolve_commit(repo, ref):
         raise ValueError(f"cannot resolve Git ref {ref!r}: {exc}") from exc
 
 
-def committed_file_id(repo, revision, path, label):
+def validate_committed_path(path, label):
     if "\\" in path or PureWindowsPath(path).drive or any(part in ("", ".", "..") for part in path.split("/")):
         raise ValueError(f"{label} path {path!r} must be relative to the repository root and use '/' separators")
+
+
+def committed_entry_metadata(repo, revision, path):
     entries = git_output(repo, "ls-tree", "--full-tree", "-z", revision, "--", path)
     metadata, _, name = entries.removesuffix(b"\0").partition(b"\t")
-    if name != os.fsencode(path):
+    return metadata if name == os.fsencode(path) else None
+
+
+def committed_file_id(repo, revision, path, label):
+    validate_committed_path(path, label)
+    metadata = committed_entry_metadata(repo, revision, path)
+    if metadata is None:
         raise ValueError(f"{label} path {path!r} was not found at Git commit {revision}")
     mode, kind, object_id = metadata.decode("ascii").split()
     if kind != "blob" or mode not in ("100644", "100755"):
         raise ValueError(f"{label} path {path!r} is not a regular file at Git commit {revision}")
     return object_id
+
+
+def committed_bundle_inventory(repo, commit, directory):
+    scope = [] if directory == "." else [directory + "/"]
+    listing = git_output(repo, "ls-tree", "-r", "--full-tree", "-z", commit, "--", *scope)
+    inventory = {}
+    for entry in listing.split(b"\0"):
+        metadata, _, name = entry.partition(b"\t")
+        if name[-4:].lower() == b".zip" and metadata.split()[1] == b"blob":
+            inventory[name] = metadata
+    return inventory
+
+
+def discover_verification_bundles(repo, commit, directory, base_commit, policy_path):
+    directory = directory.removesuffix("/")
+    if directory != ".":
+        validate_committed_path(directory, "bundle directory")
+    current = committed_bundle_inventory(repo, commit, directory)
+    if not current:
+        if directory != ".":
+            entry = committed_entry_metadata(repo, commit, directory)
+            if entry is None or entry.split()[1] != b"tree":
+                raise ValueError(f"bundle directory {directory!r} is not a directory at Git commit {commit}")
+        raise ValueError(f"bundle directory {directory!r} contains no ZIP files at Git commit {commit}")
+
+    selection = {"directory": directory, "available": len(current)}
+    previous = {}
+    if base_commit is not None:
+        selection["base_commit"] = base_commit
+        if policy_path is not None:
+            policy = policy_path.as_posix()
+            validate_committed_path(policy, "bundle coverage policy")
+            selection["policy_changed"] = base_commit != commit and (
+                committed_entry_metadata(repo, base_commit, policy) != committed_entry_metadata(repo, commit, policy)
+            )
+        if not selection.get("policy_changed"):
+            previous = current if base_commit == commit else committed_bundle_inventory(repo, base_commit, directory)
+
+    paths, selected = [], []
+    for name in sorted(current):
+        try:
+            path = name.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"bundle path {name!r} at Git commit {commit} must use UTF-8") from exc
+        paths.append(path)
+        if current[name] != previous.get(name):
+            selected.append(path)
+    return paths, selected, selection
 
 
 def read_committed_file(repo, revision, path, label):
@@ -2307,7 +2364,7 @@ def load_checks_policy(path, repo, commit, label):
 
 def prepare_bundle_coverage_policies(path, bundles, repo, commit, *, shared_policy=None):
     if path is None:
-        return [shared_policy] * len(bundles), None
+        return dict.fromkeys(bundles, shared_policy), None
     checks, origin = load_checks_policy(path, repo, commit, "bundle coverage policy")
     sources = set(bundles)
     policies = {}
@@ -2344,7 +2401,7 @@ def prepare_bundle_coverage_policies(path, bundles, repo, commit, *, shared_poli
     missing = [repr(source) for source in bundles if source not in policies]
     if missing:
         raise ValueError(f"{path}: missing checks for bundles {', '.join(missing)}")
-    return [policies[source] for source in bundles], origin
+    return policies, origin
 
 
 def prepare_policy_timelines(path, fixtures, paths, repo, commit):
@@ -2501,9 +2558,9 @@ def compare_bundle_main(argv):
         replays = [
             load_bundle_replay(
                 path if git_mode else Path(path), repo=repo, commit=bundle_commit,
-                include_archived_rules=include_archived_rules, coverage_policy=policy,
+                include_archived_rules=include_archived_rules, coverage_policy=coverage_policies[path],
             )
-            for path, policy in zip(args.bundles, coverage_policies, strict=True)
+            for path in args.bundles
         ]
         if git_mode:
             candidate_paths = args.after_rule_file if scoped_paths else args.rule_file
@@ -2651,12 +2708,30 @@ def bundle_main(argv):
     print(f"Wrote {args.output} ({summary['series_count']} series, {summary['checkpoint_count']} checkpoints).")
 
 
+def select_verification_bundles(args, repo, commit):
+    if args.bundle_dir is not None:
+        base_commit = None
+        if args.changed_since is not None:
+            base_commit = commit if args.changed_since == args.bundle_ref else resolve_commit(repo, args.changed_since)
+        return discover_verification_bundles(repo, commit, args.bundle_dir, base_commit, args.bundle_coverage_policy)
+
+    paths = args.bundles
+    identities = paths if commit else [os.path.realpath(path) for path in paths]
+    if len(set(identities)) != len(paths):
+        raise ValueError("each incident bundle must be supplied only once")
+    if commit is None and any(
+        path is not None and os.path.realpath(path) in identities for path in (args.json_report, args.junit_report)
+    ):
+        raise ValueError("report paths must be distinct from input bundle paths")
+    return paths, paths, None
+
+
 def verify_bundle_batch(paths, policies, repo, commit):
     bundles = []
     summary = {"total": len(paths), "passed": 0, "coverage_failed": 0, "errors": 0}
-    for path, policy in zip(paths, policies, strict=True):
+    for path in paths:
         try:
-            result = verify_bundle(path, policy, repo=repo, commit=commit)
+            result = verify_bundle(path, policies[path], repo=repo, commit=commit)
         except (OSError, ValueError, TypeError, RecursionError) as exc:
             bundles.append({"bundle_path": path, "status": "error", "error": str(exc)})
             summary["errors"] += 1
@@ -2676,6 +2751,12 @@ def print_verification_report(report):
         print("## Incident bundle verification\n")
     if "bundle_commit" in report:
         print(f"Verified at Git commit `{report['bundle_commit']}`.\n")
+    if selection := report.get("selection"):
+        print(f"Selected {len(report['bundles'])} of {selection['available']} ZIPs in {markdown_code(selection['directory'])}.\n")
+        if "base_commit" in selection:
+            print(f"Compared with Git commit `{selection['base_commit']}`.\n")
+        if selection.get("policy_changed"):
+            print("The coverage policy changed. All ZIPs in the directory were selected.\n")
     if policy := report.get("policy"):
         print(f"Coverage policy {markdown_code(policy['path'])} (SHA-256 `{policy['sha256']}`).\n")
     if "bundles" not in report:
@@ -2690,6 +2771,9 @@ def print_verification_report(report):
     summary = report["summary"]
     print(f"{summary['total']} bundles checked. {summary['passed']} passed, "
           f"{summary['coverage_failed']} failed coverage, {summary['errors']} errors.\n")
+    if not report["bundles"]:
+        print("No ZIPs were added or changed in this directory.")
+        return
     print("| Bundle | Verified files | Result | Details |\n| --- | ---: | --- | --- |")
     labels = {"passed": "Passed", "coverage_failed": "Coverage failed", "error": "Error"}
     for bundle in report["bundles"]:
@@ -2707,18 +2791,26 @@ def verify_bundle_main(argv):
         prog=f"{Path(sys.argv[0]).name} verify-bundle",
         description="Verify the member inventory and SHA-256 hashes of one or more incident bundle ZIPs.",
     )
-    parser.add_argument("bundles", metavar="bundle", nargs="+", help="incident ZIPs containing manifests")
+    parser.add_argument("bundles", metavar="bundle", nargs="*", help="incident ZIPs containing manifests")
+    parser.add_argument("--bundle-dir", metavar="DIR", help="discover ZIPs recursively in a committed directory (default revision: HEAD)")
+    parser.add_argument("--changed-since", metavar="REF", help="with --bundle-dir, select ZIPs added or changed since this Git revision")
     parser.add_argument("--batch", action="store_true", help="use the batch report even for one ZIP, including archive errors")
     parser.add_argument("--bundle-ref", help="read all bundles and the optional coverage policy from this Git revision")
-    parser.add_argument("--repo", type=Path, help="Git repository for --bundle-ref (default: current directory)")
+    parser.add_argument("--repo", type=Path, help="Git repository for --bundle-ref or --bundle-dir (default: current directory)")
     parser.add_argument("--bundle-coverage-policy", type=Path, help="JSON file with sample coverage checks for each bundle")
     parser.add_argument("--max-gap", metavar="DURATION", help="check gaps against a positive duration in every bundle")
     add_required_metric_option(parser)
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="report format (default: markdown)")
     add_report_paths(parser)
     args = parser.parse_args(argv)
+    if bool(args.bundles) == (args.bundle_dir is not None):
+        parser.error("provide either one or more bundle paths or --bundle-dir")
+    if args.changed_since is not None and args.bundle_dir is None:
+        parser.error("--changed-since requires --bundle-dir")
+    if args.bundle_dir is not None and args.bundle_ref is None:
+        args.bundle_ref = "HEAD"
     if args.repo is not None and args.bundle_ref is None:
-        parser.error("--repo requires --bundle-ref")
+        parser.error("--repo requires --bundle-ref or --bundle-dir")
     if args.bundle_coverage_policy is not None and (args.max_gap is not None or args.required_metrics is not None):
         parser.error("--bundle-coverage-policy cannot be combined with --max-gap or --require-metric")
     try:
@@ -2726,23 +2818,18 @@ def verify_bundle_main(argv):
         shared_policy = parse_coverage_policy(args.max_gap, args.required_metrics)
         repo = args.repo or Path(".")
         commit = resolve_commit(repo, args.bundle_ref) if args.bundle_ref is not None else None
-        paths = args.bundles
-        identities = paths if commit else [os.path.realpath(path) for path in paths]
-        if len(set(identities)) != len(paths):
-            raise ValueError("each incident bundle must be supplied only once")
-        if commit is None and any(
-            path is not None and os.path.realpath(path) in identities for path in (args.json_report, args.junit_report)
-        ):
-            raise ValueError("report paths must be distinct from input bundle paths")
+        available, paths, selection = select_verification_bundles(args, repo, commit)
         policies, origin = prepare_bundle_coverage_policies(
-            args.bundle_coverage_policy, paths, repo, commit, shared_policy=shared_policy,
+            args.bundle_coverage_policy, available, repo, commit, shared_policy=shared_policy,
         )
-        if len(paths) == 1 and not args.batch:
+        if len(paths) == 1 and not args.batch and selection is None:
             path = paths[0] if commit else Path(paths[0])
-            report = verify_bundle(path, policies[0], repo=repo, commit=commit)
+            report = verify_bundle(path, policies[paths[0]], repo=repo, commit=commit)
             status = int("coverage" in report and not coverage_passed(report["coverage"]))
         else:
             report, status = verify_bundle_batch(paths, policies, repo, commit)
+        if selection is not None:
+            report["selection"] = selection
         if commit is not None:
             report["bundle_commit"] = commit
         if origin is not None:

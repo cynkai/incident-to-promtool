@@ -16,8 +16,13 @@ def input_lines(name):
 
 def main():
     bundles = input_lines("INCIDENT_BUNDLES")
-    if not bundles:
-        print("Provide at least one incident ZIP path in bundles.", file=sys.stderr)
+    bundle_dir = os.environ.get("INCIDENT_BUNDLE_DIR")
+    changed_since = os.environ.get("INCIDENT_CHANGED_SINCE")
+    if bool(bundles) == bool(bundle_dir):
+        print("Provide exactly one of bundles and bundle-dir.", file=sys.stderr)
+        return 2
+    if changed_since and not bundle_dir:
+        print("changed-since requires bundle-dir.", file=sys.stderr)
         return 2
 
     repo = Path(os.environ["GITHUB_WORKSPACE"]) / os.environ.get("INCIDENT_REPO_PATH", ".")
@@ -26,6 +31,10 @@ def main():
         sys.executable, "-I", str(cli), "verify-bundle", "--batch",
         f"--repo={repo}", f"--bundle-ref={os.environ.get('INCIDENT_BUNDLE_REF', 'HEAD')}",
     ]
+    if bundle_dir:
+        command.append(f"--bundle-dir={bundle_dir}")
+    if changed_since:
+        command.append(f"--changed-since={changed_since}")
     if max_gap := os.environ.get("INCIDENT_BUNDLE_MAX_GAP"):
         command.append(f"--max-gap={max_gap}")
     if policy := os.environ.get("INCIDENT_BUNDLE_COVERAGE_POLICY"):
@@ -39,7 +48,9 @@ def main():
         markdown = directory / "verification.md"
         machine = directory / "verification.json"
         junit = directory / "verification.xml"
-        command.extend(["--json-report", str(machine), "--junit-report", str(junit), "--", *bundles])
+        command.extend(["--json-report", str(machine), "--junit-report", str(junit)])
+        if bundles:
+            command.extend(["--", *bundles])
         # Git diagnostics can quote repository-supplied text in the runner log.
         token = secrets.token_hex(16)
         print(f"::stop-commands::{token}", flush=True)

@@ -18,7 +18,9 @@ Run `bash scripts/demo.sh --timing` for the same offline payment replay with a s
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
-Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. One missing scrape leaves a 60-second gap in a bundle with a 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. Use `verify-bundle` to check archived files and raw samples locally or as a pull request check. [Bundle coverage demo](#번들-표본-검사-예제) · [Verify multiple bundles](#여러-번들-검증) · [PR workflow](#pr에서-새-번들-검증)
+Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. One missing scrape leaves a 60-second gap in a bundle with a 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
+
+Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a directory. Add `--changed-since REF` to check bundles added or changed since a baseline commit. The GitHub Action accepts the same directory and baseline. [Directory verification](#git-디렉터리에서-번들-찾기) · [PR workflow](#pr에서-새-번들-검증)
 
 Rule replay uses Python 3.10+ and `promtool` 3.9+. With no local `promtool`, the demo downloads and verifies a pinned binary on Linux x64. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
@@ -401,7 +403,7 @@ JSON의 `timeline_policy`에는 정책 경로 `path`, 읽은 파일 바이트의
 
 #### PR에서 새 번들 검증
 
-장애 재현 ZIP을 추가하거나 갱신하는 PR에는 `verify-bundle` 액션을 사용할 수 있습니다. Python과 Git만으로 ZIP에 담긴 파일의 해시와 원본 표본을 검사하고, 결과를 GitHub Actions 실행 요약에 표시합니다. 아래 예제는 두 ZIP에 최대 표본 간격 `45s`를 적용합니다.
+아래 `verify-bundle` 액션은 PR 커밋의 `incidents/` 아래에서 장애 재현 ZIP을 찾아 각 파일의 해시와 최대 표본 간격 `45s`를 검사합니다. 새 ZIP을 커밋하면 같은 검사가 자동으로 적용되며 결과는 GitHub Actions 실행 요약에 표시됩니다.
 
 ```yaml
 name: Verify incident bundles
@@ -416,9 +418,7 @@ jobs:
       - id: verify
         uses: cynkai/incident-to-promtool/verify-bundle@main
         with:
-          bundles: |
-            incidents/payment.zip
-            incidents/checkout.zip
+          bundle-dir: incidents
           bundle-max-gap: '45s'
       - uses: actions/upload-artifact@v4
         if: ${{ always() && steps.verify.outputs.json-report-path != '' }}
@@ -430,7 +430,9 @@ jobs:
             ${{ steps.verify.outputs.junit-report-path }}
 ```
 
-`bundles`에 저장소 루트 기준 ZIP 경로를 한 줄에 하나씩 적습니다. 하나만 적어도 일괄 리포트를 받습니다. 기본 `bundle-ref`는 체크아웃한 `HEAD`이며, 기본 PR 체크아웃에서는 머지 후보 커밋입니다. 다른 ref를 쓰려면 해당 커밋을 먼저 가져옵니다. 저장소를 하위 디렉터리에 체크아웃했다면 `repo-path`에 해당 디렉터리를 지정합니다.
+디렉터리 전체 검사는 기본 체크아웃의 `HEAD`만으로 실행됩니다. PR에서 추가하거나 변경한 ZIP만 검사하려면 위 체크아웃 단계의 `with`에 `fetch-depth: 2`를, 검증 단계의 `with`에 `changed-since: 'HEAD^1'`을 추가합니다. 기본 PR 체크아웃에서 `HEAD`는 머지 후보 커밋이고 첫 번째 부모는 기준 브랜치 커밋입니다. [디렉터리 검사 기준과 CLI 예제](#git-디렉터리에서-번들-찾기)
+
+다른 커밋을 검사하려면 `bundle-ref`에 로컬에 있는 ref를 지정합니다. 저장소를 하위 디렉터리에 체크아웃했다면 `repo-path`에 해당 경로를 지정합니다. 특정 ZIP 목록을 검사하려면 `bundles`에 저장소 루트 기준 경로를 한 줄에 하나씩 적습니다. `bundle-dir`와 `bundles` 중 하나를 선택합니다.
 
 필수 메트릭은 `bundle-required-metrics`에 한 줄에 하나씩 적습니다. ZIP마다 기준이 다르면 `bundle-coverage-policy`에 정책 경로를 지정합니다. 액션은 ZIP과 정책을 같은 커밋에서 읽습니다. [번들별 표본 검사 정책](#번들별-표본-검사-정책)
 
@@ -699,6 +701,20 @@ ZIP 하나는 기본적으로 단일 번들 형식으로 출력합니다. `--bat
 위 명령은 Markdown을 표준 출력에 표시하고, 같은 검사 결과를 JSON과 JUnit XML로 저장합니다. `--json-report`와 `--junit-report`는 각각 또는 함께 쓸 수 있으며 서로 다른 새 파일 경로를 지정합니다. JUnit에는 ZIP마다 무결성 테스트 케이스가 하나 있습니다. 무결성을 확인한 ZIP은 요청한 표본 간격과 필수 메트릭 검사마다 테스트 케이스가 추가됩니다. ZIP 오류는 `<error>`, 표본 기준 실패는 `<failure>`로 기록됩니다.
 
 일괄 검증은 ZIP 하나에 오류가 있어도 나머지를 끝까지 검사하고 요청한 리포트를 저장합니다. 종료 코드는 ZIP 오류가 하나라도 있으면 `2`, 표본 검사만 실패하면 `1`, 모두 통과하면 `0`입니다. 공통 옵션이나 정책이 잘못됐거나 출력 파일을 만들 수 없으면 표준 오류에 원인을 표시하고 `2`로 종료하며 새 리포트는 생성하지 않습니다.
+
+##### Git 디렉터리에서 번들 찾기
+
+```sh
+incident-to-promtool verify-bundle --bundle-dir incidents --max-gap 45s
+incident-to-promtool verify-bundle --bundle-dir incidents --changed-since 'HEAD^1' \
+  --bundle-coverage-policy policies/incidents.json --format json
+```
+
+`--bundle-dir`는 저장소 루트 기준의 디렉터리 이름이며 `.`은 저장소 전체를 가리킵니다. 기본 후보 커밋은 `HEAD`입니다. 다른 커밋은 `--bundle-ref`, 다른 저장소는 `--repo`로 지정합니다. 하위 디렉터리까지 탐색해 확장자가 `.zip`인 파일을 대소문자 구분 없이 찾아 Git 경로순으로 검사합니다. 디렉터리 검증에 쓰는 ZIP 경로는 UTF-8이어야 합니다. ZIP 경로가 심볼릭 링크면 해당 항목에 오류를 기록합니다.
+
+`--changed-since BASE`는 지정한 두 커밋의 트리를 직접 비교합니다. 후보에 추가된 경로와 내용·파일 모드가 바뀐 ZIP을 선택하며 이름을 바꾼 ZIP은 새 경로로 검사합니다. 삭제한 경로는 후보 목록에서 빠집니다. 후보 디렉터리에 ZIP이 하나도 없으면 오류 `2`입니다. ZIP이 있지만 변경된 대상이 없으면 검사 건수가 0인 리포트를 출력하고 `0`으로 종료합니다.
+
+`--bundle-coverage-policy`는 후보 디렉터리의 모든 ZIP과 대조합니다. 정책 파일이 새로 추가되거나 바뀌면 모든 ZIP을 다시 검사합니다. 공통 옵션 `--max-gap`이나 `--require-metric`을 바꿔 기존 ZIP에도 적용할 때는 디렉터리 전체 검사를 실행합니다. JSON의 `selection.directory`와 `selection.available`은 탐색 경로와 발견한 ZIP 수이고, `summary.total`은 이번 검사 건수입니다. `--changed-since`를 쓰면 `selection.base_commit`에 기준 커밋을, 파일 정책도 함께 쓰면 `selection.policy_changed`에 정책 변경 여부를 기록합니다.
 
 #### 번들에서 룰 변경 비교
 

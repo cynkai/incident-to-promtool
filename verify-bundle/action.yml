@@ -2,8 +2,14 @@ name: Verify incident bundles
 description: Verify the integrity and optional sample coverage of incident bundles at a Git revision.
 inputs:
   bundles:
-    description: One or more repository-root-relative incident ZIP paths, one per line.
-    required: true
+    description: One or more repository-root-relative incident ZIP paths, one per line. Provide exactly one of bundles and bundle-dir.
+    required: false
+  bundle-dir:
+    description: Repository-root-relative directory to search recursively for committed ZIPs. Use '.' for the repository root.
+    required: false
+  changed-since:
+    description: With bundle-dir, verify ZIPs added or changed since this Git revision. A changed coverage policy rechecks the whole directory.
+    required: false
   bundle-ref:
     description: Git revision containing the bundles and any coverage policy.
     default: HEAD
@@ -41,6 +47,8 @@ runs:
       env:
         INCIDENT_ACTION_PATH: ${{ github.action_path }}
         INCIDENT_BUNDLES: ${{ inputs.bundles }}
+        INCIDENT_BUNDLE_DIR: ${{ inputs.bundle-dir }}
+        INCIDENT_CHANGED_SINCE: ${{ inputs.changed-since }}
         INCIDENT_BUNDLE_REF: ${{ inputs.bundle-ref }}
         INCIDENT_REPO_PATH: ${{ inputs.repo-path }}
         INCIDENT_BUNDLE_MAX_GAP: ${{ inputs.bundle-max-gap }}
