@@ -1,4 +1,5 @@
 import importlib.util
+from html import unescape
 import json
 import os
 from pathlib import Path
@@ -90,6 +91,18 @@ class SweepDemoTests(unittest.TestCase):
         for name in ("spike.incident.json", "spike.matrix.json", "spike.test.yml", "spike.capture.json"):
             self.assertTrue((moved / name).is_file(), name)
         self.assertIn(b"stay quiet at 1m, 2m and 3m", demo.stdout)
+        markdown = unescape((moved / "review.md").read_text(encoding="utf-8"))
+        blockers = markdown.partition("### First blocking timing check per candidate")[2].partition("\n### ")[0]
+        self.assertIn(
+            "for=1m, keep_firing_for=0s</code> | <code>queue.test.yml</code> | "
+            "<code>PaymentQueueBacklog</code> | 1 | Max refires 0 | "
+            "1 observed. Too many refires (first excess refire at 300s) |", blockers,
+        )
+        self.assertIn(
+            "for=1m, keep_firing_for=2m</code> | <code>recovery.test.yml</code> | "
+            "<code>PaymentQueueBacklog</code> | 1 | Resolve by 240s | Resolved at 300s (Late) |", blockers,
+        )
+        self.assertNotIn("for=1m, keep_firing_for=1m", blockers)
         review = json.loads((moved / "review.json").read_bytes())
         self.assertEqual(review["sweep"]["passing_combinations"], [{"for": "1m", "keep_firing_for": "1m"}])
         immediate_failures = {"0s": [60_000], "1m": [60_000, 120_000], "2m": [60_000, 120_000, 180_000]}

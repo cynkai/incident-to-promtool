@@ -4,9 +4,16 @@ from collections import defaultdict
 from xml.etree import ElementTree
 
 from incident_to_promtool import (
-    XML_INVALID, as_duration, comparison_junit_suites, format_refire_count, markdown_code, refire_result,
-    resolution_result, serialize_junit, timeline_passed,
+    TIMELINE_GATE_KEYS, XML_INVALID, as_duration, comparison_junit_suites, format_refire_count,
+    format_timeline_shift, markdown_code, refire_result, resolution_result, serialize_junit, timeline_passed,
 )
+
+TIMING_REQUIREMENTS = {
+    "gate": ("Max delay", "max_delay_ms"),
+    "deadline_gate": ("Fire by", "fire_by_ms"),
+    "resolution_gate": ("Resolve by", "resolve_by_ms"),
+    "refire_gate": ("Max refires", "max_refires"),
+}
 
 
 def verdict(passed):
@@ -43,6 +50,51 @@ def print_blocking_checkpoints(candidates):
             markdown_code(candidate["name"]), markdown_code(path), change["group"], markdown_code(change["alertname"]),
             as_duration(change["offset_ms"]), "Newly failed" if kind == "newly_failed" else "Still failing",
         ])
+
+
+def first_timing_blocker(comparison):
+    for check in timeline_checks(comparison):
+        for key in TIMELINE_GATE_KEYS:
+            gate = check.get(key)
+            if not gate or gate["passed"]:
+                continue
+            label, limit_key = TIMING_REQUIREMENTS[key]
+            limit = gate[limit_key] if key == "refire_gate" else as_duration(gate[limit_key])
+            group = next((row for row in gate["groups"] if row["status"] not in ("passed", "no_baseline")), None)
+            end = as_duration(check["end_offset_ms"])
+            if group is None:
+                observation = f"No baseline firing through {end} in any selected group"
+            elif group["status"] == "missing_after":
+                observation = f"No candidate firing through {end}"
+            elif key == "gate":
+                observation = f"First firing shifted {format_timeline_shift(group['first_firing_delta_ms'])}"
+            elif key == "deadline_gate":
+                observation = f"First fired at {as_duration(group['after_first_firing_offset_ms'])}"
+            elif key == "resolution_gate":
+                observation = resolution_result(group)
+            else:
+                observation = f"{group['after_refires']} observed. {refire_result(group)}"
+            return (
+                markdown_code(check["fixture_path"]), markdown_code(check["alertname"]),
+                group["group"] if group is not None else "—", f"{label} {limit}", observation,
+            )
+    return None
+
+
+def print_blocking_timing_checks(candidates):
+    blockers = []
+    for candidate in candidates:
+        blocker = first_timing_blocker(candidate["comparison"])
+        if blocker:
+            blockers.append((markdown_code(candidate["name"]), *blocker))
+    if not blockers:
+        return
+    print("\n### First blocking timing check per candidate\n")
+    print("Checks follow policy order. Offsets are measured from the start of the test group.\n")
+    print("| Candidate | Incident fixture | Alert | Group | Requirement | Observation |")
+    print("| --- | --- | --- | ---: | --- | --- |")
+    for row in blockers:
+        table_row(row)
 
 
 def baseline_resolution(group):
@@ -190,6 +242,7 @@ def print_candidate_report(report):
         table_row([*cells, verdict(candidate["passed"])])
     print_blocking_checkpoints(candidates)
     if has_timing:
+        print_blocking_timing_checks(candidates)
         print_timing_observations(candidates)
 
 

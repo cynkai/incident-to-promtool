@@ -65,7 +65,7 @@ incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
 | 1m | Refires at 5m | **Pass** | Clears at 5m, due by 4m |
 | 2m | Misses 2m firing deadline | Misses 2m firing deadline | Misses 2m firing deadline |
 
-The table shows one reason each failing pair was rejected. Open `queue-review/review.md` for the checkpoints and observed firing and clearing times.
+The table shows one reason each failing pair was rejected. Open `queue-review/review.md` for the first blocking checkpoint and timing check per pair, followed by the full firing and clearing observations.
 
 To run it in a fork, open **Payment replay demo → Run workflow**, select `sweep`, and enter `0s 1m 2m` in both duration lists. The job summary displays the results, and the `payment-queue-sweep` artifact contains the inputs and reports. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
@@ -225,6 +225,8 @@ incident-to-promtool compare-candidates payment.test.yml --capture-summary captu
 ```
 
 재생 시작 후 `on-time`은 7분에 발화해 체크포인트 2개를 모두 충족합니다. `late`는 7분 30초에 발화해 1개만 충족합니다. JSON의 `candidates[].comparison`에는 각 후보의 일반 `compare` 보고서가 들어가고, JUnit에는 어느 후보의 검사가 실패했는지 표시됩니다.
+
+Markdown 보고서는 후보별 첫 차단 체크포인트와 첫 차단 타이밍 검사를 따로 표시합니다. 타이밍 항목에는 해당 fixture, 알람, 그룹, 설정한 한계와 관측값이 함께 나옵니다.
 
 자기 룰을 비교할 때는 `--candidate 이름 파일`을 후보마다 지정합니다. 예를 들어 한 후보가 recording rule과 alert rule을 함께 사용한다면 `--candidate tuned recording.yml --candidate tuned alert.yml`로 두 파일을 묶습니다. 기준 룰도 파일이 여러 개면 `--before`를 반복합니다. Kubernetes `PrometheusRule`에는 `--rule-format kubernetes`를 사용합니다. 여러 fixture의 발화 조건은 `--timeline-policy`로 지정할 수 있습니다.
 
