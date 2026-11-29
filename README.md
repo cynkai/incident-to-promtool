@@ -2,7 +2,7 @@
 
 Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
 
-How long should an alert wait before firing, and how long should it stay active after recovery? Try nine combinations of `for` and `keep_firing_for` against three synthetic payment queue incidents. Only **1m / 1m** ignores the brief spike, still fires by 2m during a backlog, and clears in time without firing twice. [Run the example](#try-your-own-alert-hold-times) · [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+How long should an alert wait before firing, and how long should it stay active after recovery? Try nine combinations of `for` and `keep_firing_for` against three synthetic payment queue incidents. Only **1m / 1m** ignores the brief spike, still fires by 2m during a backlog, and clears in time without firing twice. [See all nine results on GitHub](https://github.com/cynkai/incident-to-promtool/actions/runs/46287009932) · [Run the example](#try-your-own-alert-hold-times)
 
 ## Quickstart
 
@@ -66,6 +66,8 @@ incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
 | 2m | Misses 2m firing deadline | Misses 2m firing deadline | Misses 2m firing deadline |
 
 The table shows one reason each failing pair was rejected. Open `queue-review/review.md` for the checkpoints and observed firing and clearing times.
+
+To run it in a fork, open **Payment replay demo → Run workflow**, select `sweep`, and enter `0s 1m 2m` in both duration lists. The job summary displays the results, and the `payment-queue-sweep` artifact contains the inputs and reports. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 For your own fixtures, use `compare-candidates --vary-alert NAME` with either option or both. Supplying one option leaves the other setting at its baseline value. To try just the retention values on two incidents, omit `--for` from the demo. [Replay your own rule](#경보-발화와-유지-시간을-함께-비교) · [View a completed retention comparison](https://github.com/cynkai/incident-to-promtool/actions/runs/46283043697)
 
