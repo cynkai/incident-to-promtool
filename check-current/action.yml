@@ -10,6 +10,9 @@ inputs:
   rule-format:
     description: Input format, prometheus for native rules or kubernetes for rendered resources. A render containing only unrelated resources is checked as an empty rule set.
     default: prometheus
+  compare-rule-names:
+    description: Report alert and recording rule name counts that differ from the baseline or candidate. Requires PyYAML 6.
+    required: false
   candidate:
     description: Exact passing candidate name. Optional when the archive has a single passing candidate.
     required: false
@@ -37,6 +40,7 @@ runs:
         INCIDENT_ARCHIVE: ${{ inputs.archive }}
         INCIDENT_RULES: ${{ inputs.rules }}
         INCIDENT_RULE_FORMAT: ${{ inputs.rule-format }}
+        INCIDENT_COMPARE_RULE_NAMES: ${{ inputs.compare-rule-names }}
         INCIDENT_CANDIDATE: ${{ inputs.candidate }}
         INCIDENT_EXPECT: ${{ inputs.expect }}
       run: python3 -I "$INCIDENT_ACTION_PATH/run.py"

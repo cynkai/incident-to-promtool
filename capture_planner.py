@@ -1,11 +1,12 @@
 """Plan direct metric captures from a Prometheus rule dependency graph."""
 
 from collections import defaultdict
-from contextlib import closing
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 import json
 import re
+
+from prometheus_rules import iter_native_rules
 
 
 METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
@@ -21,46 +22,13 @@ class Rule:
 
 
 def _read_rules(sources):
-    try:
-        import yaml
-    except ImportError as exc:
-        raise ValueError(
-            "Capture planning requires PyYAML 6. Install the planner extra "
-            "with python3 -m pip install 'incident-to-promtool[planner]' "
-            "or install 'PyYAML>=6,<7' for a source checkout."
-        ) from exc
-
-    from kubernetes_rules import rules_yaml_loader
-
-    loader = rules_yaml_loader(yaml, preserve_scalars=True)
+    dependency_error = ("Capture planning requires PyYAML 6. Install the planner extra "
+                        "with python3 -m pip install 'incident-to-promtool[planner]' "
+                        "or install 'PyYAML>=6,<7' for a source checkout.")
     alerts, recordings = defaultdict(list), defaultdict(list)
-    for source, content in sources:
-        try:
-            # Prometheus loads the first YAML document from each rule file.
-            with closing(yaml.load_all(content, Loader=loader)) as documents:
-                document = next(documents, None)
-        except (yaml.YAMLError, ValueError, OverflowError, RecursionError) as exc:
-            raise ValueError(f"{source}: invalid Prometheus rule YAML: {exc}") from exc
-        if document in (None, "", {}):
-            continue
-        groups = document.get("groups") if isinstance(document, dict) else None
-        if not isinstance(groups, list):
-            raise ValueError(f"{source}: expected a Prometheus rule document with a groups list")
-        for group_index, group in enumerate(groups, start=1):
-            group_location = f"{source}, group {group_index}"
-            rules = group.get("rules", []) if isinstance(group, dict) else None
-            if not isinstance(rules, list):
-                raise ValueError(f"{group_location}: expected a rule group with a rules list")
-            for rule_index, rule in enumerate(rules, start=1):
-                rule_location = f"{group_location}, rule {rule_index}"
-                if not isinstance(rule, dict) or ("alert" in rule) == ("record" in rule):
-                    raise ValueError(f"{rule_location}: a rule must have exactly one alert or record name")
-                kind = "alert" if "alert" in rule else "record"
-                name = rule[kind]
-                if not isinstance(name, str) or not name.strip():
-                    raise ValueError(f"{rule_location}: {kind} must have a nonempty name")
-                index = alerts if kind == "alert" else recordings
-                index[name].append(Rule(f"{rule_location} ({kind} {name!r})", rule.get("expr")))
+    for kind, name, location, expression in iter_native_rules(sources, dependency_error=dependency_error):
+        index = alerts if kind == "alert" else recordings
+        index[name].append(Rule(f"{location} ({kind} {name!r})", expression))
     return alerts, recordings
 
 

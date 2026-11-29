@@ -494,6 +494,61 @@ jobs:
           echo 'Applying `edited-to-candidate.patch` to the exported native rule restores the tested two-minute firing delay.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Applying `removed-to-candidate.patch` in an empty directory recreates the tested native rule file.' >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Replay the alert between two recording rules
+        run: python3 scripts/demo-kubernetes-rule-names.py kubernetes-review --promtool "$RUNNER_TEMP/promtool"
+
+      - name: Identify the missing rule by name
+        id: names
+        continue-on-error: true
+        uses: ./check-current
+        with:
+          archive: kubernetes-review/named-rules/passing-rules.zip
+          rules: kubernetes-review/named-rules/without-payment.yml
+          rule-format: kubernetes
+          compare-rule-names: candidate
+          expect: candidate
+
+      - name: Verify the missing alert and restore the three reviewed resources
+        env:
+          VERDICT: ${{ steps.names.outcome }}/${{ steps.names.outputs.status }}/${{ steps.names.outputs.passed }}
+          REPORT: ${{ steps.names.outputs.report-path }}
+        shell: bash
+        run: |
+          if [[ "$VERDICT" != failure/drifted/false ]]; then
+            echo "Unexpected verdict for the missing alert: $VERDICT" >&2
+            exit 1
+          fi
+          results=kubernetes-review/named-rules
+          cp "$REPORT" "$results/current.json"
+          python3 - "$REPORT" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_bytes())
+          expected = {"kind": "alert", "name": "PaymentErrorsHigh", "reference_count": 1, "current_count": 0}
+          if report["rule_names"] != {"reference": "candidate", "changes": [expected]}:
+              raise SystemExit("Expected only PaymentErrorsHigh to be missing.")
+          first, shifted, absent = report["files"]
+          if (first["match"] != "both" or shifted["match"] != "neither" or absent["current_sha256"] is not None
+                  or shifted["current_sha256"] != absent["candidate_sha256"]):
+              raise SystemExit("Expected the later recording rule to move from slot three to slot two.")
+          PY
+          cli=(python3 "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          status=0
+          "${cli[@]}" export-candidate "$results/passing-rules.zip" --check-current --rule-format kubernetes \
+            --against "$results/without-payment.yml" --expect candidate --compare-rule-names candidate \
+            > "$results/current.md" || status=$?
+          if (( status != 1 )); then exit 1; fi
+          cmp "$results/current.md" demo/kubernetes/missing-alert-name.md
+          cd "$results"
+          "${cli[@]}" export-candidate passing-rules.zip --diff --rule-format kubernetes --against without-payment.yml > restore.patch
+          check="$RUNNER_TEMP/named-rule-patch"
+          "${cli[@]}" export-rules without-payment.yml --output-dir "$check"
+          git -C "$check" apply --check "$PWD/restore.patch"
+          git -C "$check" apply "$PWD/restore.patch"
+          diff -r "$check" native-candidate
+
       - name: Upload the Kubernetes manifests, native rules and replay reports
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

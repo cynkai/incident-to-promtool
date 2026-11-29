@@ -44,6 +44,7 @@ class CheckCurrentActionTests(unittest.TestCase):
                    INCIDENT_RULES=f"{self.first}\r\n\r\n{self.second}\r\n")
         env.pop("INCIDENT_EXPECT", None)
         env.pop("INCIDENT_RULE_FORMAT", None)
+        env.pop("INCIDENT_COMPARE_RULE_NAMES", None)
         result = subprocess.run([python or sys.executable, "-I", ACTION], cwd=self.root, env={**env, **changes},
                                 capture_output=True, text=True, timeout=45)
         outputs = dict(line.split("=", 1) for line in self.outputs.read_text().splitlines())
@@ -72,6 +73,7 @@ class CheckCurrentActionTests(unittest.TestCase):
                 self.assertEqual((outputs["status"], outputs["passed"]), (status, str(code == 0).lower()))
                 report = json.loads(path.read_bytes())
                 self.assertEqual((report["status"], report["passed"]), (status, code == 0))
+                self.assertNotIn("rule_names", report)
                 self.assertEqual([entry["path"] for entry in report["files"]], [self.first, str(self.second)])
                 if status == "drifted":
                     self.assertIn("Expected either. Current state drifted. Check failed.", result.stdout)
@@ -84,11 +86,14 @@ class CheckCurrentActionTests(unittest.TestCase):
 
     def test_invalid_or_ambiguous_inputs_publish_no_outputs_and_leave_no_report(self):
         for invalid in ({"INCIDENT_ARCHIVE": ""}, {"INCIDENT_RULES": " \r\n"}, {"INCIDENT_RULES": "missing.yml"},
-                        {"INCIDENT_CANDIDATE": ""}, {"INCIDENT_EXPECT": "anything"}, {"INCIDENT_RULE_FORMAT": "helm"}):
+                        {"INCIDENT_CANDIDATE": ""}, {"INCIDENT_EXPECT": "anything"}, {"INCIDENT_RULE_FORMAT": "helm"},
+                        {"INCIDENT_COMPARE_RULE_NAMES": "either"}):
             with self.subTest(invalid=invalid):
                 result, outputs = self.check(**invalid)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(outputs, {})
+                if "INCIDENT_COMPARE_RULE_NAMES" in invalid:
+                    self.assertIn("compare-rule-names must be baseline or candidate", result.stderr)
                 self.assertEqual(list(self.runner.iterdir()), [])
                 self.assertFalse(self.summary.exists())
 
@@ -97,8 +102,9 @@ class CheckCurrentActionTests(unittest.TestCase):
         venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(directory)
         return directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
-    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML is required to prepare the offline runner venv")
-    def test_kubernetes_uses_preinstalled_venv_offline_and_preserves_manifest_order(self):
+    def offline_yaml_python(self):
+        if not importlib.util.find_spec("yaml"):
+            self.skipTest("PyYAML is required to prepare the offline runner venv")
         import yaml
 
         if yaml.__version__.split(".")[0] != "6":
@@ -109,6 +115,43 @@ class CheckCurrentActionTests(unittest.TestCase):
         shutil.copytree(Path(yaml.__file__).parent, Path(location) / "yaml", ignore=shutil.ignore_patterns("__pycache__"))
         # A caller checkout on PYTHONPATH or the working directory cannot supply the parser.
         (self.root / "yaml.py").write_text("raise RuntimeError('imported caller YAML')", encoding="utf-8")
+        return python
+
+    def test_native_name_counts_use_offline_parser_and_leave_the_byte_verdict_intact(self):
+        python = self.offline_yaml_python()
+
+        def rules(kind, name, expr="vector(1)"):
+            return json.dumps({"groups": [{"name": "queue", "rules": [{kind: name, "expr": expr}]}]}).encode()
+
+        shared = rules("alert", "QueueBacklog")
+        recording = rules("record", "queue_depth")
+        with ZipFile(self.root / self.archive, "w") as bundle:
+            writer = PassingRulesWriter(bundle)
+            writer.add_baseline([shared, recording])
+            writer.add(self.candidate, [shared, shared])
+            writer.finish("strict")
+        (self.root / self.first).write_bytes(shared)
+        self.second.write_bytes(recording)
+        settings = dict(python=python, PIP_NO_INDEX="1", PYTHONPATH=str(self.root))
+        result, outputs = self.check(**settings, INCIDENT_COMPARE_RULE_NAMES="candidate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((outputs["status"], outputs["passed"]), ("baseline", "true"))
+        report = json.loads(Path(outputs["report-path"]).read_bytes())
+        self.assertEqual(report["rule_names"]["reference"], "candidate")
+        self.assertCountEqual(report["rule_names"]["changes"], [
+            {"kind": "alert", "name": "QueueBacklog", "reference_count": 2, "current_count": 1},
+            {"kind": "record", "name": "queue_depth", "reference_count": 0, "current_count": 1},
+        ])
+        self.assertIn("| Reduced | Alert | <code>QueueBacklog</code> | 2 | 1 |", self.summary.read_text())
+        self.second.write_bytes(rules("record", "queue_depth", "vector(2)"))
+        result, outputs = self.check(**settings, INCIDENT_COMPARE_RULE_NAMES="baseline")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((outputs["status"], outputs["passed"]), ("drifted", "false"))
+        report = json.loads(Path(outputs["report-path"]).read_bytes())
+        self.assertEqual(report["rule_names"], {"reference": "baseline", "changes": []})
+
+    def test_kubernetes_uses_preinstalled_venv_offline_and_preserves_manifest_order(self):
+        python = self.offline_yaml_python()
         archive = self.root / "--operator archive.zip"
         native = []
         for name, filename in (("one", self.root / self.first), ("two", self.second)):
@@ -137,11 +180,15 @@ class CheckCurrentActionTests(unittest.TestCase):
         self.assertEqual((drift["status"], drift["passed"]), ("drifted", "false"))
         (self.root / self.first).write_text("apiVersion: v1\nkind: ConfigMap\n", encoding="utf-8")
         self.second.write_text("apiVersion: v1\nkind: List\nitems: []\n", encoding="utf-8")
-        removed, deletion = self.check(python=python, **settings)
+        removed, deletion = self.check(python=python, **settings, INCIDENT_COMPARE_RULE_NAMES="candidate")
         self.assertEqual(removed.returncode, 1, removed.stderr)
         self.assertEqual((deletion["status"], deletion["passed"]), ("drifted", "false"))
         report = json.loads(Path(deletion["report-path"]).read_bytes())
         self.assertEqual(report["manifests_without_rules"], [self.first, str(self.second)])
+        self.assertEqual(report["rule_names"], {"reference": "candidate", "changes": [
+            {"kind": "record", "name": "queue_depth", "reference_count": 2, "current_count": 0},
+        ]})
+        self.assertIn("| Missing | Recording rule | <code>queue&#95;depth</code> | 2 | 0 |", self.summary.read_text())
         self.assertEqual([(row["path"], row["current_sha256"], row["match"]) for row in report["files"]],
                          [(None, None, "neither")] * 2)
         previous_summary = self.summary.read_bytes()
@@ -153,15 +200,23 @@ class CheckCurrentActionTests(unittest.TestCase):
         self.assertEqual(self.summary.read_bytes(), previous_summary)
         self.assertEqual(set(self.runner.iterdir()), {Path(result["report-path"]) for result in (outputs, drift, deletion)})
 
-    def test_missing_parser_on_offline_runner_has_setup_diagnostic_and_cleans_temporary_environment(self):
+    def test_offline_without_a_parser_native_check_runs_and_opt_in_modes_explain_setup(self):
         python = self.isolated_python()
-        result, outputs = self.check(python=python, INCIDENT_RULE_FORMAT="kubernetes", PIP_NO_INDEX="1",
-                                     PIP_FIND_LINKS="", PIP_CONFIG_FILE=os.devnull)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("Kubernetes rule checks require PyYAML 6", result.stderr)
-        self.assertEqual(outputs, {})
-        self.assertEqual(list(self.runner.iterdir()), [])
-        self.assertFalse(self.summary.exists())
+        (self.root / self.first).write_bytes(b"old one")
+        self.second.write_bytes(b"old two")
+        settings = dict(python=python, PIP_NO_INDEX="1", PIP_FIND_LINKS="", PIP_CONFIG_FILE=os.devnull)
+        for mode, message in (({"INCIDENT_RULE_FORMAT": "kubernetes"}, "Kubernetes rule checks"),
+                              ({"INCIDENT_COMPARE_RULE_NAMES": "candidate"}, "Rule name comparisons")):
+            with self.subTest(mode=mode):
+                result, outputs = self.check(**settings, **mode)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"{message} require PyYAML 6", result.stderr)
+                self.assertEqual(outputs, {})
+                self.assertEqual(list(self.runner.iterdir()), [])
+                self.assertFalse(self.summary.exists())
+        result, outputs = self.check(**settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((outputs["status"], outputs["passed"]), ("baseline", "true"))
 
     def test_compact_summary_keeps_the_verdict_and_preserves_the_per_file_report(self):
         (self.root / self.first).write_bytes(b"old one")

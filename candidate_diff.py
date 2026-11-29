@@ -20,7 +20,10 @@ def current_snapshots(paths, read):
                     stat = os.fstat(source.fileno())
                     identity = (stat.st_dev, stat.st_ino) if stat.st_ino else label
                     if identity not in by_file:
-                        by_file[identity] = read(source)
+                        try:
+                            by_file[identity] = read(source)
+                        except ValueError as exc:
+                            raise ValueError(f"current rule file {label!r}: {exc}") from exc
                 by_path[label] = by_file[identity]
             except OSError as exc:
                 raise ValueError(f"could not read current rule file {label!r}: {exc}") from exc
