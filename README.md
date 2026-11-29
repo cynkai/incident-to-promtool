@@ -175,7 +175,9 @@ incident-to-promtool export-candidate passing-rules.zip --check-current --expect
   --rule-format kubernetes --against demo/kubernetes/after.yml
 ```
 
-Supply the rendered manifests for your deployment in replay order. Each extracted `PrometheusRule` occupies one slot. The report gives its source file, document number, list item when applicable, and the resource name and namespace when present. The hash covers the native rule YAML produced by the same converter used during replay. A new `metadata.resourceVersion` leaves that hash unchanged. A change to a rule's `for` changes it. Exact output bytes and resource order matter.
+Use the same render command for the initial review and the deployment check. For example, if you deploy with `kustomize build`, give its output to `compare-candidates` for both revisions, then check a fresh render with `--against`. Kustomize can reorder keys inside `spec.groups`, which changes the generated rule bytes even when the alert behaves the same.
+
+Supply the manifests in replay order. Each extracted `PrometheusRule` occupies one slot. The report gives its source file, document number, list item when applicable, and the resource name and namespace when present. The hash covers the native rule YAML produced by the same converter used during replay. A new `metadata.resourceVersion` leaves that hash unchanged. A change to a rule's `for` changes it.
 
 Use the same archive in CI after rendering the manifests.
 
@@ -189,7 +191,7 @@ Use the same archive in CI after rendering the manifests.
     expect: candidate
 ```
 
-The action reuses PyYAML 6 from the runner's Python environment when available. Otherwise Kubernetes mode installs it in a temporary virtual environment. For a runnable example in your fork, choose `kubernetes` in **Payment replay demo → Run workflow**. The `payment-kubernetes-review` artifact contains a metadata-only redeploy, an edited alert and the resulting reports. Use `--diff --rule-format kubernetes --against edited.yml` to inspect a patch for the extracted native `rules-N.yml` files. [Example drift report](demo/kubernetes/current-rules-drift.md) · [Run the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+The action reuses PyYAML 6 from the runner's Python environment when available. Otherwise Kubernetes mode installs it in a temporary virtual environment. For a runnable example in your fork, choose `kubernetes` in **Payment replay demo → Run workflow**. The `payment-kubernetes-review` artifact contains a metadata-only redeploy, an edited alert and the resulting reports. Use `--diff --rule-format kubernetes --against edited.yml` to inspect a patch for the extracted native `rules-N.yml` files. [Example drift report](demo/kubernetes/current-rules-drift.md) · [Completed demo](https://github.com/cynkai/incident-to-promtool/actions/runs/46298860267)
 
 ### Run the demos from a clone
 
@@ -972,7 +974,7 @@ python3 incident_to_promtool.py compare demo/generated/kubernetes.test.yml \
 
 렌더링된 다중 문서 YAML, Kubernetes `v1/List`, `monitoring.coreos.com/v1`의 `PrometheusRuleList`를 읽을 수 있습니다. 같은 입력에 들어 있는 다른 종류의 리소스는 건너뜁니다. Git 커밋 간 비교에도 `--rule-format kubernetes`를 추가하고 `--rule-file`에 매니페스트 경로를 지정합니다.
 
-검토를 통과한 후보와 배포용 매니페스트를 대조하려면 `export-candidate passing-rules.zip --check-current --expect candidate --rule-format kubernetes --against rendered.yml`을 실행하세요. 보고서에는 매니페스트 경로, 1부터 시작하는 문서·목록 항목 번호, 리소스에 기재된 네임스페이스와 이름이 표시됩니다. 비교 대상은 재생 때와 같은 방식으로 `spec.groups`에서 생성한 네이티브 YAML입니다. 공개 예제에서는 `metadata.resourceVersion`이 바뀐 재배포가 통과하고 `for: 2m`을 `4m`으로 바꾼 룰은 `drifted`로 판정됩니다. [재현 명령과 Action 설정](#verify-a-rendered-prometheusrule)
+검토를 통과한 후보와 배포용 매니페스트를 대조하려면 `export-candidate passing-rules.zip --check-current --expect candidate --rule-format kubernetes --against rendered.yml`을 실행하세요. 보고서에는 매니페스트 경로, 1부터 시작하는 문서·목록 항목 번호, 리소스에 기재된 네임스페이스와 이름이 표시됩니다. 비교 대상은 재생 때와 같은 방식으로 `spec.groups`에서 생성한 네이티브 YAML입니다. Kustomize는 룰 내부 키 순서를 바꿀 수 있으므로 최초 재생과 배포 검사에 모두 `kustomize build` 결과를 사용하세요. 공개 예제에서는 `metadata.resourceVersion`이 바뀐 재배포가 통과하고 `for: 2m`을 `4m`으로 바꾼 룰은 `drifted`로 판정됩니다. [재현 명령과 Action 설정](#verify-a-rendered-prometheusrule)
 
 평가는 매니페스트에 선언된 Prometheus 룰을 기준으로 합니다. Operator가 Prometheus에서 무시하는 Thanos Ruler 전용 `partial_response_strategy`는 내보낼 때 제외합니다. Operator admission 단계의 변경과 `enforcedNamespaceLabel` 적용은 범위 밖입니다. [Prometheus Operator API 문서](https://prometheus-operator.dev/docs/api-reference/api/)
 
