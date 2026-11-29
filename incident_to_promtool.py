@@ -1266,9 +1266,12 @@ def require_promtool(executable):
     return promtool
 
 
+def markdown_text(value):
+    return "".join(f"&#{ord(char)};" if char in "<>&|`\r\n[]*_\\~" else char for char in str(value))
+
+
 def markdown_code(value):
-    escaped = "".join(f"&#{ord(char)};" if char in "<>&|`\r\n[]*_\\~" else char for char in str(value))
-    return f"<code>{escaped}</code>"
+    return f"<code>{markdown_text(value)}</code>"
 
 
 def parse_max_gap(value, *, option="--max-gap"):
@@ -1360,18 +1363,33 @@ def coverage_passed(report):
     return all(check["passed"] for check in (report["gate"], report.get("required_metrics")) if check is not None)
 
 
+def coverage_gap_failure(report):
+    limit = as_duration(report["gate"]["max_gap_ms"])
+    worst = worst_coverage_series(report)
+    if worst is None:
+        return (f"--max-gap {limit} check failed. No float samples found in the capture window "
+                f"from {report['start']} to {report['end']}.")
+
+    duration = longest_series_gap(worst)
+    interior = worst["max_sample_gap"]
+    # Check intervals in capture order so equal durations identify the earliest gap.
+    if duration == worst["leading_gap_ms"]:
+        kind, start, end = "leading gap", report["start"], worst["first_sample"]
+    elif interior is not None and duration == interior["duration_ms"]:
+        kind, start, end = "inter-sample gap", interior["start"], interior["end"]
+    else:
+        kind, start, end = "trailing gap", worst["last_sample"], report["end"]
+    exceeded = sum(row["gap_exceeded"] for row in report["series"])
+    return (f"--max-gap {limit} exceeded in {exceeded} series. "
+            f"The largest gap is {as_duration(duration)} in {worst['series']}. "
+            f"The {kind} runs from {start} to {end}.")
+
+
 def coverage_failures(report):
     problems = []
     gate = report["gate"]
     if gate is not None and not gate["passed"]:
-        limit = as_duration(gate["max_gap_ms"])
-        if not report["series"]:
-            problems.append(f"--max-gap {limit} check failed. No float samples found in the capture window.")
-        else:
-            exceeded = [row for row in report["series"] if row["gap_exceeded"]]
-            worst = max(exceeded, key=longest_series_gap)
-            gap = as_duration(longest_series_gap(worst))
-            problems.append(f"--max-gap {limit} exceeded in {len(exceeded)} series. The largest gap is {gap} in {worst['series']}.")
+        problems.append(coverage_gap_failure(report))
     if (required := report.get("required_metrics")) is not None and required["missing"]:
         problems.append(f"Missing required metrics: {', '.join(required['missing'])}.")
     return problems
@@ -1395,6 +1413,8 @@ def print_coverage_report(report):
     if gate is not None:
         result = "Passed" if gate["passed"] else "Failed"
         print(f"Gap limit `{as_duration(gate['max_gap_ms'])}` **{result}**.\n")
+        if not gate["passed"]:
+            print(f"{markdown_text(coverage_gap_failure(report))}\n")
     if required := report.get("required_metrics"):
         names = ", ".join(markdown_code(name) for name in required["names"])
         result = "Passed" if required["passed"] else "Failed"
@@ -1403,7 +1423,8 @@ def print_coverage_report(report):
             missing = ", ".join(markdown_code(name) for name in required["missing"])
             print(f"Missing required metrics {missing}.\n")
     if not report["series"]:
-        print("No samples found in the capture window.")
+        if gate is None:
+            print("No samples found in the capture window.")
         return
     columns = ["Series", "Samples", "First sample (UTC)", "Last sample (UTC)", "Start gap", "Longest sample gap", "End gap"]
     if gate is not None:
@@ -1556,7 +1577,15 @@ def print_bundle_coverage_report(report):
     print("\n### Bundle sample coverage\n")
     if "policy" in report:
         print_bundle_coverage_policy(report)
-        return
+    else:
+        print_shared_bundle_coverage(report)
+    for check in report["checks"]:
+        coverage = check["coverage"]
+        if coverage["gate"] is not None and not coverage["gate"]["passed"]:
+            print(f"\n{markdown_code(check['path'])} — {markdown_text(coverage_gap_failure(coverage))}")
+
+
+def print_shared_bundle_coverage(report):
     checks = report["checks"]
     show_gaps = "max_gap_ms" in report
     show_metrics = "required_metrics" in report
@@ -1730,12 +1759,7 @@ def add_gap_junit_case(suite, path, coverage):
     if gate["passed"]:
         return 0
     failure = ElementTree.SubElement(case, "failure", {"message": "Bundle sample coverage failed", "type": "max-gap"})
-    worst = worst_coverage_series(coverage)
-    if worst is None:
-        failure.text = "No float samples found in the capture window."
-    else:
-        gap = as_duration(longest_series_gap(worst))
-        failure.text = XML_INVALID.sub("\ufffd", f"The largest gap is {gap} in {worst['series']}. The limit is {limit}.")
+    failure.text = XML_INVALID.sub("\ufffd", coverage_gap_failure(coverage))
     return 1
 
 
@@ -2779,11 +2803,12 @@ def print_verification_report(report):
     for bundle in report["bundles"]:
         status = bundle["status"]
         files = len(bundle["verified_files"]) if "verified_files" in bundle else "—"
-        detail = bundle.get("error", "")
+        detail = "—"
         if status == "coverage_failed":
-            detail = " ".join(coverage_failures(bundle["coverage"]))
-        print(f"| {markdown_code(bundle['bundle_path'])} | {files} | {labels[status]} | "
-              f"{markdown_code(detail) if detail else '—'} |")
+            detail = markdown_text(" ".join(coverage_failures(bundle["coverage"])))
+        elif status == "error":
+            detail = markdown_code(bundle["error"])
+        print(f"| {markdown_code(bundle['bundle_path'])} | {files} | {labels[status]} | {detail} |")
 
 
 def verify_bundle_main(argv):

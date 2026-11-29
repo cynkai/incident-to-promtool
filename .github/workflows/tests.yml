@@ -96,7 +96,8 @@ jobs:
             [[ "$status" -eq 1 ]]
             status=0
             python3 "$GITHUB_WORKSPACE/incident_to_promtool.py" verify-bundle sparse.zip complete.zip \
-              --bundle-coverage-policy coverage.policy.json --format json > verification.json || status=$?
+              --bundle-coverage-policy coverage.policy.json --json-report verification.json \
+              --junit-report verification.xml > verification.md || status=$?
             [[ "$status" -eq 1 ]]
           )
 
@@ -123,7 +124,8 @@ jobs:
               series, = samples["series"]
               assert series["max_sample_gap"]["duration_ms"] == gap
 
-          verification = json.loads(Path("copied inputs/verification.json").read_bytes())
+          copied = Path("copied inputs")
+          verification = json.loads((copied / "verification.json").read_bytes())
           assert verification["passed"] is False and verification["policy"] == coverage["policy"]
           assert verification["summary"] == {"total": 2, "passed": 1, "coverage_failed": 1, "errors": 0}
           for item, check, status in zip(
@@ -137,6 +139,14 @@ jobs:
           assert (junit.attrib["tests"], junit.attrib["failures"]) == ("8", "1")
           case, = junit.findall("testsuite[@name='Bundle sample coverage']/testcase[failure]")
           assert case.attrib["classname"] == "sparse.zip" and case.find("failure").attrib["type"] == "max-gap"
+          verify_xml = ElementTree.parse(copied / "verification.xml")
+          verify_case, = verify_xml.findall("testsuite[@name='Bundle sample coverage']/testcase[failure]")
+          assert verify_case.get("classname") == "sparse.zip"
+          row, = (line for line in (copied / "verification.md").read_text().splitlines() if "sparse.zip" in line)
+          for diagnostic in (row, verify_case.findtext("failure"), case.findtext("failure")):
+              assert all(text in diagnostic for text in (
+                  "inter-sample gap", "2025-01-01T00:00:30+00:00", "2025-01-01T00:01:30+00:00", "60s", "45s",
+              ))
           PY
       - name: Smoke test the installed wheel
         if: matrix.version == '3.11.0'
@@ -406,6 +416,7 @@ jobs:
           git -C "$repo" rm --quiet -- "$second_bundle" "$scoped_baseline" "$bundle_baseline" "$timing_policy" \
             "$coverage_policy" "$failing_coverage_policy"
           git -C "$repo" commit --quiet -m 'Fix late payment alert'
+          git clone --quiet "$repo" "$GITHUB_WORKSPACE/verification-checkout"
           printf 'invalid timing policy\n' > "$repo/$timing_policy"
           printf 'invalid coverage policy\n' > "$repo/$coverage_policy"
           printf 'invalid fixture\n' > "$repo/payment.test.yml"
@@ -426,7 +437,7 @@ jobs:
         uses: ./verify-bundle
         continue-on-error: true
         with:
-          repo-path: ${{ runner.temp }}/composite-repo
+          repo-path: verification-checkout
           bundles: |
             incidents/alternative baseline.zip
             incidents/payment baseline.zip
@@ -437,6 +448,7 @@ jobs:
         uses: ./verify-bundle
         continue-on-error: true
         with:
+          annotations: 'false'
           repo-path: ${{ runner.temp }}/composite-repo
           bundle-dir: incidents
           changed-since: HEAD^1

@@ -10,6 +10,9 @@ inputs:
   changed-since:
     description: With bundle-dir, verify ZIPs added or changed since this Git revision. A changed coverage policy rechecks the whole directory.
     required: false
+  annotations:
+    description: Show up to ten GitHub error annotations for failed bundles. Set to 'false' to disable them.
+    default: 'true'
   bundle-ref:
     description: Git revision containing the bundles and any coverage policy.
     default: HEAD
@@ -49,6 +52,7 @@ runs:
         INCIDENT_BUNDLES: ${{ inputs.bundles }}
         INCIDENT_BUNDLE_DIR: ${{ inputs.bundle-dir }}
         INCIDENT_CHANGED_SINCE: ${{ inputs.changed-since }}
+        INCIDENT_ANNOTATIONS: ${{ inputs.annotations }}
         INCIDENT_BUNDLE_REF: ${{ inputs.bundle-ref }}
         INCIDENT_REPO_PATH: ${{ inputs.repo-path }}
         INCIDENT_BUNDLE_MAX_GAP: ${{ inputs.bundle-max-gap }}

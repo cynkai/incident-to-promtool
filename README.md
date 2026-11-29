@@ -18,7 +18,7 @@ Run `bash scripts/demo.sh --timing` for the same offline payment replay with a s
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
-Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. One missing scrape leaves a 60-second gap in a bundle with a 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
+Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
 
 Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a directory. Add `--changed-since REF` to check bundles added or changed since a baseline commit. The GitHub Action accepts the same directory and baseline. [Directory verification](#git-디렉터리에서-번들-찾기) · [PR workflow](#pr에서-새-번들-검증)
 
@@ -93,7 +93,7 @@ python3 incident_to_promtool.py compare demo/generated/payment-timing.test.yml \
 bash scripts/demo.sh --coverage
 ```
 
-두 결제 번들 모두 `payment_http_requests_total`을 요구하며 수정 룰은 체크포인트 `4/4`를 충족합니다. `complete.zip`은 최대 공백이 `30s`로 `30s` 제한을 충족합니다. `sparse.zip`은 원본 표본을 하나 빼면서 최대 공백이 `60s`가 되어 `45s` 제한을 넘습니다. 스크립트는 이 결과를 확인하면 `0`으로 종료합니다. [번들별 표본 검사 정책](#번들별-표본-검사-정책)
+두 결제 번들 모두 `payment_http_requests_total`을 요구하며 수정 룰은 체크포인트 `4/4`를 충족합니다. `complete.zip`은 최대 공백이 `30s`로 `30s` 제한을 충족합니다. `sparse.zip`에서는 표본 하나가 빠져 2025년 1월 1일 UTC 00:00:30부터 00:01:30까지 표본 간격이 `60s`로 벌어집니다. 허용 한도는 `45s`입니다. 스크립트는 이 결과를 확인하면 `0`으로 종료합니다. [번들별 표본 검사 정책](#번들별-표본-검사-정책)
 
 `--output-dir`에 새 디렉터리를 지정하면 `complete.zip`, `sparse.zip`, `coverage.policy.json`, `candidate.rules.yml`과 리포트 `review.md`, `review.json`, `review.xml`을 저장합니다.
 
@@ -436,7 +436,9 @@ jobs:
 
 필수 메트릭은 `bundle-required-metrics`에 한 줄에 하나씩 적습니다. ZIP마다 기준이 다르면 `bundle-coverage-policy`에 정책 경로를 지정합니다. 액션은 ZIP과 정책을 같은 커밋에서 읽습니다. [번들별 표본 검사 정책](#번들별-표본-검사-정책)
 
-`passed` 출력은 모든 ZIP이 통과하면 문자열 `true`, 하나라도 실패하면 `false`입니다. 표본 기준을 넘기거나 ZIP이 손상돼도 완료된 검사에는 Markdown, JSON, JUnit XML이 남습니다. 위 업로드 단계는 검사 단계가 실패해도 이 파일을 보관합니다. 잘못된 정책이나 Git ref로 검사를 시작할 수 없으면 단계 로그에서 원인을 확인할 수 있습니다.
+기본적으로 액션은 실패한 ZIP마다 오류 주석(annotation)을 하나씩, 한 번에 최대 10개까지 표시합니다. 워크스페이스 안에 체크아웃한 저장소에서는 주석에 해당 ZIP의 경로도 지정합니다. 검증 단계의 `with`에 `annotations: 'false'`를 넣으면 주석을 끌 수 있습니다.
+
+`passed` 출력은 모든 ZIP이 통과하면 문자열 `true`, 하나라도 실패하면 `false`입니다. 주석 설정과 개수 제한에 관계없이 완료된 검사에는 전체 Markdown, JSON, JUnit XML 리포트가 남습니다. 위 업로드 단계는 검사 단계가 실패해도 이 파일을 보관합니다. 잘못된 정책이나 Git ref로 검사를 시작할 수 없으면 단계 로그에서 원인을 확인할 수 있습니다.
 
 #### 기준 번들로 PR 검사
 
@@ -699,6 +701,8 @@ ZIP 하나는 기본적으로 단일 번들 형식으로 출력합니다. `--bat
 정책을 사용하면 JSON의 `policy`에 경로 `path`, 파일 바이트의 `sha256`, Git에서 읽었을 때의 `commit`을 담습니다. Git 검증에는 ZIP을 읽은 `bundle_commit`도 포함됩니다.
 
 위 명령은 Markdown을 표준 출력에 표시하고, 같은 검사 결과를 JSON과 JUnit XML로 저장합니다. `--json-report`와 `--junit-report`는 각각 또는 함께 쓸 수 있으며 서로 다른 새 파일 경로를 지정합니다. JUnit에는 ZIP마다 무결성 테스트 케이스가 하나 있습니다. 무결성을 확인한 ZIP은 요청한 표본 간격과 필수 메트릭 검사마다 테스트 케이스가 추가됩니다. ZIP 오류는 `<error>`, 표본 기준 실패는 `<failure>`로 기록됩니다.
+
+최대 간격이 한도를 넘으면 실패 메시지에 해당 시계열과 가장 긴 공백의 시작·종료 시각(UTC)이 나옵니다. 공백은 캡처 시작부터 첫 표본까지(`leading gap`), 두 표본 사이(`inter-sample gap`), 마지막 표본부터 캡처 종료까지(`trailing gap`) 중 하나입니다. 표본이 하나도 없으면 확인한 캡처 구간을 표시합니다.
 
 일괄 검증은 ZIP 하나에 오류가 있어도 나머지를 끝까지 검사하고 요청한 리포트를 저장합니다. 종료 코드는 ZIP 오류가 하나라도 있으면 `2`, 표본 검사만 실패하면 `1`, 모두 통과하면 `0`입니다. 공통 옵션이나 정책이 잘못됐거나 출력 파일을 만들 수 없으면 표준 오류에 원인을 표시하고 `2`로 종료하며 새 리포트는 생성하지 않습니다.
 

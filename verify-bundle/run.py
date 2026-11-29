@@ -1,8 +1,10 @@
 """Run bundle verification once and publish its reports to GitHub Actions."""
 
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -10,11 +12,78 @@ import sys
 import tempfile
 
 
+ACTION_ROOT = Path(__file__).resolve().parents[1]
+# The isolated interpreter imports report helpers from the action's own checkout.
+sys.path.insert(0, str(ACTION_ROOT))
+from incident_to_promtool import coverage_failures, git_output, validate_committed_path
+
+
+ANNOTATION_LIMIT = 10
+LOG_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
 def input_lines(name):
     return [line.removesuffix("\r") for line in os.environ.get(name, "").split("\n") if line.strip()]
 
 
+def escape_command(value, *, property_value=False):
+    value = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return value.replace(":", "%3A").replace(",", "%2C") if property_value else value
+
+
+def log_excerpt(value, limit):
+    text = LOG_CONTROLS.sub(lambda match: ascii(match[0])[1:-1], value)
+    if len(text) <= limit:
+        return text
+    return text[:limit // 2] + "…" + text[-(limit // 2 - 1):]
+
+
+def checkout_prefix(repo, workspace):
+    try:
+        root = git_output(repo, "rev-parse", "--show-toplevel").removesuffix(b"\n")
+        return Path(os.fsdecode(root)).resolve().relative_to(workspace.resolve())
+    except (OSError, ValueError):
+        # Bare repositories and checkouts outside the workspace have no file link.
+        return None
+
+
+def emit_annotations(machine, repo, workspace):
+    with machine.open("rb") as source:
+        failed = [row for row in json.load(source)["bundles"] if row["status"] != "passed"]
+    prefix = checkout_prefix(repo, workspace)
+    for row in failed[:ANNOTATION_LIMIT]:
+        path = row["bundle_path"]
+        if row["status"] == "error":
+            title, detail = "Bundle verification error", row["error"]
+        else:
+            title, detail = "Bundle coverage failed", " ".join(coverage_failures(row["coverage"]))
+        properties = f"title={title}"
+        if prefix is not None:
+            try:
+                validate_committed_path(path, "bundle")
+            except ValueError:
+                pass
+            else:
+                location = (prefix / path).as_posix()
+                if len(location) <= 4096 and not LOG_CONTROLS.search(location):
+                    properties += ",file=" + escape_command(location, property_value=True)
+        # Archive diagnostics often already begin with the ZIP or ZIP!member path.
+        if detail.startswith((path + ": ", path + "!")):
+            detail = detail[len(path):]
+        else:
+            detail = ": " + detail
+        message = log_excerpt(path, 1024) + log_excerpt(detail, 3072)
+        print(f"::error {properties}::{escape_command(message)}", flush=True)
+    if len(failed) > ANNOTATION_LIMIT:
+        omitted = len(failed) - ANNOTATION_LIMIT
+        print(f"See the verification reports for all {len(failed)} failures ({omitted} beyond the annotation limit).")
+
+
 def main():
+    annotations = os.environ.get("INCIDENT_ANNOTATIONS", "true").strip().lower()
+    if annotations not in ("true", "false"):
+        print("annotations must be true or false.", file=sys.stderr)
+        return 2
     bundles = input_lines("INCIDENT_BUNDLES")
     bundle_dir = os.environ.get("INCIDENT_BUNDLE_DIR")
     changed_since = os.environ.get("INCIDENT_CHANGED_SINCE")
@@ -25,8 +94,9 @@ def main():
         print("changed-since requires bundle-dir.", file=sys.stderr)
         return 2
 
-    repo = Path(os.environ["GITHUB_WORKSPACE"]) / os.environ.get("INCIDENT_REPO_PATH", ".")
-    cli = Path(__file__).resolve().parents[1] / "incident_to_promtool.py"
+    workspace = Path(os.environ["GITHUB_WORKSPACE"])
+    repo = workspace / os.environ.get("INCIDENT_REPO_PATH", ".")
+    cli = ACTION_ROOT / "incident_to_promtool.py"
     command = [
         sys.executable, "-I", str(cli), "verify-bundle", "--batch",
         f"--repo={repo}", f"--bundle-ref={os.environ.get('INCIDENT_BUNDLE_REF', 'HEAD')}",
@@ -73,6 +143,8 @@ def main():
             print(f"report-path={markdown}", f"json-report-path={machine}", f"junit-report-path={junit}",
                   f"passed={'true' if status == 0 else 'false'}", sep="\n", file=outputs)
         cleanup.pop_all()
+        if status != 0 and annotations == "true":
+            emit_annotations(machine, repo, workspace)
         return status
 
 

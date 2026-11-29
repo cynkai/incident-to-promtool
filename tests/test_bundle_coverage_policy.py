@@ -216,6 +216,70 @@ class BundleCoveragePolicyIntegrationTests(unittest.TestCase):
         self.assertNotIn("Bundle sample coverage", result.stdout)
         self.assertEqual(ElementTree.parse(junit).getroot().get("tests"), "4")
 
+    def test_verification_reports_show_the_measured_gap_and_exact_utc_bounds(self):
+        cases = (
+            ("leading gap", [200, 400, 600], "200s", "00:00:00", "00:03:20"),
+            ("inter-sample gap", [0, 150, 320, 490, 600], "170s", "00:02:30", "00:05:20"),
+            ("trailing gap", [0, 150, 300, 449.875], "150125ms", "00:07:29.875000", "00:10:00"),
+        )
+        for kind, offsets, duration, left, right in cases:
+            with self.subTest(kind=kind):
+                # The two series tie. The leading and inter-sample fixtures also have tied intervals.
+                rows = [
+                    {"metric": {"__name__": name}, "values": [[1_735_689_600 + offset, "1"] for offset in offsets]}
+                    for name in ("z_total", "a_total")
+                ]
+                matrix = {"status": "success", "data": {"resultType": "matrix", "result": rows}}
+                archive = self.rewrite(f"{kind}.zip", {MATRIX: json.dumps(matrix).encode()})
+                xml = self.workspace / f"{kind}.xml"
+                single = self.verify(archive, "120s", output_format="markdown")
+                batch = self.cli("verify-bundle", "--batch", archive, "--max-gap", "120s", "--junit-report", xml)
+                self.assert_exit(single, 1)
+                self.assert_exit(batch, 1)
+                failure, = ElementTree.parse(xml).findall(".//failure")
+                self.assertEqual(failure.get("type"), "max-gap")
+                self.assertIn(f"The largest gap is {duration} in a_total.", failure.text)
+                for output in (single.stdout, batch.stdout, failure.text):
+                    self.assertIn(kind, output.lower())
+                    self.assertIn(f"2025-01-01T{left}+00:00", output)
+                    self.assertIn(f"2025-01-01T{right}+00:00", output)
+                    self.assertIn("120s", output)
+
+    def test_comparison_shows_a_raw_gap_with_shared_and_file_policies(self):
+        policy = self.workspace / "sparse evidence policy.json"
+        policy.write_text(json.dumps({"schema_version": 1, "checks": [{"max_gap": "45s"}]}), encoding="utf-8")
+        for name, options in (("shared", ["--bundle-max-gap", "45s"]), ("file", ["--bundle-coverage-policy", policy])):
+            with self.subTest(name=name):
+                result, machine, xml = self.compare(f"{name} interval evidence", (self.sparse,), *options)
+                self.assert_exit(result, 1)
+                coverage = json.loads(machine.read_bytes())["bundle_coverage"]["checks"][0]["coverage"]
+                expected = {
+                    "start": "2025-01-01T00:01:00+00:00", "end": "2025-01-01T00:02:00+00:00", "duration_ms": 60_000,
+                }
+                self.assertEqual(coverage["series"][0]["max_sample_gap"], expected)
+                failure = ElementTree.parse(xml).find(".//failure[@type='max-gap']")
+                self.assertIsNotNone(failure)
+                for output in (result.stdout, failure.text):
+                    self.assertIn("inter-sample gap", output.lower())
+                    self.assertIn(expected["start"], output)
+                    self.assertIn(expected["end"], output)
+
+    def test_empty_capture_reports_its_window_and_missing_metrics_without_a_measured_gap(self):
+        matrix = b'{"status":"success","data":{"resultType":"matrix","result":[]}}'
+        archive = self.rewrite("no raw samples.zip", {MATRIX: matrix})
+        xml = self.workspace / "empty evidence and missing metric.xml"
+        result = self.cli("verify-bundle", "--batch", archive, "--max-gap", "30s", "--require-metric", "absent_total",
+                          "--junit-report", xml)
+        self.assert_exit(result, 1)
+        diagnostics = {node.get("type"): node.text for node in ElementTree.parse(xml).findall(".//failure")}
+        self.assertEqual(set(diagnostics), {"max-gap", "required-metrics"})
+        self.assertIn("absent_total", diagnostics["required-metrics"])
+        for output in (result.stdout, diagnostics["max-gap"]):
+            self.assertIn("No float samples", output)
+            self.assertIn("2025-01-01T00:00:00+00:00", output)
+            self.assertIn("2025-01-01T00:10:00+00:00", output)
+            self.assertNotIn("largest gap is", output.lower())
+
     def test_recompute_ignores_claimed_coverage_and_empty_evidence_fails(self):
         with ZipFile(self.workspace / self.dense) as source:
             forged = json.loads(source.read("coverage.json"))
