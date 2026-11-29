@@ -18,7 +18,7 @@ DIGEST_FIELDS = ("baseline_sha256", "current_sha256", "candidate_sha256")
 
 def manifest_location(row):
     if row["path"] is None:
-        return "No resource supplied"
+        return "No current PrometheusRule"
     labels = [code(row["path"])]
     if resource := row.get("resource"):
         position = f"document {resource['document']}"
@@ -42,15 +42,26 @@ def render_current_check(report) -> str:
     passed = report["passed"]
     result = "Passed" if passed else "Failed"
     kubernetes = report.get("rule_format") == "kubernetes"
+    files = report["files"]
+    without_rules = report.get("manifests_without_rules", ())
+    all_absent = bool(without_rules) and all(row["current_sha256"] is None for row in files)
     inputs = "The extracted native rules" if kubernetes else "The supplied files"
+    description = ("The supplied manifests contain no `PrometheusRule` resources." if all_absent
+                   else STATE_DESCRIPTIONS[status].format(inputs=inputs))
     lines = [
         f"## Current rule files for {code(report['candidate'])}", "",
         f"**{result}** for {code('--expect ' + expected)}. Current state {code(status)}.",
-        STATE_DESCRIPTIONS[status].format(inputs=inputs), "",
+        description, "",
     ]
+    if without_rules:
+        lines.extend(["Manifests without a `PrometheusRule`", "",
+                      *(f"- {code(path)}" for path in without_rules), ""])
     if not passed:
         order = "manifest and resource order" if kubernetes else "supplied file order"
-        if expected == "baseline" and status == "candidate":
+        if all_absent:
+            lines.append("Use `--diff --rule-format kubernetes` with the same `--against` paths to create a patch. "
+                         "Applying it in an empty directory restores the candidate's native `rules-N.yml` files.")
+        elif expected == "baseline" and status == "candidate":
             lines.append("The highlighted slots differ from the baseline. Use `--expect candidate` for a post-change check.")
         elif expected == "baseline":
             lines.append(f"Check the highlighted slots against the recorded baseline and verify the {order}.")
@@ -65,7 +76,6 @@ def render_current_check(report) -> str:
         lines.append("")
 
     # Distinct digests stay distinguishable even when their first 12 hex digits coincide.
-    files = report["files"]
     digests = sorted({row[field] for row in files for field in DIGEST_FIELDS if row[field] is not None})
     width = 12
     for pair in pairwise(digests):
@@ -73,8 +83,11 @@ def render_current_check(report) -> str:
     caption = "SHA-256 prefixes are shown in replay order. An absent file has no digest."
     source_column = "Supplied path"
     if kubernetes:
-        caption = ("Each current SHA-256 prefix identifies the exact native rule YAML bytes generated from a local "
-                   "Kubernetes `PrometheusRule`. Document and list item numbers start at 1.")
+        if all_absent:
+            caption = "The archived SHA-256 prefixes identify the native rule files in replay order."
+        else:
+            caption = ("Each current SHA-256 prefix identifies the exact native rule YAML bytes generated from a local "
+                       "Kubernetes `PrometheusRule`. Document and list item numbers start at 1.")
         source_column = "Manifest and PrometheusRule"
     lines.extend([caption, "",
                   f"| Slot | {source_column} | Matches | Baseline | Current | Candidate |",

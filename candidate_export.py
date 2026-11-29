@@ -110,8 +110,8 @@ def export_candidate_main(argv):
                         help="local rule files or rendered manifests for --diff or --check-current "
                              "(repeat in replay order)")
     parser.add_argument("--rule-format", choices=("prometheus", "kubernetes"),
-                        help="format of --against files (default: prometheus). Kubernetes manifests are "
-                             "converted to the same native rule files used for replay")
+                        help="format of --against files (default: prometheus). A Kubernetes render containing "
+                             "resources but no PrometheusRules is compared as an empty rule set")
     parser.add_argument("--expect", choices=("either", "baseline", "candidate"),
                         help="with --check-current, require an exact match to this version (default: either)")
     parser.add_argument("--candidate", metavar="NAME",

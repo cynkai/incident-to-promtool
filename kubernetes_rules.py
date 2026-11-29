@@ -5,14 +5,22 @@ API_VERSION = "monitoring.coreos.com/v1"
 RULE_GVK = (API_VERSION, "PrometheusRule")
 RULE_LIST_GVK = (API_VERSION, "PrometheusRuleList")
 LIST_GVK = ("v1", "List")
+_BLANK_DOCUMENT = object()
 
 
-def rules_yaml_loader(yaml, *, preserve_scalars=False):
+def rules_yaml_loader(yaml, *, preserve_scalars=False, mark_blank_documents=False):
     class RulesLoader(yaml.SafeLoader):
         def __init__(self, stream):
             super().__init__(stream)
             self.flattened = set()
             self.flattening = set()
+
+        def construct_document(self, node):
+            # PyYAML normally returns None for both an empty document and an explicit YAML null.
+            if (mark_blank_documents and isinstance(node, yaml.ScalarNode)
+                    and node.start_mark.index == node.end_mark.index):
+                return _BLANK_DOCUMENT
+            return super().construct_document(node)
 
         def flatten_mapping(self, node):
             if node in self.flattened:
@@ -58,18 +66,28 @@ def rules_yaml_loader(yaml, *, preserve_scalars=False):
     return RulesLoader
 
 
-def _gvk(resource, location):
+def _gvk(resource, location, current_inventory):
     version = resource.get("apiVersion")
     kind = resource.get("kind")
+    if current_inventory:
+        for field, value in (("apiVersion", version), ("kind", kind)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{location}: Kubernetes resource {field} must be a nonempty string")
+            if any(char.isspace() or not char.isprintable() for char in value):
+                raise ValueError(f"{location}: Kubernetes resource {field} cannot contain whitespace or control characters")
+        if kind == "List" and version != "v1":
+            raise ValueError(f"{location}: List.apiVersion must be v1, got {version!r}")
     if kind in ("PrometheusRule", "PrometheusRuleList") and version != API_VERSION:
         raise ValueError(f"{location}: {kind}.apiVersion must be {API_VERSION}, got {version!r}")
     return version, kind
 
 
-def _resources(document, location):
+def _resources(document, location, current_inventory):
     if not isinstance(document, dict):
+        if current_inventory:
+            raise ValueError(f"{location}: expected a Kubernetes resource mapping with apiVersion and kind")
         return
-    gvk = _gvk(document, location)
+    gvk = _gvk(document, location, current_inventory)
     if gvk == RULE_GVK:
         yield document, location, None
         return
@@ -88,19 +106,23 @@ def _resources(document, location):
             if item_gvk != RULE_GVK:
                 raise ValueError(f"{item_location}: PrometheusRuleList items must be {API_VERSION} PrometheusRules")
         else:
-            item_gvk = _gvk(item, item_location)
+            item_gvk = _gvk(item, item_location, current_inventory)
+            if current_inventory and item_gvk in (LIST_GVK, RULE_LIST_GVK):
+                raise ValueError(f"{item_location}: nested Kubernetes lists are unsupported. "
+                                 "Supply their items as separate resources.")
         if item_gvk == RULE_GVK:
             yield item, item_location, index
 
 
-def _rule_groups(resource, location):
+def _rule_groups(resource, location, current_inventory):
     metadata = resource.get("metadata")
     name = metadata.get("name") if isinstance(metadata, dict) else None
     if isinstance(name, str) and name:
         location = f"{location} (PrometheusRule {name!r})"
 
     spec = resource.get("spec", {})
-    groups = spec.get("groups", []) if isinstance(spec, dict) else None
+    default_groups = None if current_inventory else []
+    groups = spec.get("groups", default_groups) if isinstance(spec, dict) else None
     if not isinstance(groups, list):
         raise ValueError(f"{location}: PrometheusRule.spec.groups must be a list")
     native = []
@@ -119,7 +141,7 @@ def _rule_groups(resource, location):
     return native
 
 
-def iter_manifest_rules(sources):
+def iter_manifest_rules(sources, *, current_inventory=False):
     """Yield the source label, resource location and native bytes of each PrometheusRule in order."""
     try:
         import yaml
@@ -129,9 +151,10 @@ def iter_manifest_rules(sources):
             "Install it with: python3 -m pip install 'PyYAML>=6,<7'"
         ) from exc
 
-    loader = rules_yaml_loader(yaml)
+    loader = rules_yaml_loader(yaml, mark_blank_documents=current_inventory)
     source_names = []
     found_groups = False
+    found_object = False
     for source, content in sources:
         source_names.append(source)
         try:
@@ -140,8 +163,11 @@ def iter_manifest_rules(sources):
             raise ValueError(f"{source}: invalid Kubernetes YAML: {exc}") from exc
 
         for index, document in enumerate(documents, start=1):
-            for resource, location, item in _resources(document, f"{source}, document {index}"):
-                groups = _rule_groups(resource, location)
+            if document is _BLANK_DOCUMENT:
+                continue
+            found_object = True
+            for resource, location, item in _resources(document, f"{source}, document {index}", current_inventory):
+                groups = _rule_groups(resource, location, current_inventory)
                 try:
                     native = yaml.safe_dump({"groups": groups}, sort_keys=False, allow_unicode=True)
                 except (yaml.YAMLError, RecursionError) as exc:
@@ -158,8 +184,10 @@ def iter_manifest_rules(sources):
                             origin[field] = value
                 yield source, origin, native.encode("utf-8")
 
-    if not found_groups:
-        names = ", ".join(source_names) or "the supplied manifests"
+    if not (found_object if current_inventory else found_groups):
+        names = ", ".join(map(str, source_names)) or "the supplied manifests"
+        if current_inventory:
+            raise ValueError(f"{names}: no Kubernetes resource documents found in the supplied manifests")
         raise ValueError(f"{names}: no {API_VERSION} PrometheusRules with nonempty spec.groups found")
 
 
