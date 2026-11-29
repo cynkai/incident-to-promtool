@@ -179,6 +179,16 @@ jobs:
           test "$input_status" -eq 2
           grep -F 'payment.test.yml' drift.txt
           grep -F 'summary.json' drift.txt
+          "$cli" pack-inputs inputs-review.json --output working-inputs.zip
+          (
+            cd drifted
+            "$cli" compare payment.test.yml --before "$demo/after.rules.yml" --after "$demo/after.rules.yml" \
+              --gate regressions --capture-summary summary.json --fixture-inputs-manifest ../inputs-review.json \
+              --fixture-inputs-archive ../working-inputs.zip --json-report replay.json \
+              --promtool "$RUNNER_TEMP/promtool" > /dev/null
+            cmp -- ../inputs-review.json replay.json
+            test ! -e summary.json
+          )
           "$cli" timeline payment.test.yml --before "$demo/before.rules.yml" --after "$demo/after.rules.yml" \
             --alertname PaymentErrorsHigh --end 10m --max-delay 0s \
             --format json --promtool "$RUNNER_TEMP/promtool" > timeline.json
@@ -787,6 +797,26 @@ jobs:
           PY
       - name: Download and verify promtool for bundle replay and coverage checks
         run: bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
+      - name: Generate a working fixture for this run
+        run: |
+          mkdir verification-checkout/generated
+          python3 incident_to_promtool.py demo/demo.json --matrix demo/incident.matrix.json \
+            --output verification-checkout/generated/payment.test.yml --summary-format json \
+            > verification-checkout/generated/payment.capture.json
+      - name: Save the generated inputs for a failing rule change
+        id: working-replay
+        continue-on-error: true
+        uses: ./
+        with:
+          repo-path: verification-checkout
+          fixture: generated/payment.test.yml
+          capture-summaries: generated/payment.capture.json
+          archive-working-inputs: 'true'
+          rule-files: rules/payment alert.yml
+          rule-format: kubernetes
+          before-ref: HEAD
+          after-ref: HEAD^1
+          promtool-path: ${{ runner.temp }}/promtool
       - name: Compare a committed bundle using rules from both refs
         id: bundled-refs
         continue-on-error: true
@@ -853,11 +883,16 @@ jobs:
           failure = junit.find("testsuite[@name='Alert firing delay']/testcase/failure")
           assert failure is not None and failure.attrib["type"] == "max-delay"
           PY
-      - name: Reproduce the failed bundle comparison after moving HEAD
+      - name: Reproduce the failed bundle and working fixture comparisons in another checkout
         env:
           REPLAY_SCRIPT_PATH: ${{ steps.bundled-refs.outputs.replay-script-path }}
           JSON_REPORT_PATH: ${{ steps.bundled-refs.outputs.json-report-path }}
           JUNIT_REPORT_PATH: ${{ steps.bundled-refs.outputs.junit-report-path }}
+          WORKING_OUTCOME: ${{ steps.working-replay.outcome }}
+          WORKING_SCRIPT: ${{ steps.working-replay.outputs.replay-script-path }}
+          WORKING_ARCHIVE: ${{ steps.working-replay.outputs.fixture-inputs-archive-path }}
+          WORKING_JSON: ${{ steps.working-replay.outputs.json-report-path }}
+          WORKING_JUNIT: ${{ steps.working-replay.outputs.junit-report-path }}
         run: |
           replay=$(mktemp -d "$RUNNER_TEMP/bundle-replay.XXXXXXXX")
           python3 -m venv "$replay/venv"
@@ -871,6 +906,17 @@ jobs:
           test "$status" -eq 1
           cmp -- "$JSON_REPORT_PATH" "$replay/review.json"
           cmp -- "$JUNIT_REPORT_PATH" "$replay/review.xml"
+          test "$WORKING_OUTCOME" = failure
+          test ! -e generated/payment.test.yml
+          mkdir "$replay/CI artifacts"
+          cp -- "$WORKING_SCRIPT" "$WORKING_ARCHIVE" "$replay/CI artifacts/"
+          status=0
+          PATH="$replay/venv/bin:$PATH" sh "$replay/CI artifacts/replay.sh" --promtool "$RUNNER_TEMP/promtool" \
+            --json-report "$replay/working.json" --junit-report "$replay/working.xml" || status=$?
+          test "$status" -eq 1
+          cmp -- "$WORKING_JSON" "$replay/working.json"
+          cmp -- "$WORKING_JUNIT" "$replay/working.xml"
+          test ! -e generated
       - name: Compare two committed bundles to a proposed Kubernetes rule
         id: bundled-batch
         uses: ./

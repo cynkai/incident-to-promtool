@@ -112,10 +112,14 @@ class ActionLocalReplayTests(unittest.TestCase):
                                   text=True, capture_output=True, timeout=30)
         self.assertEqual(original.returncode, status, original.stdout + original.stderr)
         values = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+        archive_requested = inputs.get("INCIDENT_ARCHIVE_WORKING_INPUTS", "false").strip().lower() == "true"
+        if status == 2 or not archive_requested:
+            self.assertNotIn("fixture-inputs-archive-path", values)
+            self.assertEqual(list(runner.rglob("*.zip")), [])
         if status == 2:
             self.assertNotIn("replay-script-path", values)
             self.assertEqual(list(runner.rglob("*.sh")), [])
-            return
+            return original.stderr
         script = Path(values["replay-script-path"])
         content = script.read_text(encoding="utf-8")
         for commit in (self.before, self.after):
@@ -127,17 +131,19 @@ class ActionLocalReplayTests(unittest.TestCase):
             self.assertIn("Reproduce locally", summary.read_text(encoding="utf-8"))
         return values
 
-    def rerun(self, values, status, cwd, *, inline=None):
+    def rerun(self, values, status, cwd, *, inline=None, promtool=PROMTOOL):
         with tempfile.TemporaryDirectory() as directory:
             download = Path(directory)
             script = download / "downloaded replay.sh"
             shutil.copyfile(values["replay-script-path"], script)
+            if archive := values.get("fixture-inputs-archive-path"):
+                shutil.copyfile(archive, download / "working-inputs.zip")
             machine, junit = download / "local report.json", download / "local tests.xml"
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("GITHUB_", "RUNNER_", "INCIDENT_"))}
             env["PATH"] = f"{self.bin_dir}{os.pathsep}{env['PATH']}"
             command = (["sh", "-c", inline] if inline is not None else
-                       ["sh", script, f"--promtool={PROMTOOL}", "--json-report", machine, "--junit-report", junit])
+                       ["sh", script, f"--promtool={promtool}", "--json-report", machine, "--junit-report", junit])
             result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, status, result.stdout + result.stderr)
             if status == 2:
@@ -168,7 +174,7 @@ class ActionLocalReplayTests(unittest.TestCase):
     def test_successful_pinned_fixture_replays_after_branch_moves(self):
         values = self.run_action(
             0, INCIDENT_FIXTURE=FIXTURE, INCIDENT_CAPTURE_SUMMARIES=SUMMARY, INCIDENT_FIXTURE_REF="HEAD~2",
-            INCIDENT_RULE_FILES=RULES,
+            INCIDENT_RULE_FILES=RULES, INCIDENT_ARCHIVE_WORKING_INPUTS="false",
         )
         self.assertIn(self.fixture_commit, Path(values["replay-script-path"]).read_text(encoding="utf-8"))
         report = self.rerun(values, 0, self.clone)
@@ -246,6 +252,85 @@ class ActionLocalReplayTests(unittest.TestCase):
 
     def test_input_error_does_not_publish_a_replay_script(self):
         self.run_action(2, INCIDENT_FIXTURE="not a captured fixture", INCIDENT_RULE_FILES=RULES, INCIDENT_FIXTURE_REF="HEAD")
+
+    def test_archived_working_inputs_reproduce_scoped_policy_without_writing_into_checkout(self):
+        ci = self.repo / SUBDIR
+        paths = [LOCAL_FIXTURE, "팀's second fixture.yml"]
+        summaries = [LOCAL_SUMMARY, "팀's second capture.json"]
+        policy = "selected timing policy.json"
+        second = ci / "second capture.zip"
+        subprocess.run([
+            sys.executable, ROOT / "incident_to_promtool.py", "bundle", DEMO / "timing.incident.json",
+            "--matrix", DEMO / "incident.matrix.json", "--rule-file", DEMO / "before.rules.yml", "--output", second,
+        ], check=True, capture_output=True, timeout=30)
+        with ZipFile(second) as bundle:
+            (ci / paths[1]).write_bytes(bundle.read("incident.test.yml"))
+            (ci / summaries[1]).write_bytes(bundle.read("capture.json"))
+        with tempfile.TemporaryDirectory(dir=self.clone) as directory:
+            checkout = Path(directory)
+            existing = {paths[0]: b"local fixture\n", summaries[1]: b"local capture summary\n", policy: b"{}\n"}
+            for name, data in existing.items():
+                (checkout / name).write_bytes(data)
+            for deadline, status in (("7m", 0), ("4m", 1)):
+                with self.subTest(deadline=deadline):
+                    check = {"source": paths[1], "alertname": "PaymentErrorsHigh", "end": "10m", "fire_by": deadline}
+                    (ci / policy).write_text(json.dumps({"schema_version": 1, "checks": [check]}), encoding="utf-8")
+                    values = self.run_action(
+                        status, INCIDENT_ARCHIVE_WORKING_INPUTS="true", INCIDENT_FIXTURES="\n".join(paths),
+                        INCIDENT_CAPTURE_SUMMARIES="\n".join(summaries), INCIDENT_TIMELINE_POLICY=policy,
+                        INCIDENT_RULE_FILES=RULES,
+                    )
+                    self.assertEqual(Path(values["fixture-inputs-archive-path"]).name, "working-inputs.zip")
+                    report = self.rerun(values, status, checkout)
+                    self.assertEqual([row["path"] for row in report["fixtures"]], paths)
+                    self.assertEqual([row["capture_summary"] for row in report["fixtures"]], summaries)
+                    self.assertEqual([row["before"]["matched"] for row in report["fixtures"]], [1, 2])
+                    self.assertEqual(report["timeline_policy"]["path"], policy)
+                    timing, = report["timeline_policy"]["checks"]
+                    self.assertEqual(timing["fixture_path"], paths[1])
+                    self.assertEqual(report["timeline_policy"]["passed"], status == 0)
+                    self.assertEqual({p.name: p.read_bytes() for p in checkout.iterdir()}, existing)
+
+    def test_damaged_or_missing_input_archive_stops_before_promtool(self):
+        values = self.run_action(
+            0, INCIDENT_ARCHIVE_WORKING_INPUTS="true", INCIDENT_FIXTURE=LOCAL_FIXTURE,
+            INCIDENT_CAPTURE_SUMMARIES=LOCAL_SUMMARY, INCIDENT_RULE_FILES=RULES,
+        )
+        original = Path(values["fixture-inputs-archive-path"])
+        fixture = (self.repo / SUBDIR / LOCAL_FIXTURE).read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            damaged = work / "altered.zip"
+            with ZipFile(original) as source, ZipFile(damaged, "w") as destination:
+                altered = False
+                for member in source.infolist():
+                    data = source.read(member)
+                    if data == fixture:
+                        data += b"\n"
+                        altered = True
+                    destination.writestr(member, data)
+                self.assertTrue(altered, "expected to find the captured fixture bytes in the archive")
+            marker = work / "promtool-started"
+            executable = work / "promtool"
+            executable.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 1\n", encoding="utf-8")
+            executable.chmod(0o755)
+            for archive in (None, damaged):
+                with self.subTest(archive=archive):
+                    download = dict(values)
+                    download["fixture-inputs-archive-path"] = archive
+                    diagnostic = self.rerun(download, 2, self.clone / SUBDIR, promtool=executable)
+                    self.assertRegex(diagnostic.lower(), r"(working-inputs|archive|sha-?256|digest|zip)")
+                    self.assertFalse(marker.exists())
+
+    def test_archive_working_inputs_rejects_invalid_or_inapplicable_inputs(self):
+        for inputs in (
+            {"INCIDENT_ARCHIVE_WORKING_INPUTS": "sometimes", "INCIDENT_FIXTURE": LOCAL_FIXTURE},
+            {"INCIDENT_ARCHIVE_WORKING_INPUTS": "true", "INCIDENT_FIXTURE": FIXTURE, "INCIDENT_FIXTURE_REF": "HEAD~2"},
+            {"INCIDENT_ARCHIVE_WORKING_INPUTS": "true", "INCIDENT_BUNDLE": ARCHIVES[0]},
+        ):
+            with self.subTest(inputs=inputs):
+                diagnostic = self.run_action(2, INCIDENT_RULE_FILES=RULES, **inputs)
+                self.assertIn("archive-working-inputs", diagnostic.lower())
 
 
 if __name__ == "__main__":

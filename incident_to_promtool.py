@@ -2,7 +2,7 @@
 """Create and compare offline promtool rule tests from historical samples."""
 
 import argparse
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, DecimalException, InvalidOperation
@@ -1094,15 +1094,20 @@ def load_replay_fixture(path, contents, checksum, capture_summary):
     return ReplayFixture(path, data, checkpoint_keys, checksum, capture_summary)
 
 
-def read_replay_source(path, repo, commit, label, *, checksum=False, inventory=None, collect_unreadable=False):
-    if collect_unreadable:
+def read_replay_source(
+    path, repo, commit, label, *, checksum=False, inventory=None, collect_unreadable=False, read_archive=None,
+):
+    role = label.replace(" ", "_")
+    if read_archive is not None:
+        contents = read_archive(role, path)
+    elif collect_unreadable:
         from fixture_inputs import open_regular_input
 
         try:
             with open_regular_input(path) as source:
                 contents = source.read()
         except OSError as exc:
-            inventory.unreadable(label.replace(" ", "_"), path, exc)
+            inventory.unreadable(role, path, exc)
             return None, None
     elif commit is not None:
         contents = read_committed_file(repo, commit, path.as_posix(), label)
@@ -1110,7 +1115,7 @@ def read_replay_source(path, repo, commit, label, *, checksum=False, inventory=N
         contents = path.read_bytes()
     digest = hashlib.sha256(contents).hexdigest() if checksum or inventory is not None else None
     if inventory is not None:
-        inventory.add(label.replace(" ", "_"), path, digest)
+        inventory.add(role, path, digest)
     return contents, digest
 
 
@@ -1136,9 +1141,12 @@ def verify_capture_summary(path, checksum, summary, summary_bytes):
 
 
 def load_replay_fixtures(
-    paths, summaries, repo, commit, *, inventory=None, collect_unreadable=False, validation_errors=None,
+    paths, summaries, repo, commit, *, inventory=None, collect_unreadable=False, validation_errors=None, read_archive=None,
 ):
-    identities = {path.as_posix() if commit else os.path.realpath(path, strict=not collect_unreadable) for path in paths}
+    if commit is not None or read_archive is not None:
+        identities = {path.as_posix() for path in paths}
+    else:
+        identities = {os.path.realpath(path, strict=not collect_unreadable) for path in paths}
     if len(identities) != len(paths):
         error = ValueError("each incident fixture must be supplied only once")
         if not collect_unreadable:
@@ -1149,11 +1157,12 @@ def load_replay_fixtures(
         include_checksum = commit is not None or summary is not None
         contents, checksum = read_replay_source(
             path, repo, commit, "fixture", checksum=include_checksum,
-            inventory=inventory, collect_unreadable=collect_unreadable,
+            inventory=inventory, collect_unreadable=collect_unreadable, read_archive=read_archive,
         )
         if summary is not None:
             summary_bytes, _ = read_replay_source(
-                summary, repo, commit, "capture summary", inventory=inventory, collect_unreadable=collect_unreadable,
+                summary, repo, commit, "capture summary", inventory=inventory,
+                collect_unreadable=collect_unreadable, read_archive=read_archive,
             )
             if summary_bytes is None:
                 continue
@@ -2538,9 +2547,10 @@ def comparison_timeline_index(parser, args, paths, selection, source):
     return paths.index(selection)
 
 
-def read_checks_policy_source(path, repo, commit, label, *, inventory=None, collect_unreadable=False):
+def read_checks_policy_source(path, repo, commit, label, *, inventory=None, collect_unreadable=False, read_archive=None):
     contents, checksum = read_replay_source(
-        path, repo, commit, label, checksum=True, inventory=inventory, collect_unreadable=collect_unreadable,
+        path, repo, commit, label, checksum=True, inventory=inventory,
+        collect_unreadable=collect_unreadable, read_archive=read_archive,
     )
     if contents is None:
         return None
@@ -2680,6 +2690,21 @@ def load_fixture_inputs_manifest(path):
         raise ValueError(f"fixture input manifest {str(path)!r}: {exc}") from exc
 
 
+def comparison_input_archive(args):
+    if args.fixture_inputs_archive is None:
+        return nullcontext()
+    from fixture_archive import open_input_archive
+
+    layout = []
+    for index, path in enumerate(args.fixtures):
+        layout.append(("fixture", path))
+        if args.capture_summary is not None:
+            layout.append(("capture_summary", args.capture_summary[index]))
+    if args.timeline_policy is not None:
+        layout.append(("timeline_policy", args.timeline_policy))
+    return open_input_archive(args.fixture_inputs_archive, layout)
+
+
 def compare_main(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} compare",
@@ -2696,6 +2721,10 @@ def compare_main(argv):
         help="check working inputs against a recorded comparison report or read it from standard input (-)",
     )
     parser.add_argument(
+        "--fixture-inputs-archive", type=Path, metavar="ZIP",
+        help="read fixtures, capture summaries and the timing policy by their recorded names from a pack-inputs archive",
+    )
+    parser.add_argument(
         "--capture-summary", type=Path, action="append",
         help="verify the fixture hash against this capture summary (one per fixture, in the same order)",
     )
@@ -2704,6 +2733,8 @@ def compare_main(argv):
     args = parser.parse_args(argv)
     expected = args.fixture_inputs_sha256
     manifest = args.fixture_inputs_manifest
+    if args.fixture_inputs_archive is not None and args.fixture_ref is not None:
+        parser.error("--fixture-inputs-archive cannot be used with --fixture-ref")
     if manifest is not None:
         if args.fixture_ref is not None:
             parser.error("--fixture-inputs-manifest cannot be used with --fixture-ref")
@@ -2726,21 +2757,23 @@ def compare_main(argv):
             expected = recorded_digest
         sources = load_comparison_rules(parser, args)
         inventory = None
-        if expected is not None:
+        if expected is not None or args.fixture_inputs_archive is not None:
             from fixture_inputs import InputInventory, describe_drift
 
             inventory = InputInventory()
         validation_errors = [] if expected not in (None, "record") else None
-        fixtures = load_replay_fixtures(
-            args.fixtures, args.capture_summary, sources.repo, sources.fixture_commit,
-            inventory=inventory, collect_unreadable=expected_inputs is not None, validation_errors=validation_errors,
-        )
-        policy_source = None
-        if inventory is not None and args.timeline_policy is not None:
-            policy_source = read_checks_policy_source(
-                args.timeline_policy, sources.repo, None, "timeline policy",
-                inventory=inventory, collect_unreadable=expected_inputs is not None,
+        with comparison_input_archive(args) as read_archive:
+            collect_unreadable = expected_inputs is not None and read_archive is None
+            fixtures = load_replay_fixtures(
+                args.fixtures, args.capture_summary, sources.repo, sources.fixture_commit, inventory=inventory,
+                collect_unreadable=collect_unreadable, validation_errors=validation_errors, read_archive=read_archive,
             )
+            policy_source = None
+            if inventory is not None and args.timeline_policy is not None:
+                policy_source = read_checks_policy_source(
+                    args.timeline_policy, sources.repo, None, "timeline policy", inventory=inventory,
+                    collect_unreadable=collect_unreadable, read_archive=read_archive,
+                )
         if expected_inputs is not None:
             if drift := describe_drift(expected_inputs, inventory):
                 raise ValueError(drift)
@@ -3212,6 +3245,36 @@ def inspect_main(argv):
     return int(not coverage_passed(report))
 
 
+def pack_working_inputs(inventory, output, base_dir):
+    from fixture_archive import write_input_archive
+
+    if not base_dir.is_dir():
+        raise ValueError(f"input base directory does not exist or is not a directory: {str(base_dir)!r}")
+    if os.path.lexists(output):
+        raise FileExistsError(f"fixture input archive output already exists: {str(output)!r}")
+    with new_output_file(output, "w+b") as stream:
+        write_input_archive(inventory, stream, base_dir)
+
+
+def pack_inputs_main(argv):
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} pack-inputs",
+        description="Pack the working fixture inputs recorded in a comparison report for offline replay.",
+    )
+    parser.add_argument("report", help="recorded comparison JSON, or '-' to read it from stdin")
+    parser.add_argument("--base-dir", type=Path, default=Path("."),
+                        help="directory for relative input paths (default: current working directory)")
+    parser.add_argument("--output", type=Path, required=True, help="new working fixture input ZIP")
+    args = parser.parse_args(argv)
+    try:
+        inventory = load_fixture_inputs_manifest(args.report)
+        pack_working_inputs(inventory, args.output, args.base_dir)
+    except (OSError, ValueError) as exc:
+        parser.exit(2, f"error: {exc}\n")
+    print(f"Packed {len(inventory.files)} working inputs into {args.output} (input SHA-256 {inventory.sha256()}).")
+    return 0
+
+
 def verify_inputs_main(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} verify-inputs",
@@ -3251,6 +3314,8 @@ def main():
         return verify_bundle_main(sys.argv[2:])
     if sys.argv[1:2] == ["verify-inputs"]:
         return verify_inputs_main(sys.argv[2:])
+    if sys.argv[1:2] == ["pack-inputs"]:
+        return pack_inputs_main(sys.argv[2:])
     if sys.argv[1:2] == ["plan-capture"]:
         return plan_capture_main(sys.argv[2:])
     if sys.argv[1:2] == ["snapshot"]:
@@ -3267,7 +3332,8 @@ def main():
         return export_rules_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
         description=__doc__, epilog="See bundle --help for portable captures, verify-bundle --help for archive checks, "
-        "verify-inputs --help for local replay inputs, plan-capture --help for metric selectors, "
+        "verify-inputs --help to check local replay inputs, pack-inputs --help to archive them, "
+        "plan-capture --help for metric selectors, "
         "snapshot --help for sample capture, "
         "inspect --help for sample coverage, timeline --help for firing times, "
         "compare --help and compare-bundle --help for rule comparisons, "

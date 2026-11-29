@@ -16,6 +16,17 @@ nonempty_path_lines() {
     done <<< "$1"
 }
 
+boolean_input() {
+    if [[ "$2" =~ ^[[:space:]]*[Tt][Rr][Uu][Ee][[:space:]]*$ ]]; then
+        printf 'true\n'
+    elif [[ "$2" =~ ^[[:space:]]*[Ff][Aa][Ll][Ss][Ee][[:space:]]*$ ]]; then
+        printf 'false\n'
+    else
+        printf '%s must be true or false.\n' "$1" >&2
+        return 2
+    fi
+}
+
 bundle=${INCIDENT_BUNDLE:-}
 bundle_max_gap=${INCIDENT_BUNDLE_MAX_GAP:-}
 bundle_coverage_policy=${INCIDENT_BUNDLE_COVERAGE_POLICY:-}
@@ -58,6 +69,11 @@ timeline_policy=${INCIDENT_TIMELINE_POLICY:-}
 bundle_mode=0
 if [[ -n "$bundle" || -n "${bundle_paths[0]:-}" ]]; then
     bundle_mode=1
+fi
+archive_working_inputs=$(boolean_input archive-working-inputs "${INCIDENT_ARCHIVE_WORKING_INPUTS-false}")
+if [[ "$archive_working_inputs" == true && ( "$bundle_mode" == 1 || -n "$fixture_ref" ) ]]; then
+    printf 'archive-working-inputs requires working-tree fixture or fixtures with fixture-ref omitted.\n' >&2
+    exit 2
 fi
 if [[ "$bundle_mode" -eq 0 && -n "$bundle_max_gap" ]]; then
     printf 'bundle-max-gap requires bundle or bundles.\n' >&2
@@ -218,15 +234,7 @@ case "$gate" in
         ;;
 esac
 
-annotations=${INCIDENT_ANNOTATIONS-true}
-if [[ "$annotations" =~ ^[[:space:]]*[Tt][Rr][Uu][Ee][[:space:]]*$ ]]; then
-    annotations=true
-elif [[ "$annotations" =~ ^[[:space:]]*[Ff][Aa][Ll][Ss][Ee][[:space:]]*$ ]]; then
-    annotations=false
-else
-    printf 'annotations must be true or false.\n' >&2
-    exit 2
-fi
+annotations=$(boolean_input annotations "${INCIDENT_ANNOTATIONS-true}")
 
 runner_temp=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 work_dir=$(mktemp -d "$runner_temp/incident-promtool.XXXXXXXX")
@@ -256,6 +264,7 @@ report_dir=$(mktemp -d "$runner_temp/incident-review.XXXXXXXX")
 report="$report_dir/review.md"
 json_report="$report_dir/review.json"
 junit_report="$report_dir/review.xml"
+inputs_archive=
 status=0
 replay_arguments=(
     "${comparison_arguments[@]}" --rule-format="$INCIDENT_RULE_FORMAT" --gate="$gate"
@@ -267,12 +276,20 @@ printf '::stop-commands::%s\n' "$command_token"
 "$python" "$INCIDENT_ACTION_PATH/incident_to_promtool.py" "${replay_arguments[0]}" \
     --promtool="$promtool" --json-report "$json_report" --junit-report "$junit_report" \
     "${replay_arguments[@]:1}" > "$report" || status=$?
+if [[ "$status" -le 1 && "$archive_working_inputs" == true && -s "$report" && -s "$json_report" && -s "$junit_report" ]]; then
+    inputs_archive="$report_dir/working-inputs.zip"
+    if ! "$python" "$INCIDENT_ACTION_PATH/incident_to_promtool.py" pack-inputs "$json_report" --output "$inputs_archive" ||
+        [[ ! -s "$inputs_archive" ]]; then
+        printf 'Could not archive the working inputs for this comparison.\n' >&2
+        status=2
+    fi
+fi
 printf '::%s::\n' "$command_token"
 
 if [[ "$status" -le 1 ]]; then
     if [[ -s "$report" && -s "$json_report" && -s "$junit_report" ]] &&
         "$python" -I "$INCIDENT_ACTION_PATH/scripts/replay_summary.py" \
-            "$report" "$json_report" "$junit_report" "$timeline_mode" "$bundle_coverage_enabled" "$annotations" \
+            "$report" "$json_report" "$junit_report" "$timeline_mode" "$bundle_coverage_enabled" "$annotations" "$inputs_archive" \
             "${replay_arguments[@]}"; then
         exit "$status"
     fi
@@ -280,6 +297,5 @@ if [[ "$status" -le 1 ]]; then
     status=2
 fi
 
-rm -f -- "$report" "$json_report" "$junit_report" "$report_dir/replay.sh"
-rmdir -- "$report_dir"
+rm -rf -- "$report_dir"
 exit "$status"

@@ -21,4 +21,4 @@ Repository = "https://github.com/cynkai/incident-to-promtool"
 Issues = "https://github.com/cynkai/incident-to-promtool/issues"
 
 [tool.setuptools]
-py-modules = ["incident_to_promtool", "kubernetes_rules", "capture_planner", "fixture_inputs"]
+py-modules = ["incident_to_promtool", "kubernetes_rules", "capture_planner", "fixture_inputs", "fixture_archive"]

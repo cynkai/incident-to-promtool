@@ -93,14 +93,15 @@ def compact_summary(report, timing, coverage, budget, reproduction):
 
 
 def main():
-    markdown, machine, junit, timeline_mode, coverage_enabled, annotations = sys.argv[1:7]
+    markdown, machine, junit, timeline_mode, coverage_enabled, annotations, inputs_archive = sys.argv[1:8]
     with open(machine, encoding="utf-8") as source:
         report = json.load(source)
     count, timing, coverage = action_values(report, timeline_mode, coverage_enabled == "1")
     markdown_path = Path(markdown)
     script_path = markdown_path.with_name("replay.sh")
     reproduction = write_replay_script(
-        script_path, sys.argv[7:], report, installed_promtool=not os.environ.get("INCIDENT_PROMTOOL_PATH"),
+        script_path, sys.argv[8:], report, installed_promtool=not os.environ.get("INCIDENT_PROMTOOL_PATH"),
+        archive_working_inputs=bool(inputs_archive),
     )
     failed = not report["gate"]["passed"] or timing is False or coverage is False
     if failed:
@@ -115,6 +116,8 @@ def main():
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
         print(f"report-path={markdown}", f"json-report-path={machine}", f"junit-report-path={junit}",
               f"replay-script-path={script_path}", f"newly-failed={count}", sep="\n", file=outputs)
+        if inputs_archive:
+            print(f"fixture-inputs-archive-path={inputs_archive}", file=outputs)
         if timing is not None:
             print(f"timeline-passed={str(timing).lower()}", file=outputs)
         if coverage is not None:

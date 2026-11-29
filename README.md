@@ -18,7 +18,7 @@ Run `bash scripts/demo.sh --timing` for the same offline payment replay with a s
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
-When a rule change fails replay, GitHub Checks shows the alert, the failed checkpoint or timing limit, and the incident fixture or ZIP that reproduced it. Sample coverage failures show the gap or missing metric. The failed comparison report includes a local replay command with the same Git commits and checks. For working-tree fixtures, `incident-to-promtool verify-inputs review.json` identifies changed or missing files before you run promtool. [Pull request checks](#github-actions에서-pr-검사) · [Reproduce a CI result locally](#ci-결과를-로컬에서-재현)
+When a rule change fails replay, GitHub Checks shows the alert and the failed checkpoint, timing limit or sample coverage check. The report includes a replay command pinned to the same Git commits. If CI generated the fixture, set `archive-working-inputs: 'true'` and save `replay.sh` and `working-inputs.zip` together. From a clone with the recorded commits, run `sh /path/to/replay.sh` to reproduce the check with the original samples. [Pull request checks](#github-actions에서-pr-검사) · [Save CI-generated fixtures](#ci에서-생성한-입력까지-보관하기)
 
 Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
 
@@ -324,6 +324,7 @@ with:
 | `before-ref`, `after-ref` | `HEAD^1`, `HEAD`. 다른 Git ref를 쓰려면 두 커밋을 미리 가져옵니다. |
 | `fixture-ref` | `fixture` 또는 `fixtures`에서 사용합니다. 기본은 작업 트리이며, PR 기준 커밋의 테스트를 쓰려면 `with`에 `fixture-ref: 'HEAD^1'`을 지정합니다. |
 | `capture-summaries` | `fixture` 또는 `fixtures`에서 사용합니다. v1 캡처 요약 경로를 테스트 파일과 같은 순서로 한 줄에 하나씩 지정합니다. `fixture-ref`를 쓰면 같은 커밋의 저장소 루트 기준 경로를 사용합니다. |
+| `archive-working-inputs` | 기본값 `'false'`. `fixture-ref`를 생략한 작업 트리 비교에서 `'true'`로 설정하면 원본 입력 ZIP 경로를 `fixture-inputs-archive-path`로 제공합니다. |
 | `gate` | `strict`. 새로 실패한 검사만 단계 실패로 처리하려면 `with`에 `gate: regressions`를 지정합니다. |
 | `annotations` | 기본값 `'true'`. GitHub Checks에 표시하는 오류 주석을 끄려면 `'false'`로 지정합니다. |
 | `promtool-path` | 생략하면 Linux x64에서 고정된 Promtool 3.11.0을 설치합니다. 기존 실행 파일은 작업 디렉터리 기준 경로나 `PATH`에 있는 명령으로 지정합니다. |
@@ -340,10 +341,10 @@ GitHub Checks의 오류 주석은 어떤 장애로 실패를 재현했는지 보
 
 실패한 비교의 실행 요약과 Markdown 보고서에는 **Reproduce locally**가 표시됩니다. 명령에는 CI에서 실제로 읽은 기준·수정 커밋 SHA, 검사한 장애 목록, 룰과 정책 옵션이 들어갑니다. 규칙 저장소의 로컬 복제본에 해당 커밋이 있어야 합니다. PR의 머지 커밋으로 검사했다면 그 커밋이 포함된 Git ref도 가져옵니다. 로컬에는 CI와 같은 버전의 CLI와 `promtool`을 준비합니다. 액션이 기본 설치하는 `promtool`은 3.11.0입니다. [CLI 설치](#install-the-cli-from-github)
 
-비교가 완료되면 성공·실패 모두 `replay-script-path` 출력으로 같은 검사를 실행할 POSIX 셸 스크립트가 제공됩니다. 명령이 길거나 파일 이름에 줄바꿈이 있으면 스크립트를 사용합니다. 위 비교 단계 다음에 아래 단계를 추가하면 GitHub Actions 실행 화면에서 스크립트를 내려받을 수 있습니다.
+비교가 완료되면 성공·실패 모두 `replay-script-path` 출력으로 같은 검사를 실행할 POSIX 셸 스크립트가 제공됩니다. 위 비교 단계 다음에 아래 단계를 추가하면 GitHub Actions 실행 화면에서 스크립트와 보고서를 내려받을 수 있습니다. 마지막 줄은 아래에서 설명하는 입력 보관 옵션을 켰을 때 생성되는 ZIP 경로입니다.
 
 ```yaml
-- name: Save local replay script and comparison report
+- name: Save incident replay
   if: ${{ always() && steps.compare.outputs.replay-script-path != '' }}
   uses: actions/upload-artifact@v4
   with:
@@ -351,9 +352,10 @@ GitHub Checks의 오류 주석은 어떤 장애로 실패를 재현했는지 보
     path: |
       ${{ steps.compare.outputs.replay-script-path }}
       ${{ steps.compare.outputs.json-report-path }}
+      ${{ steps.compare.outputs.fixture-inputs-archive-path }}
 ```
 
-아티팩트를 풀고 규칙 저장소에서 아래 명령을 실행합니다. ZIP과 `fixture-ref`로 지정한 파일은 스크립트에 기록된 커밋에서 읽습니다. 작업 트리에서 읽은 테스트를 재현하려면 CI에서 사용한 테스트 파일, 지정한 캡처 요약과 타이밍 정책을 같은 경로에 준비하고 같은 저장소 하위 디렉터리에서 실행합니다. 워크플로가 생성하거나 수정한 파일도 해당 시점의 내용이 필요합니다. 스크립트는 이 입력들의 SHA-256을 확인하며, 내용이 달라지면 기대한 해시와 실제 해시를 출력하고 룰을 실행하기 전에 종료 코드 `2`를 반환합니다.
+아티팩트를 풀고 규칙 저장소에서 아래 명령을 실행합니다. `bundle`과 `fixture-ref`로 지정한 파일은 스크립트에 기록된 커밋에서 읽습니다. 작업 트리 입력은 함께 보관한 `working-inputs.zip`에서 읽습니다. 입력 보관 옵션을 생략한 경우에는 CI에서 사용한 파일들을 같은 경로에 준비하고 같은 저장소 하위 디렉터리에서 실행합니다.
 
 ```sh
 sh /path/to/replay.sh
@@ -362,6 +364,28 @@ sh /path/to/replay.sh
 로컬 JSON과 JUnit도 저장하려면 `sh /path/to/replay.sh --json-report local.json --junit-report local.xml`처럼 새 출력 경로를 넘깁니다. `promtool` 실행 파일을 직접 지정하려면 `--promtool /path/to/promtool`을 사용합니다.
 
 CLI에서 같은 검사를 구성하려면 작업 트리의 `compare` 명령에 `--fixture-inputs-sha256=record --json-report review.json`을 추가합니다. 이후 실행에 `--fixture-inputs-sha256=<해시>`를 주면 JSON의 `fixture_inputs_sha256`과 같은 입력인지 검사합니다. 해시는 입력 순서와 파일 바이트를 반영하므로 공백만 바뀐 파일도 구분합니다. Git에 고정된 fixture에는 `--fixture-ref`를 사용합니다.
+
+##### CI에서 생성한 입력까지 보관하기
+
+예를 들어 PR 워크플로가 `generated/payment.test.yml`을 만들었다면, 비교 단계의 `with`를 다음처럼 설정합니다. 위의 아티팩트 업로드 단계가 스크립트와 ZIP을 함께 보관합니다.
+
+```yaml
+with:
+  fixture: generated/payment.test.yml
+  capture-summaries: generated/payment.capture.json
+  rule-files: prometheus/payment.rules.yml
+  archive-working-inputs: 'true'
+```
+
+다운로드한 `replay.sh`와 `working-inputs.zip`을 같은 디렉터리에 두고 규칙 저장소에서 스크립트를 실행합니다. 스크립트는 ZIP 안의 테스트, 지정한 캡처 요약과 타이밍 정책을 읽어 CI에서 기록한 SHA-256을 확인합니다. 로컬에 `generated/` 디렉터리가 없어도 되고, 같은 이름으로 작업 중인 파일이 있어도 그대로 보존됩니다. Windows에서 Linux CI의 경로를 그대로 재현하려면 WSL의 CLI와 `promtool`을 사용합니다. ZIP에는 실제 시계열 값과 라벨이 들어가므로, 업로드할 때는 해당 장애 데이터를 공유할 수 있는 워크플로에서 사용합니다.
+
+CLI에서 파일별 해시가 있는 `review.json`과 원본 입력을 가지고 있다면 다음처럼 새 ZIP을 만들 수 있습니다. `--base-dir DIR`로 보고서에 기록된 상대 경로의 기준을 지정할 수 있습니다. 기록 이후 파일이 달라지거나 누락되면 명령은 종료 코드 `2`를 반환합니다.
+
+```sh
+incident-to-promtool pack-inputs review.json --output working-inputs.zip
+```
+
+직접 비교하려면 원래의 `compare` 명령에 `--fixture-inputs-archive /path/to/working-inputs.zip`을 추가합니다. 테스트·캡처 요약·정책의 인자에는 기록 당시의 경로와 순서를 사용합니다. 특정 실행의 보고서와도 대조하려면 `--fixture-inputs-manifest /path/to/review.json`을 함께 지정합니다.
 
 ##### 복원해야 할 입력 파일 찾기
 

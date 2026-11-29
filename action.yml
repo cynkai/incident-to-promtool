@@ -28,6 +28,9 @@ inputs:
   capture-summaries:
     description: Newline-separated capture summary paths in the same order as the fixtures. Use with fixture or fixtures.
     required: false
+  archive-working-inputs:
+    description: Save the working-tree fixtures, capture summaries, and timing policy in a local replay ZIP. Use with fixture or fixtures and omit fixture-ref.
+    default: 'false'
   rule-files:
     description: Newline-separated rule paths from the repository root. Fixture mode reads these from both refs. Bundle mode reads these from after-ref and uses the archived baseline.
     required: false
@@ -91,6 +94,9 @@ outputs:
   replay-script-path:
     description: Path to a POSIX shell script that reruns the completed comparison with the recorded Git commit IDs.
     value: ${{ steps.replay.outputs.replay-script-path }}
+  fixture-inputs-archive-path:
+    description: Path to working-inputs.zip on the runner when archive-working-inputs is enabled and the comparison completes.
+    value: ${{ steps.replay.outputs.fixture-inputs-archive-path }}
   newly-failed:
     description: Number of checkpoints that passed before and failed after the rule changes.
     value: ${{ steps.replay.outputs.newly-failed }}
@@ -117,6 +123,7 @@ runs:
         INCIDENT_BUNDLE_COVERAGE_POLICY: ${{ inputs.bundle-coverage-policy }}
         INCIDENT_FIXTURE_REF: ${{ inputs.fixture-ref }}
         INCIDENT_CAPTURE_SUMMARIES: ${{ inputs.capture-summaries }}
+        INCIDENT_ARCHIVE_WORKING_INPUTS: ${{ inputs.archive-working-inputs }}
         INCIDENT_RULE_FILES: ${{ inputs.rule-files }}
         INCIDENT_BEFORE_RULE_FILES: ${{ inputs.before-rule-files }}
         INCIDENT_AFTER_RULE_FILES: ${{ inputs.after-rule-files }}
