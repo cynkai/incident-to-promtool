@@ -24,7 +24,7 @@ The ten-minute replay checks that `PaymentErrorsHigh` is quiet at **1m30s** and 
 | Baseline (`for: 6m`) | 1/2 | 9m30s | Missed |
 | Default candidate (`for: 2m`) | 2/2 | 5m30s | Met |
 
-Deploying this alert with Helm or Kustomize? Check that the rendered `PrometheusRule` still has the rule that fired at 5m30s. [Verify a rendered PrometheusRule](#verify-a-rendered-prometheusrule)
+Deploying this alert with Helm or Kustomize? Check that the rendered `PrometheusRule` still has the rule that fired at 5m30s. [Verify a rendered PrometheusRule](#verify-a-rendered-prometheusrule) · [See the edits that made it miss the deadline](#explain-a-change-to-an-alert)
 
 Try two hold times one second apart. The rule evaluates every 30 seconds. With `3m30s` it fires exactly at **7m**. With `3m31s` it first fires at **7m30s**, and the command exits **1**.
 
@@ -174,6 +174,20 @@ incident-to-promtool export-candidate passing-rules.zip --check-current \
 
 In `check-current` on GitHub Actions, set `compare-rule-names: candidate` to include the same table in the job summary. Choose `baseline` to compare names with the pre-change rules. Names are counted across all supplied files and groups, separately for alerting and recording rules. A count of two falling to one is visible even when the name still exists. The exit code continues to follow the exact file check with `--expect`, so changing only a rule expression can produce `drifted` with matching names.
 
+### Explain a change to an alert
+
+In the payment demo, `PaymentErrorsHigh` is still present, but the rendered rule raises the threshold from more than one to more than two HTTP 500 responses per second and extends `for` from `2m` to `4m`. On the same ten-minute incident, the reviewed rule first fires at **5m30s**. The edited rule stays quiet throughout the replay and misses the **7m** deadline. [Changed rule fields](demo/kubernetes/changed-rule-fields.md) · [Replay timeline](demo/kubernetes/field-change-replay.md)
+
+Run this from `named-rules/` in the Kubernetes demo artifact to see the reviewed and current values side by side.
+
+```sh
+incident-to-promtool export-candidate passing-rules.zip --check-current \
+  --rule-format kubernetes --against changed-fields.yml \
+  --expect candidate --compare-rule-fields candidate
+```
+
+Use `compare-rule-fields: candidate` in the GitHub Action, or choose `baseline` to inspect changes since the original replay. This option also works with native files and the `review` extra. It compares the YAML text of `expr` for alerting and recording rules, plus `for` and `keep_firing_for` for alerts. Each rule is matched across files by its group, kind and name. If that identity is missing or repeated on either side, the report lists both counts. Use `--format json` for the full values in `rule_fields.changes` and the identities in `rule_fields.unpaired`. The file hashes and `--expect` still determine the exit code.
+
 ### Verify a rendered PrometheusRule
 
 In the payment example, reducing `PaymentErrorsHigh`'s `for` from 6m to 2m makes it fire at 5m30s, within the 7m deadline. A reviewer can check that a later Helm or Kustomize render still contains the tested rule. Run the example from a clone with `promtool` available.
@@ -205,7 +219,7 @@ Use the same archive in CI after rendering the manifests.
     expect: candidate
 ```
 
-For Kubernetes manifests or name comparisons, the action uses PyYAML 6 from the runner's Python environment when available and installs it in a temporary virtual environment when needed. To run the example in your fork, choose `kubernetes` in **Payment replay demo → Run workflow**. The `payment-kubernetes-review` artifact includes three renders of the same deployment.
+For Kubernetes manifests, name counts or rule field comparisons, the action uses PyYAML 6 from the runner's Python environment when available and installs it in a temporary virtual environment when needed. To run the example in your fork, choose `kubernetes` in **Payment replay demo → Run workflow**. The `payment-kubernetes-review` artifact includes three renders of the same deployment.
 
 | Contents of the rendered deployment | Result with `--expect candidate` |
 | --- | --- |
@@ -1011,6 +1025,8 @@ python3 incident_to_promtool.py compare demo/generated/kubernetes.test.yml \
 배포에서 경보가 빠지고 ConfigMap만 남으면 `--check-current`는 종료 코드 1과 `drifted` 보고서를 반환합니다. `manifests_without_rules`에서 어떤 입력 파일에 룰이 없었는지 확인하고, 같은 입력으로 `--diff`를 실행해 후보의 네이티브 룰을 복원할 수 있습니다. 내용이 완전히 비었거나 YAML이 깨져 있으면 입력 오류인 종료 코드 2를 반환합니다. [삭제된 경보의 보고서](demo/kubernetes/removed-rule.md)
 
 여러 룰 중 어떤 경보가 빠졌는지 확인하려면 `--compare-rule-names candidate`를 추가하세요. 이름별 개수를 모든 파일과 그룹에 걸쳐 합산하므로, 중간 경보가 삭제돼 뒤쪽 룰의 위치가 바뀌어도 남아 있는 룰을 구분할 수 있습니다. JSON의 `rule_names.changes`에는 이름, 종류, 보관된 개수와 현재 개수가 기록됩니다. [결제 경보 하나가 빠진 예제](demo/kubernetes/missing-alert-name.md)
+
+같은 이름의 룰에서 무엇이 바뀌었는지는 `--compare-rule-fields candidate`로 확인하세요. 그룹·종류·이름이 양쪽에서 하나씩 일치하면 PromQL 표현식과 경보 대기 시간의 이전 값과 현재 값을 표시합니다. 이 조합이 중복되거나 한쪽에 없으면 양쪽 개수를 표시합니다. [결제 경보의 임계값과 대기 시간이 바뀐 예제](demo/kubernetes/changed-rule-fields.md)
 
 평가는 매니페스트에 선언된 Prometheus 룰을 기준으로 합니다. Operator가 Prometheus에서 무시하는 Thanos Ruler 전용 `partial_response_strategy`는 내보낼 때 제외합니다. Operator admission 단계의 변경과 `enforcedNamespaceLabel` 적용은 범위 밖입니다. [Prometheus Operator API 문서](https://prometheus-operator.dev/docs/api-reference/api/)
 

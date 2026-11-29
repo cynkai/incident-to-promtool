@@ -45,6 +45,7 @@ class CheckCurrentActionTests(unittest.TestCase):
         env.pop("INCIDENT_EXPECT", None)
         env.pop("INCIDENT_RULE_FORMAT", None)
         env.pop("INCIDENT_COMPARE_RULE_NAMES", None)
+        env.pop("INCIDENT_COMPARE_RULE_FIELDS", None)
         result = subprocess.run([python or sys.executable, "-I", ACTION], cwd=self.root, env={**env, **changes},
                                 capture_output=True, text=True, timeout=45)
         outputs = dict(line.split("=", 1) for line in self.outputs.read_text().splitlines())
@@ -74,6 +75,7 @@ class CheckCurrentActionTests(unittest.TestCase):
                 report = json.loads(path.read_bytes())
                 self.assertEqual((report["status"], report["passed"]), (status, code == 0))
                 self.assertNotIn("rule_names", report)
+                self.assertNotIn("rule_fields", report)
                 self.assertEqual([entry["path"] for entry in report["files"]], [self.first, str(self.second)])
                 if status == "drifted":
                     self.assertIn("Expected either. Current state drifted. Check failed.", result.stdout)
@@ -87,13 +89,15 @@ class CheckCurrentActionTests(unittest.TestCase):
     def test_invalid_or_ambiguous_inputs_publish_no_outputs_and_leave_no_report(self):
         for invalid in ({"INCIDENT_ARCHIVE": ""}, {"INCIDENT_RULES": " \r\n"}, {"INCIDENT_RULES": "missing.yml"},
                         {"INCIDENT_CANDIDATE": ""}, {"INCIDENT_EXPECT": "anything"}, {"INCIDENT_RULE_FORMAT": "helm"},
-                        {"INCIDENT_COMPARE_RULE_NAMES": "either"}):
+                        {"INCIDENT_COMPARE_RULE_NAMES": "either"}, {"INCIDENT_COMPARE_RULE_FIELDS": "either"}):
             with self.subTest(invalid=invalid):
                 result, outputs = self.check(**invalid)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(outputs, {})
                 if "INCIDENT_COMPARE_RULE_NAMES" in invalid:
                     self.assertIn("compare-rule-names must be baseline or candidate", result.stderr)
+                if "INCIDENT_COMPARE_RULE_FIELDS" in invalid:
+                    self.assertIn("compare-rule-fields must be baseline or candidate", result.stderr)
                 self.assertEqual(list(self.runner.iterdir()), [])
                 self.assertFalse(self.summary.exists())
 
@@ -150,6 +154,37 @@ class CheckCurrentActionTests(unittest.TestCase):
         report = json.loads(Path(outputs["report-path"]).read_bytes())
         self.assertEqual(report["rule_names"], {"reference": "baseline", "changes": []})
 
+    def test_native_rule_fields_show_expression_and_duration_with_independent_name_reference(self):
+        python = self.offline_yaml_python()
+
+        def rules(expr, delay):
+            alert = {"alert": "QueueBacklog", "expr": expr, "for": delay}
+            return json.dumps({"groups": [{"name": "queue", "rules": [alert]}]}).encode()
+
+        with ZipFile(self.root / self.archive, "w") as bundle:
+            writer = PassingRulesWriter(bundle)
+            writer.add_baseline([rules("pending > 10", "1m")])
+            writer.add(self.candidate, [rules("pending > 20", "2m")])
+            writer.finish("strict")
+        (self.root / self.first).write_bytes(rules("pending > 30", "5m"))
+        result, outputs = self.check(python=python, PIP_NO_INDEX="1", PYTHONPATH=str(self.root),
+                                     INCIDENT_RULES=self.first, INCIDENT_COMPARE_RULE_NAMES="baseline",
+                                     INCIDENT_COMPARE_RULE_FIELDS="candidate")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((outputs["status"], outputs["passed"]), ("drifted", "false"))
+        report = json.loads(Path(outputs["report-path"]).read_bytes())
+        self.assertEqual(report["rule_names"], {"reference": "baseline", "changes": []})
+        fields = report["rule_fields"]
+        self.assertEqual((fields["reference"], fields["unpaired"]), ("candidate", []))
+        rule = {"group": "queue", "kind": "alert", "name": "QueueBacklog"}
+        self.assertCountEqual(fields["changes"], [
+            {**rule, "field": "expr", "reference_value": "pending > 20", "current_value": "pending > 30"},
+            {**rule, "field": "for", "reference_value": "2m", "current_value": "5m"},
+        ])
+        summary = self.summary.read_text()
+        for label in ("QueueBacklog", "expr", "pending &#62; 20", "pending &#62; 30", "for", "2m", "5m"):
+            self.assertIn(f"<code>{label}</code>", summary)
+
     def test_kubernetes_uses_preinstalled_venv_offline_and_preserves_manifest_order(self):
         python = self.offline_yaml_python()
         archive = self.root / "--operator archive.zip"
@@ -175,9 +210,15 @@ class CheckCurrentActionTests(unittest.TestCase):
         self.assertEqual([row["resource"]["name"] for row in report["files"]], ["one", "two"])
         self.assertFalse((self.root / "sentinel").exists())
         self.second.write_text(self.second.read_text().replace("vector(1)", "vector(2)"), encoding="utf-8")
-        changed, drift = self.check(python=python, **settings)
+        changed, drift = self.check(python=python, **settings, INCIDENT_COMPARE_RULE_FIELDS="candidate")
         self.assertEqual(changed.returncode, 1, changed.stderr)
         self.assertEqual((drift["status"], drift["passed"]), ("drifted", "false"))
+        changed_report = json.loads(Path(drift["report-path"]).read_bytes())
+        self.assertNotIn("rule_names", changed_report)
+        self.assertEqual(changed_report["rule_fields"], {"reference": "candidate", "unpaired": [], "changes": [
+            {"group": "two", "kind": "record", "name": "queue_depth", "field": "expr",
+             "reference_value": "vector(1)", "current_value": "vector(2)"},
+        ]})
         (self.root / self.first).write_text("apiVersion: v1\nkind: ConfigMap\n", encoding="utf-8")
         self.second.write_text("apiVersion: v1\nkind: List\nitems: []\n", encoding="utf-8")
         removed, deletion = self.check(python=python, **settings, INCIDENT_COMPARE_RULE_NAMES="candidate")
@@ -206,7 +247,8 @@ class CheckCurrentActionTests(unittest.TestCase):
         self.second.write_bytes(b"old two")
         settings = dict(python=python, PIP_NO_INDEX="1", PIP_FIND_LINKS="", PIP_CONFIG_FILE=os.devnull)
         for mode, message in (({"INCIDENT_RULE_FORMAT": "kubernetes"}, "Kubernetes rule checks"),
-                              ({"INCIDENT_COMPARE_RULE_NAMES": "candidate"}, "Rule name comparisons")):
+                              ({"INCIDENT_COMPARE_RULE_NAMES": "candidate"}, "Rule name comparisons"),
+                              ({"INCIDENT_COMPARE_RULE_FIELDS": "baseline"}, "Rule field comparisons")):
             with self.subTest(mode=mode):
                 result, outputs = self.check(**settings, **mode)
                 self.assertEqual(result.returncode, 2)

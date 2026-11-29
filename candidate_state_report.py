@@ -1,6 +1,7 @@
 """Summarize how supplied local rule files compare with an archived baseline and candidate."""
 
 from itertools import pairwise
+import json
 from os.path import commonprefix
 
 from candidate_review_report import code
@@ -14,6 +15,7 @@ STATE_DESCRIPTIONS = {
     "drifted": "At least one file slot differs from both archived versions.",
 }
 DIGEST_FIELDS = ("baseline_sha256", "current_sha256", "candidate_sha256")
+RULE_TYPES = {"alert": "Alert", "record": "Recording rule"}
 
 
 def manifest_location(row):
@@ -56,8 +58,51 @@ def rule_name_counts(inventory):
             change = "Reduced"
         else:
             change = "Increased"
-        kind = "Alert" if row["kind"] == "alert" else "Recording rule"
+        kind = RULE_TYPES[row["kind"]]
         lines.append(f"| {change} | {kind} | {code(row['name'])} | {expected} | {current} |")
+    return lines
+
+
+def field_value(value):
+    if value is None:
+        return "Absent"
+    if value == "":
+        return "Empty string"
+    # Show line breaks and surrounding whitespace explicitly, keeping each value in one table cell.
+    if not value.isprintable() or value != value.strip():
+        literal = json.dumps(value, ensure_ascii=False)
+        if not literal.isprintable():
+            literal = json.dumps(value, ensure_ascii=True)
+        return "JSON " + code(literal)
+    return code(value)
+
+
+def rule_identity_cells(row):
+    return f"| {code(row['group'])} | {RULE_TYPES[row['kind']]} | {code(row['name'])} |"
+
+
+def rule_field_changes(fields):
+    lines = [
+        "### Rule fields", "",
+        f"Compared with the archived {code(fields['reference'])}. A unique match has one rule on each side "
+        "with the same group, type and name. Compared fields are `expr` for all rules and "
+        "`for` and `keep_firing_for` for alerts.", "",
+    ]
+    if fields["changes"]:
+        lines.extend(["| Group | Rule type | Name | Field | Archived value | Current value |",
+                      "| --- | --- | --- | --- | --- | --- |"])
+        for row in fields["changes"]:
+            before = field_value(row["reference_value"])
+            after = field_value(row["current_value"])
+            lines.append(f"{rule_identity_cells(row)} {code(row['field'])} | {before} | {after} |")
+    else:
+        lines.append("No field changes were recorded for uniquely matched rules.")
+    if fields["unpaired"]:
+        lines.extend(["", "#### Rules without a unique match", "",
+                      "| Group | Rule type | Name | Archived count | Current count |",
+                      "| --- | --- | --- | ---: | ---: |"])
+        for row in fields["unpaired"]:
+            lines.append(f"{rule_identity_cells(row)} {row['reference_count']} | {row['current_count']} |")
     return lines
 
 
@@ -102,7 +147,12 @@ def render_current_check(report) -> str:
 
     if "rule_names" in report:
         lines.extend(rule_name_counts(report["rule_names"]))
-        lines.extend(["", "### Rule files by slot", ""])
+        lines.append("")
+    if "rule_fields" in report:
+        lines.extend(rule_field_changes(report["rule_fields"]))
+        lines.append("")
+    if "rule_names" in report or "rule_fields" in report:
+        lines.extend(["### Rule files by slot", ""])
 
     # Distinct digests stay distinguishable even when their first 12 hex digits coincide.
     digests = sorted({row[field] for row in files for field in DIGEST_FIELDS if row[field] is not None})

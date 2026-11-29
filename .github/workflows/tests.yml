@@ -316,6 +316,8 @@ jobs:
             status=0
             PATH='' "${check[@]}" > names.json || status=$?
             test "$status" -eq 1
+            PATH='' "$cli" export-candidate reviewed.zip --check-current --against before.rules.yml \
+              --expect baseline --compare-rule-names baseline --compare-rule-fields candidate --format json > fields.json
             "$smoke/venv/bin/python" - <<'PY'
           import json
           from pathlib import Path
@@ -324,6 +326,13 @@ jobs:
           assert report["status"] == "drifted"
           assert report["rule_names"] == {"reference": "candidate", "changes": [
               {"kind": "alert", "name": "PaymentErrorsHigh", "reference_count": 1, "current_count": 0},
+          ]}
+          fields = json.loads(Path("fields.json").read_bytes())
+          assert fields["status"] == "baseline" and fields["passed"]
+          assert fields["rule_names"] == {"reference": "baseline", "changes": []}
+          assert fields["rule_fields"] == {"reference": "candidate", "unpaired": [], "changes": [
+              {"group": "payment", "kind": "alert", "name": "PaymentErrorsHigh",
+               "field": "for", "reference_value": "120s", "current_value": "6m"},
           ]}
           PY
           )

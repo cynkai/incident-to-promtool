@@ -16,8 +16,16 @@ def _native_loader(yaml, review):
     return rules_yaml_loader(yaml, preserve_scalars=True)
 
 
-def iter_native_rules(sources, *, dependency_error, review=False):
-    """Yield kind, name, location and expression for every rule in the first document of each file."""
+def utf8_text(value, label):
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{label} cannot be represented as UTF-8") from exc
+    return str(value)
+
+
+def iter_rule_definitions(sources, *, dependency_error, review=False, require_group_names=False):
+    """Yield group, kind, name, location and rule mapping from each file's first document."""
     try:
         import yaml
     except ImportError as exc:
@@ -40,6 +48,11 @@ def iter_native_rules(sources, *, dependency_error, review=False):
             raise ValueError(f"{source}: expected a Prometheus rule document with a groups list")
         for group_index, group in enumerate(groups, start=1):
             group_location = f"{source}, group {group_index}"
+            group_name = group.get("name") if isinstance(group, dict) else None
+            if require_group_names:
+                if not isinstance(group_name, str) or not group_name:
+                    raise ValueError(f"{group_location}: rule group must have a nonempty name")
+                group_name = utf8_text(group_name, f"{group_location}: group name")
             rules = group.get("rules", []) if isinstance(group, dict) else None
             if review and isinstance(group, dict) and rules is None:
                 continue
@@ -58,8 +71,11 @@ def iter_native_rules(sources, *, dependency_error, review=False):
                 if not isinstance(name, str) or not (name if review else name.strip()):
                     raise ValueError(f"{rule_location}: {kind} must have a nonempty name")
                 if review:
-                    try:
-                        name.encode("utf-8")
-                    except UnicodeEncodeError as exc:
-                        raise ValueError(f"{rule_location}: {kind} name cannot be represented as UTF-8") from exc
-                yield kind, str(name), rule_location, rule.get("expr")
+                    name = utf8_text(name, f"{rule_location}: {kind} name")
+                yield group_name, kind, str(name), rule_location, rule
+
+
+def iter_native_rules(sources, *, dependency_error, review=False):
+    """Yield kind, name, location and expression for every rule in the first document of each file."""
+    for _, kind, name, location, rule in iter_rule_definitions(sources, dependency_error=dependency_error, review=review):
+        yield kind, name, location, rule.get("expr")

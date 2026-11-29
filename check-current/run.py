@@ -16,8 +16,8 @@ from candidate_state_report import STATE_DESCRIPTIONS, render_current_check
 
 
 @contextmanager
-def check_python(rule_format, compare_rule_names):
-    if rule_format == "prometheus" and not compare_rule_names:
+def check_python(yaml_required_by):
+    if not yaml_required_by:
         yield [sys.executable, "-E", "-S"]
         return
 
@@ -34,8 +34,7 @@ def check_python(rule_format, compare_rule_names):
             subprocess.run([python, "-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-deps",
                             "PyYAML==6.0.3"], check=True)
         except (OSError, subprocess.CalledProcessError) as error:
-            checks = "Kubernetes rule checks" if rule_format == "kubernetes" else "Rule name comparisons"
-            raise ValueError(f"{checks} require PyYAML 6. Could not install PyYAML==6.0.3 in a temporary "
+            raise ValueError(f"{yaml_required_by} require PyYAML 6. Could not install PyYAML==6.0.3 in a temporary "
                              "environment. For offline runs, install it in the action's python3 environment.") from error
         yield [str(python), "-E", "-s"]
 
@@ -67,9 +66,6 @@ def main():
     rule_format = os.environ.get("INCIDENT_RULE_FORMAT", "prometheus")
     if rule_format not in ("prometheus", "kubernetes"):
         raise ValueError("rule-format must be prometheus or kubernetes")
-    compare_rule_names = os.environ.get("INCIDENT_COMPARE_RULE_NAMES", "")
-    if compare_rule_names not in ("", "baseline", "candidate"):
-        raise ValueError("compare-rule-names must be baseline or candidate")
     command = [
         str(ACTION_ROOT / "incident_to_promtool.py"), "export-candidate",
         "--check-current", "--format=json", f"--rule-format={rule_format}",
@@ -77,8 +73,14 @@ def main():
     ]
     if candidate := os.environ.get("INCIDENT_CANDIDATE"):
         command.append(f"--candidate={candidate}")
-    if compare_rule_names:
-        command.append(f"--compare-rule-names={compare_rule_names}")
+    yaml_required_by = "Kubernetes rule checks" if rule_format == "kubernetes" else None
+    for part, checks in (("names", "Rule name comparisons"), ("fields", "Rule field comparisons")):
+        reference = os.environ.get(f"INCIDENT_COMPARE_RULE_{part.upper()}")
+        if reference:
+            if reference not in ("baseline", "candidate"):
+                raise ValueError(f"compare-rule-{part} must be baseline or candidate")
+            command.append(f"--compare-rule-{part}={reference}")
+            yaml_required_by = yaml_required_by or checks
     command.extend(("--", archive))
 
     with ExitStack() as cleanup:
@@ -90,7 +92,7 @@ def main():
             token = secrets.token_hex(16)
             print(f"::stop-commands::{token}", flush=True)
             try:
-                with check_python(rule_format, compare_rule_names) as python:
+                with check_python(yaml_required_by) as python:
                     code = subprocess.run([*python, *command], stdout=output).returncode
             finally:
                 print(f"::{token}::", flush=True)
