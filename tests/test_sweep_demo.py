@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from xml.etree import ElementTree
+from zipfile import ZipFile
 
 
 CLI = Path(__file__).resolve().parents[1] / "incident_to_promtool.py"
@@ -26,10 +27,10 @@ class SweepDemoTests(unittest.TestCase):
         self.scratch = self.work / "temp files"
         self.scratch.mkdir()
 
-    def cli(self, *args, cwd=None):
+    def cli(self, *args, cwd=None, promtool=None):
         cwd = cwd or self.caller
         env = dict(os.environ, PATH="", TMPDIR=os.path.relpath(self.scratch, cwd),
-                   PROMTOOL=os.path.abspath(PROMTOOL or sys.executable))
+                   PROMTOOL=os.path.abspath(promtool or PROMTOOL or sys.executable))
         return subprocess.run([sys.executable, CLI, *args], cwd=cwd, env=env, capture_output=True, timeout=30)
 
     @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required for the retention demo")
@@ -150,6 +151,9 @@ class SweepDemoTests(unittest.TestCase):
         moved = self.work / "moved grid"
         (self.caller / "grid").rename(moved)
         self.assertEqual(len(list(moved.iterdir())), 18)
+        with ZipFile(moved / "passing-rules.zip") as archive:
+            self.assertEqual(json.loads(archive.read("manifest.json"))["schema_version"], 1)
+        self.assertNotIn(b"--explain", demo.stderr)
         report = json.loads((moved / "review.json").read_bytes())
         winner, = [row for row in report["candidates"] if row["passed"]]
         self.assertEqual(winner["parameter_values"], {"for": "1m", "keep_firing_for": "1m"})
@@ -167,6 +171,41 @@ class SweepDemoTests(unittest.TestCase):
         )
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertEqual(json.loads((moved / "winner.json").read_bytes()), winner["comparison"])
+
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required to produce evidence for the sweep")
+    def test_saved_grid_evidence_explains_the_winner_from_the_archive_alone(self):
+        options = [f"--{field}={value}" for field in ("for", "keep-firing-for") for value in ("0s", "1m", "2m")]
+        demo = self.cli("demo", "--sweep", *options, "--save-passing", "--include-evidence", "--output-dir", "grid")
+        self.assertEqual(demo.returncode, 0, demo.stderr)
+        self.assertIn(b"export-candidate passing-rules.zip --explain", demo.stderr)
+        saved = self.caller / "grid"
+        self.assertEqual(len(list(saved.iterdir())), 18)
+        winner, = [row for row in json.loads((saved / "review.json").read_bytes())["candidates"] if row["passed"]]
+        self.assertEqual(winner["parameter_values"], {"for": "1m", "keep_firing_for": "1m"})
+        archive = self.caller / "passing-rules.zip"
+        (saved / archive.name).rename(archive)
+        shutil.rmtree(saved)
+        with ZipFile(archive) as evidence:
+            self.assertEqual(json.loads(evidence.read("manifest.json"))["schema_version"], 2)
+
+        explain = ["export-candidate", archive.name, "--explain"]
+        result = self.cli(*explain, "--format", "json", promtool=self.work / "absent-promtool")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report, winner["comparison"])
+        self.assertEqual(report["summary"]["after"], {"matched": 9, "total": 9})
+        fixtures = {row["path"]: row["after"]["matched"] for row in report["fixtures"]}
+        self.assertEqual(fixtures, {"queue.test.yml": 3, "recovery.test.yml": 3, "spike.test.yml": 3})
+        for check, resolution in zip(report["timeline_policy"]["checks"], (480_000, 240_000), strict=True):
+            self.assertTrue(check["passed"])
+            self.assertEqual(check["deadline_gate"]["groups"][0]["after_first_firing_offset_ms"], 120_000)
+            self.assertEqual(check["resolution_gate"]["groups"][0]["after_resolved_offset_ms"], resolution)
+            self.assertEqual(check["refire_gate"]["groups"][0]["after_refires"], 0)
+        markdown = self.cli(*explain, promtool=self.work / "absent-promtool")
+        self.assertEqual(markdown.returncode, 0, markdown.stderr)
+        for name in fixtures:
+            self.assertIn(name.encode(), markdown.stdout)
+        self.assertEqual(list(self.caller.iterdir()), [archive])
 
     @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required to save passing rule sets")
     def test_saved_sweeps_with_multiple_or_zero_passing_candidates(self):
@@ -201,6 +240,16 @@ class SweepDemoTests(unittest.TestCase):
                 result = self.cli("demo", *options, "--promtool", "absent-engine")
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(b"--save-passing requires --sweep and --output-dir", result.stderr)
+                self.assertFalse(result.stdout)
+                self.assertEqual(list(self.caller.iterdir()), [])
+
+    def test_include_evidence_requires_save_passing_before_engine_lookup(self):
+        for options in ([], ["--sweep"], ["--recovery"]):
+            with self.subTest(options=options):
+                result = self.cli("demo", *options, "--include-evidence", "--output-dir", "unpublished",
+                                  "--promtool", "absent-engine")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"--include-evidence requires --save-passing", result.stderr)
                 self.assertFalse(result.stdout)
                 self.assertEqual(list(self.caller.iterdir()), [])
 

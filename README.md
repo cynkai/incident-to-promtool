@@ -56,8 +56,9 @@ Test both settings on the same baseline rule. The `sweep` extra supplies the YAM
 ```sh
 python3 -m pip install 'incident-to-promtool[sweep] @ git+https://github.com/cynkai/incident-to-promtool.git'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
-  --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m --output-dir queue-review --save-passing
-incident-to-promtool export-candidate queue-review/passing-rules.zip --output-dir selected-rules
+  --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
+  --output-dir queue-review --save-passing --include-evidence
+incident-to-promtool export-candidate queue-review/passing-rules.zip --explain
 ```
 
 | Firing delay (`for`) | Retain for 0s | Retain for 1m | Retain for 2m |
@@ -68,9 +69,15 @@ incident-to-promtool export-candidate queue-review/passing-rules.zip --output-di
 
 The table shows one reason each failing pair was rejected. Open `queue-review/review.md` for the first blocking checkpoint and timing check per pair, followed by the full firing and clearing observations.
 
-Open `selected-rules/rules-1.yml` to review the exact Prometheus rule that passed. You can extract it on a machine with just the CLI, even if the source rules have since changed. For comparisons with several passing candidates, use `export-candidate ARCHIVE --list` to see their names, then add `--candidate 'NAME'` when exporting.
+Send `queue-review/passing-rules.zip` to a reviewer. With just the CLI, they can use `--explain` to read the recorded checkpoints, first firing, refires and recovery times. For this candidate the two sustained backlogs both triggered at **2m** and cleared at **8m** and **4m**. The brief spike passed all three quiet checkpoints.
 
-To run it in a fork, open **Payment replay demo → Run workflow**, select `sweep`, enter `0s 1m 2m` in both duration lists and enable `save_passing`. The job extracts the sole passing rule and replays it against the three fixtures. Download `payment-queue-sweep` for the YAML, the independent replay report and the original samples. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+To save the tested YAML and its original Markdown and JSON reports together, run the following command. If several candidates passed, use `--list` to see their names and add `--candidate 'NAME'` to select one.
+
+```sh
+incident-to-promtool export-candidate queue-review/passing-rules.zip --output-dir selected-rules --include-evidence
+```
+
+To run it in a fork, open **Payment replay demo → Run workflow**, select `sweep`, enter `0s 1m 2m` in both duration lists and enable `save_passing`. The job extracts the sole passing rule, replays it against the three fixtures and compares both reports byte for byte with the archived evidence. Download `payment-queue-sweep` for the ZIP, the independent replay and the samples. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 For your own fixtures, use `compare-candidates --vary-alert NAME` with either option or both. Supplying one option leaves the other setting at its baseline value. To try just the retention values on two incidents, omit `--for` from the demo. [Replay your own rule](#경보-발화와-유지-시간을-함께-비교) · [View a completed retention comparison](https://github.com/cynkai/incident-to-promtool/actions/runs/46283043697)
 
@@ -309,6 +316,16 @@ incident-to-promtool compare queue.test.yml recovery.test.yml spike.test.yml \
 ```
 
 이름으로 지정한 후보(`--candidate`)도 같은 방식으로 보관할 수 있습니다. 꺼낸 파일은 평가에 사용한 순서대로 `rules-1.yml`, `rules-2.yml`처럼 저장됩니다. Kubernetes `PrometheusRule`을 입력했다면 결과는 `promtool`이 검사한 네이티브 Prometheus 룰 형식입니다. CLI는 선택한 룰 파일마다 ZIP에 기록된 SHA-256을 확인한 뒤 새 디렉터리에 저장합니다.
+
+**검토자에게 통과 근거까지 전달하려면** 비교 시 `--export-passing passing-rules.zip --include-evidence`를 지정하세요. ZIP에 선택한 후보별로 원래 Markdown·JSON 보고서가 들어갑니다. 보고서에는 fixture 경로, 체크포인트 결과, 실행 시 지정한 타이밍 조건과 측정값이 담깁니다. 기존 실패를 허용하는 `regressions` 게이트에서는 남아 있는 실패의 진단과 레이블도 함께 전달됩니다.
+
+```sh
+incident-to-promtool export-candidate passing-rules.zip --explain
+incident-to-promtool export-candidate passing-rules.zip --explain --format json
+incident-to-promtool export-candidate passing-rules.zip --output-dir review-copy --include-evidence
+```
+
+`--explain`은 선택한 룰과 요청한 보고서의 SHA-256을 확인하고 저장된 결과를 출력합니다. 원본 장애 기록이나 `promtool`이 없는 곳에서도 사용할 수 있습니다. `review-copy/`에는 룰과 함께 `review.md`, `review.json`이 저장됩니다. 기존 룰 전용 ZIP(v1)은 목록 조회와 YAML 추출을 지원합니다. 보고서를 포함하려면 원본 입력으로 비교를 다시 실행해 `--include-evidence`가 적용된 ZIP(v2)을 만드세요.
 
 ### 알람 발화 타임라인
 

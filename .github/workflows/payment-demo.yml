@@ -32,7 +32,7 @@ on:
         type: string
         default: '0s 1m 2m 4m'
       save_passing:
-        description: 'Sweep only. Save passing rule sets and replay the exported rules when exactly one candidate passes.'
+        description: 'Sweep only. Save passing rules and their reports. Replay the exported rules when one candidate passes.'
         type: boolean
         default: false
 
@@ -170,7 +170,7 @@ jobs:
             exit 2
           fi
           if [[ "$SAVE_PASSING" == true ]]; then
-            options+=(--save-passing)
+            options+=(--save-passing --include-evidence)
           fi
 
           "$RUNNER_TEMP/queue-sweep-venv/bin/python" incident_to_promtool.py demo --sweep "${options[@]}" \
@@ -195,7 +195,7 @@ jobs:
           passing = [row for row in report["candidates"] if row["passed"]]
           if len(passing) == 1:
               candidate, = passing
-              subprocess.run([*export, "--output-dir", "selected-rules"], check=True)
+              subprocess.run([*export, "--output-dir", "selected-rules", "--include-evidence"], check=True)
               original = candidate["comparison"]
               fixtures = original["fixtures"]
               with Path("selected-review.md").open("wb") as markdown:
@@ -208,13 +208,22 @@ jobs:
               replay = json.loads(Path("selected-review.json").read_bytes())
               if replay != original:
                   raise SystemExit("The exported rule replay disagrees with the original comparison.")
+              for extension in ("md", "json"):
+                  archived = Path(f"selected-rules/review.{extension}").read_bytes()
+                  if Path(f"selected-review.{extension}").read_bytes() != archived:
+                      raise SystemExit(f"The replay differs from the archived review.{extension}.")
+              if subprocess.check_output([*export, "--explain"]) != Path("selected-rules/review.md").read_bytes():
+                  raise SystemExit("The offline explanation differs from the archived Markdown.")
               after = replay["summary"]["after"]
               message = (f"Replayed <code>{html.escape(candidate['name'])}</code> from `selected-rules/rules-1.yml`. "
                          f"It matched {after['matched']}/{after['total']} checkpoints and passed the timing policy. "
-                         "The artifact includes `selected-review.md` and `selected-review.json`.")
+                         "The SHA-256-verified reports matched `selected-review.md` and `selected-review.json` byte for byte. "
+                         "Read the archived review offline with `incident-to-promtool export-candidate passing-rules.zip --explain`.")
           elif passing:
-              message = (f"Saved {len(passing)} passing candidates in `passing-rules.zip`. "
-                         "Run `incident-to-promtool export-candidate passing-rules.zip --list` to see the choices.")
+              message = (f"Saved {len(passing)} passing candidates and their reports in `passing-rules.zip`. "
+                         "Run `incident-to-promtool export-candidate passing-rules.zip --list` to see the choices. "
+                         "Read a SHA-256-verified review offline with "
+                         "`incident-to-promtool export-candidate passing-rules.zip --candidate NAME --explain`.")
           else:
               message = "No candidate passed all gates. The verified `passing-rules.zip` contains no rule sets."
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:

@@ -17,7 +17,8 @@ REPORTS = ("review.md", "review.json", "review.xml")
 PASSING_RULES = "passing-rules.zip"
 
 
-def run_sweep_demo(workspace, promtool, destination, firing_durations, retention_durations, *, save_passing=False):
+def run_sweep_demo(workspace, promtool, destination, firing_durations, retention_durations, *,
+                   save_passing=False, include_evidence=False):
     traces = (*QUEUE_TRACES, SPIKE_TRACE) if firing_durations else QUEUE_TRACES
     samples = sample_files().joinpath("recovery")
     sources = ["baseline.rules.yml", "sweep.policy.json"]
@@ -39,6 +40,8 @@ def run_sweep_demo(workspace, promtool, destination, firing_durations, retention
     if save_passing:
         outputs.append(PASSING_RULES)
         export_options.extend(("--export-passing", PASSING_RULES))
+    if include_evidence:
+        export_options.append("--include-evidence")
     with (workspace / "review.md").open("wb") as markdown:
         comparison = run_demo_cli(workspace, [
             "compare-candidates", *fixtures, "--before", "baseline.rules.yml",
@@ -78,6 +81,9 @@ def run_sweep_demo(workspace, promtool, destination, firing_durations, retention
                   "If one candidate passed, extract it with\n"
                   f"  incident-to-promtool export-candidate {PASSING_RULES} --output-dir selected-rules\n"
                   "If several passed, add --candidate 'exact name from the list'.", file=sys.stderr)
+        if include_evidence:
+            print("Inspect the saved checkpoint and timing results offline with\n"
+                  f"  incident-to-promtool export-candidate {PASSING_RULES} --explain", file=sys.stderr)
     print("\n".join(context) + "\n", flush=True)
     with (workspace / "review.md").open("rb") as markdown:
         shutil.copyfileobj(markdown, sys.stdout.buffer)

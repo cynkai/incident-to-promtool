@@ -74,9 +74,14 @@ def demo_main(argv):
                         help="with --sweep and --output-dir, save passing-rules.zip. From the saved directory, "
                              "run 'incident-to-promtool export-candidate passing-rules.zip' with --list to list "
                              "candidates or --output-dir NEW to extract one. Choose among several with --candidate NAME.")
+    parser.add_argument("--include-evidence", action="store_true",
+                        help="with --save-passing, include the checkpoint and timing results for each passing "
+                             "candidate in the archive so they can be inspected offline with export-candidate --explain")
     parser.add_argument("--promtool", metavar="PATH", default=os.environ.get("PROMTOOL") or "promtool",
                         help="promtool executable or path (default: PROMTOOL or promtool on PATH)")
     args = parser.parse_args(argv)
+    if args.include_evidence and not args.save_passing:
+        parser.error("--include-evidence requires --save-passing")
     if args.save_passing and (not args.sweep or args.output_dir is None):
         parser.error("--save-passing requires --sweep and --output-dir NEW")
     if args.keep_firing_for is not None and not args.sweep:
@@ -103,8 +108,10 @@ def demo_main(argv):
             if args.sweep:
                 from .sweep import run_sweep_demo
 
-                return run_sweep_demo(workspace, promtool, args.output_dir, args.firing_durations,
-                                      args.keep_firing_for, save_passing=args.save_passing)
+                return run_sweep_demo(
+                    workspace, promtool, args.output_dir, args.firing_durations, args.keep_firing_for,
+                    save_passing=args.save_passing, include_evidence=args.include_evidence,
+                )
             if args.recovery or args.flapping:
                 from .recovery import run_queue_demo
 

@@ -1,4 +1,4 @@
-"""List passing candidates or export one candidate's native Prometheus rule files."""
+"""Inspect the evidence and native rule files from a passing candidate."""
 
 import argparse
 import os
@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from candidate_archive import open_passing_rules
+from candidate_archive import open_candidate_archive
 from incident_to_promtool_demo.export_example import export_example
 
 
@@ -16,11 +16,14 @@ def print_checkpoint_gate(gate):
 
 
 def list_candidates(archive):
-    with open_passing_rules(archive) as (manifest, _):
-        candidates = manifest["candidates"]
+    with open_candidate_archive(archive) as source:
+        manifest = source.manifest
+    candidates = manifest["candidates"]
     print_checkpoint_gate(manifest["gate"])
     if sweep := manifest.get("sweep"):
         print(f"Tested {', '.join(sweep['fields'])} for alert {sweep['alertname']!r}.")
+    if manifest["schema_version"] == 2:
+        print("Use --explain to read the recorded Markdown or JSON evidence for a passing candidate.")
     if not candidates:
         print("No passing candidates in this archive.")
         return
@@ -44,44 +47,76 @@ def select_candidate(candidates, name):
     raise ValueError(f"no passing candidate named {name!r}. Use --list to see the recorded names.")
 
 
-def export_candidate(archive, name, destination):
+def explain_candidate(archive, name, report_format):
+    with open_candidate_archive(archive) as source:
+        source.require_evidence()
+        candidate = select_candidate(source.manifest["candidates"], name)
+        # Exhaust the rule reader so every selected rule hash is verified before publishing its report.
+        for _ in source.read_rules(candidate):
+            pass
+        document = source.read_evidence(candidate, report_format)
+    sys.stdout.buffer.write(document)
+
+
+def export_candidate(archive, name, destination, *, include_evidence=False):
     if os.path.lexists(destination):
         raise FileExistsError(f"output path already exists: {str(destination)!r}")
     with TemporaryDirectory(prefix="incident-passing-rules-") as directory:
         staged = Path(directory)
         filenames = []
-        with open_passing_rules(archive) as (manifest, read_rules):
+        with open_candidate_archive(archive) as source:
+            manifest = source.manifest
+            if include_evidence:
+                source.require_evidence()
             candidate = select_candidate(manifest["candidates"], name)
-            for number, contents in enumerate(read_rules(candidate), start=1):
+            for number, contents in enumerate(source.read_rules(candidate), start=1):
                 filename = f"rules-{number}.yml"
                 (staged / filename).write_bytes(contents)
                 filenames.append(filename)
+            count = len(filenames)
+            if include_evidence:
+                for report_format, filename in (("markdown", "review.md"), ("json", "review.json")):
+                    (staged / filename).write_bytes(source.read_evidence(candidate, report_format))
+                    filenames.append(filename)
         export_example(staged, destination, filenames)
-    count = len(filenames)
-    print(f"Exported {count} rule file{'s' if count != 1 else ''} for {candidate['name']!r} to {str(destination)!r}.")
+    evidence = " with review.md and review.json" if include_evidence else ""
+    print(f"Exported {count} rule file{'s' if count != 1 else ''}{evidence} "
+          f"for {candidate['name']!r} to {str(destination)!r}.")
     print_checkpoint_gate(manifest["gate"])
 
 
 def export_candidate_main(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} export-candidate",
-        description="List passing candidates or export one tested native rule set in its original file order.",
+        description="List passing candidates, read their recorded evidence, or export a tested native rule set.",
     )
     parser.add_argument("archive", type=Path, metavar="ARCHIVE", help="passing-rules archive from compare-candidates")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true", help="show the recorded checkpoint gate and passing candidates")
+    mode.add_argument("--explain", action="store_true",
+                      help="write the selected candidate's recorded report to stdout")
     mode.add_argument("--output-dir", type=Path, metavar="NEW",
                       help="new directory for rules-1.yml, rules-2.yml, etc.")
     parser.add_argument("--candidate", metavar="NAME",
                         help="exact passing candidate name (optional for a sole candidate)")
+    parser.add_argument("--format", choices=("markdown", "json"),
+                        help="report format for --explain (default: markdown)")
+    parser.add_argument("--include-evidence", action="store_true",
+                        help="also export the recorded review.md and review.json with --output-dir")
     args = parser.parse_args(argv)
     if args.list and args.candidate is not None:
-        parser.error("--candidate requires --output-dir")
+        parser.error("--candidate requires --output-dir or --explain")
+    if args.format is not None and not args.explain:
+        parser.error("--format requires --explain")
+    if args.include_evidence and args.output_dir is None:
+        parser.error("--include-evidence requires --output-dir")
     try:
         if args.list:
             list_candidates(args.archive)
+        elif args.explain:
+            explain_candidate(args.archive, args.candidate, args.format or "markdown")
         else:
-            export_candidate(args.archive, args.candidate, args.output_dir)
+            export_candidate(args.archive, args.candidate, args.output_dir, include_evidence=args.include_evidence)
     except (OSError, ValueError) as exc:
         parser.exit(2, f"error: {exc}\n")
     return 0
