@@ -36,6 +36,31 @@ def manifest_location(row):
     return "<br>".join(labels)
 
 
+def rule_name_counts(inventory):
+    reference = code(inventory["reference"])
+    lines = ["### Rule name counts", ""]
+    if not inventory["changes"]:
+        lines.append(f"Alert and recording rule name counts match the archived {reference} across all rule slots.")
+        return lines
+
+    lines.extend([f"Expected counts come from the archived {reference} across all rule slots.", "",
+                  "| Change | Rule type | Name | Expected | Current |",
+                  "| --- | --- | --- | ---: | ---: |"])
+    for row in inventory["changes"]:
+        expected, current = row["reference_count"], row["current_count"]
+        if current == 0:
+            change = "Missing"
+        elif expected == 0:
+            change = "Extra"
+        elif current < expected:
+            change = "Reduced"
+        else:
+            change = "Increased"
+        kind = "Alert" if row["kind"] == "alert" else "Recording rule"
+        lines.append(f"| {change} | {kind} | {code(row['name'])} | {expected} | {current} |")
+    return lines
+
+
 def render_current_check(report) -> str:
     status = report["status"]
     expected = report["expectation"]
@@ -74,6 +99,10 @@ def render_current_check(report) -> str:
             lines.append("Review the highlighted slots. Use `--diff` with the same `--against` paths "
                          "to see the changes from the local files to the candidate.")
         lines.append("")
+
+    if "rule_names" in report:
+        lines.extend(rule_name_counts(report["rule_names"]))
+        lines.extend(["", "### Rule files by slot", ""])
 
     # Distinct digests stay distinguishable even when their first 12 hex digits coincide.
     digests = sorted({row[field] for row in files for field in DIGEST_FIELDS if row[field] is not None})

@@ -160,6 +160,20 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 For multiple files use a YAML block scalar for `rules`, one path per line. If the archive contains multiple passing candidates, supply `candidate` with the exact name. The step publishes `status`, `passed` and `report-path` on both matches and mismatches. [Action inputs and outputs](check-current/action.yml)
 
+### Find the alert missing from a deployment
+
+The payment example deploys a recording rule, the `PaymentErrorsHigh` alert, and a second recording rule. Removing the middle resource shifts the last file into its place. Add `--compare-rule-names candidate` to see that the alert went from one occurrence to zero while both recording rules are still present. [Example report](demo/kubernetes/missing-alert-name.md)
+
+From the `named-rules/` directory of the Kubernetes demo artifact, run the following command. The name comparison uses PyYAML 6. For native rule files you can install the `review` extra with `python3 -m pip install '.[review]'` from a clone. The `kubernetes` extra also supplies the parser.
+
+```sh
+incident-to-promtool export-candidate passing-rules.zip --check-current \
+  --rule-format kubernetes --against without-payment.yml \
+  --expect candidate --compare-rule-names candidate
+```
+
+In `check-current` on GitHub Actions, set `compare-rule-names: candidate` to include the same table in the job summary. Choose `baseline` to compare names with the pre-change rules. Names are counted across all supplied files and groups, separately for alerting and recording rules. A count of two falling to one is visible even when the name still exists. The exit code continues to follow the exact file check with `--expect`, so changing only a rule expression can produce `drifted` with matching names.
+
 ### Verify a rendered PrometheusRule
 
 In the payment example, reducing `PaymentErrorsHigh`'s `for` from 6m to 2m makes it fire at 5m30s, within the 7m deadline. A reviewer can check that a later Helm or Kustomize render still contains the tested rule. Run the example from a clone with `promtool` available.
@@ -191,7 +205,7 @@ Use the same archive in CI after rendering the manifests.
     expect: candidate
 ```
 
-The action reuses PyYAML 6 from the runner's Python environment when available. Otherwise Kubernetes mode installs it in a temporary virtual environment. To run the example in your fork, choose `kubernetes` in **Payment replay demo → Run workflow**. The `payment-kubernetes-review` artifact includes three renders of the same deployment.
+For Kubernetes manifests or name comparisons, the action uses PyYAML 6 from the runner's Python environment when available and installs it in a temporary virtual environment when needed. To run the example in your fork, choose `kubernetes` in **Payment replay demo → Run workflow**. The `payment-kubernetes-review` artifact includes three renders of the same deployment.
 
 | Contents of the rendered deployment | Result with `--expect candidate` |
 | --- | --- |
@@ -995,6 +1009,8 @@ python3 incident_to_promtool.py compare demo/generated/kubernetes.test.yml \
 검토를 통과한 후보와 배포용 매니페스트를 대조하려면 `export-candidate passing-rules.zip --check-current --expect candidate --rule-format kubernetes --against rendered.yml`을 실행하세요. 보고서에는 매니페스트 경로, 1부터 시작하는 문서·목록 항목 번호, 리소스에 기재된 네임스페이스와 이름이 표시됩니다. 비교 대상은 재생 때와 같은 방식으로 `spec.groups`에서 생성한 네이티브 YAML입니다. Kustomize는 룰 내부 키 순서를 바꿀 수 있으므로 최초 재생과 배포 검사에 모두 `kustomize build` 결과를 사용하세요. 공개 예제에서는 `metadata.resourceVersion`이 바뀐 재배포가 통과하고 `for: 2m`을 `4m`으로 바꾼 룰은 `drifted`로 판정됩니다. [재현 명령과 Action 설정](#verify-a-rendered-prometheusrule)
 
 배포에서 경보가 빠지고 ConfigMap만 남으면 `--check-current`는 종료 코드 1과 `drifted` 보고서를 반환합니다. `manifests_without_rules`에서 어떤 입력 파일에 룰이 없었는지 확인하고, 같은 입력으로 `--diff`를 실행해 후보의 네이티브 룰을 복원할 수 있습니다. 내용이 완전히 비었거나 YAML이 깨져 있으면 입력 오류인 종료 코드 2를 반환합니다. [삭제된 경보의 보고서](demo/kubernetes/removed-rule.md)
+
+여러 룰 중 어떤 경보가 빠졌는지 확인하려면 `--compare-rule-names candidate`를 추가하세요. 이름별 개수를 모든 파일과 그룹에 걸쳐 합산하므로, 중간 경보가 삭제돼 뒤쪽 룰의 위치가 바뀌어도 남아 있는 룰을 구분할 수 있습니다. JSON의 `rule_names.changes`에는 이름, 종류, 보관된 개수와 현재 개수가 기록됩니다. [결제 경보 하나가 빠진 예제](demo/kubernetes/missing-alert-name.md)
 
 평가는 매니페스트에 선언된 Prometheus 룰을 기준으로 합니다. Operator가 Prometheus에서 무시하는 Thanos Ruler 전용 `partial_response_strategy`는 내보낼 때 제외합니다. Operator admission 단계의 변경과 `enforcedNamespaceLabel` 적용은 범위 밖입니다. [Prometheus Operator API 문서](https://prometheus-operator.dev/docs/api-reference/api/)
 

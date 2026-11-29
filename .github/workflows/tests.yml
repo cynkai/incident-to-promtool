@@ -300,6 +300,33 @@ jobs:
             cmp -- review.json replay.json
           )
 
+          (
+            cd "$smoke/no-checkout/fixed"
+            "$cli" compare-candidates payment.test.yml --before before.rules.yml --candidate fast after.rules.yml \
+              --promtool "$RUNNER_TEMP/promtool" --export-passing reviewed.zip --include-baseline > /dev/null
+            printf 'groups: []\n' > missing-payment.yml
+            check=("$cli" export-candidate reviewed.zip --check-current --against missing-payment.yml
+                   --expect candidate --compare-rule-names candidate --format json)
+            status=0
+            PATH='' "${check[@]}" > names.json 2> no-yaml.txt || status=$?
+            test "$status" -eq 2
+            test ! -s names.json
+            grep -F 'PyYAML' no-yaml.txt
+            "$smoke/venv/bin/python" -m pip install "${wheels[0]}[review]"
+            status=0
+            PATH='' "${check[@]}" > names.json || status=$?
+            test "$status" -eq 1
+            "$smoke/venv/bin/python" - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("names.json").read_bytes())
+          assert report["status"] == "drifted"
+          assert report["rule_names"] == {"reference": "candidate", "changes": [
+              {"kind": "alert", "name": "PaymentErrorsHigh", "reference_count": 1, "current_count": 0},
+          ]}
+          PY
+          )
           "$smoke/venv/bin/python" -m pip install "${wheels[0]}[sweep]"
           (
             cd "$smoke/no-checkout/queue dip"
@@ -556,6 +583,7 @@ jobs:
           rules: demo/kubernetes/after.yml
           rule-format: kubernetes
           expect: candidate
+          compare-rule-names: candidate
 
   composite-action:
     name: Composite Action smoke test
