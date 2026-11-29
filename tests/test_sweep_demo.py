@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 
 CLI = Path(__file__).resolve().parents[1] / "incident_to_promtool.py"
@@ -77,8 +78,58 @@ class SweepDemoTests(unittest.TestCase):
                 self.assertEqual(list(self.caller.iterdir()), [])
                 self.assertEqual(list(self.scratch.iterdir()), [])
 
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required for the firing and retention demo")
+    def test_joint_sweep_identifies_the_false_page_and_replays_after_relocation(self):
+        durations = ("0s", "1m", "2m")
+        options = [f"--{field}={value}" for field in ("for", "keep-firing-for") for value in durations]
+        demo = self.cli("demo", "--sweep", *options, "--output-dir", "exploration")
+        self.assertEqual(demo.returncode, 0, demo.stderr)
+        moved = self.work / "grid after relocation"
+        (self.caller / "exploration").rename(moved)
+        self.assertEqual(len(list(moved.iterdir())), 17)
+        for name in ("spike.incident.json", "spike.matrix.json", "spike.test.yml", "spike.capture.json"):
+            self.assertTrue((moved / name).is_file(), name)
+        self.assertIn(b"stay quiet at 1m, 2m and 3m", demo.stdout)
+        review = json.loads((moved / "review.json").read_bytes())
+        self.assertEqual(review["sweep"]["passing_combinations"], [{"for": "1m", "keep_firing_for": "1m"}])
+        immediate_failures = {"0s": [60_000], "1m": [60_000, 120_000], "2m": [60_000, 120_000, 180_000]}
+        observed = []
+        for row in review["candidates"]:
+            delay, hold = (row["parameter_values"][field] for field in ("for", "keep_firing_for"))
+            observed.append((delay, hold))
+            spike = next(fixture for fixture in row["comparison"]["fixtures"] if fixture["path"] == "spike.test.yml")
+            offsets = [change["offset_ms"] for change in spike["changes"]]
+            self.assertEqual(offsets, immediate_failures[hold] if delay == "0s" else [])
+        self.assertEqual(observed, [(delay, hold) for delay in durations for hold in durations])
+
+        replay = self.cli(
+            "compare-candidates", "queue.test.yml", "recovery.test.yml", "spike.test.yml", "--before", "baseline.rules.yml",
+            "--capture-summary", "capture.json", "--capture-summary", "recovery.capture.json",
+            "--capture-summary", "spike.capture.json", "--timeline-policy", "sweep.policy.json",
+            "--vary-alert", "PaymentQueueBacklog", *options, "--promtool", os.path.abspath(PROMTOOL),
+            "--json-report", "relocated.json", "--junit-report", "relocated.xml", cwd=moved,
+        )
+        self.assertEqual(replay.returncode, 1, replay.stderr)
+        self.assertEqual(replay.stdout, (moved / "review.md").read_bytes())
+        for extension in ("json", "xml"):
+            self.assertEqual((moved / f"review.{extension}").read_bytes(), (moved / f"relocated.{extension}").read_bytes())
+        cases = ElementTree.parse(moved / "review.xml").findall(".//testcase")
+        self.assertEqual((len(cases), sum(c.find("failure") is not None for c in cases)), (99, 22))
+
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required for the firing delay demo")
+    def test_only_firing_delay_keeps_original_retention_and_reports_all_failed_as_explored(self):
+        demo = self.cli("demo", "--sweep", "--for=0s", "--for=1m", "--output-dir", "delays")
+        self.assertEqual(demo.returncode, 0, demo.stderr)
+        report = json.loads((self.caller / "delays" / "review.json").read_bytes())
+        self.assertEqual(report["sweep"]["field"], "for")
+        self.assertEqual(report["sweep"]["passing_values"], [])
+        self.assertEqual([row["name"] for row in report["candidates"]], ["0s", "1m"])
+        for row in report["candidates"]:
+            flapping = row["comparison"]["timeline_policy"]["checks"][0]
+            self.assertEqual(flapping["refire_gate"]["groups"][0]["after_refires"], 1)
+
     def test_sweep_options_are_exclusive_and_fail_without_exporting(self):
-        for arguments in (["--keep-firing-for", "1m"], ["--sweep", "--candidate-for", "2m"],
+        for arguments in (["--for", "1m"], ["--keep-firing-for", "1m"], ["--sweep", "--candidate-for", "2m"],
                           ["--sweep", "--flapping"], ["--sweep", "--recovery"]):
             with self.subTest(arguments=arguments):
                 result = self.cli("demo", *arguments, "--output-dir", "unpublished")

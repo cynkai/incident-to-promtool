@@ -1,5 +1,5 @@
 name: Payment replay demo
-run-name: ${{ inputs.scenario == 'sweep' && format('Payment queue retention sweep ({0})', inputs.keep_firing_for_values) || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario) || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
+run-name: ${{ inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline') || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario) || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
 
 on:
   workflow_dispatch:
@@ -23,8 +23,12 @@ on:
         description: 'Firing scenario only. Also compare the requested hold with the default 2m candidate.'
         type: boolean
         default: false
+      for_values:
+        description: 'Sweep only. Space- or tab-separated for durations. Leave empty to keep the baseline value.'
+        type: string
+        default: ''
       keep_firing_for_values:
-        description: 'Sweep only. Enter keep_firing_for durations on one line, separated by spaces or tabs.'
+        description: 'Sweep only. Space- or tab-separated keep_firing_for durations. Clear to keep the baseline value.'
         type: string
         default: '0s 1m 2m 4m'
 
@@ -134,25 +138,32 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/queue-sweep-venv"
           "$RUNNER_TEMP/queue-sweep-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
 
-      - name: Sweep queue alert retention times
+      - name: Sweep queue alert durations
         if: ${{ inputs.scenario == 'sweep' }}
         env:
+          FOR_VALUES: ${{ inputs.for_values }}
           KEEP_FIRING_FOR_VALUES: ${{ inputs.keep_firing_for_values }}
         shell: bash
         run: |
-          if [[ "$KEEP_FIRING_FOR_VALUES" == *$'\n'* || "$KEEP_FIRING_FOR_VALUES" == *$'\r'* ]]; then
-            echo 'Enter keep_firing_for durations on a single line.' >&2
-            exit 2
-          fi
-          IFS=$' \t' read -r -a values <<< "$KEEP_FIRING_FOR_VALUES"
-          if (( ${#values[@]} == 0 )); then
-            echo 'Enter at least one keep_firing_for duration.' >&2
-            exit 2
-          fi
+          for values in "$FOR_VALUES" "$KEEP_FIRING_FOR_VALUES"; do
+            if [[ "$values" == *$'\n'* || "$values" == *$'\r'* ]]; then
+              echo 'Enter each list of durations on a single line.' >&2
+              exit 2
+            fi
+          done
+          IFS=$' \t' read -r -a pending <<< "$FOR_VALUES"
+          IFS=$' \t' read -r -a retention <<< "$KEEP_FIRING_FOR_VALUES"
           options=()
-          for value in "${values[@]}"; do
+          for value in "${pending[@]}"; do
+            options+=("--for=$value")
+          done
+          for value in "${retention[@]}"; do
             options+=("--keep-firing-for=$value")
           done
+          if (( ${#options[@]} == 0 )); then
+            echo 'Enter at least one for or keep_firing_for duration.' >&2
+            exit 2
+          fi
 
           "$RUNNER_TEMP/queue-sweep-venv/bin/python" incident_to_promtool.py demo --sweep "${options[@]}" \
             --output-dir "$RUNNER_TEMP/queue-replay" --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"

@@ -116,14 +116,9 @@ def print_timing_observations(candidates):
                 ])
 
 
-def print_candidate_report(report):
-    candidates = report["candidates"]
-    baseline = candidates[0]["comparison"]["summary"]["before"]
-    mode = candidates[0]["comparison"]["gate"]["mode"]
-    paths = ", ".join(map(markdown_code, report["baseline_rule_files"]))
-    sweep = report.get("sweep")
-    if sweep:
-        print("## Prometheus alert parameter sweep\n")
+def print_sweep_summary(sweep, candidates):
+    print("## Prometheus alert parameter sweep\n")
+    if "field" in sweep:
         print(f"Tested {markdown_code(sweep['field'])} for alert {markdown_code(sweep['alertname'])}. "
               "Rows follow the supplied value order.\n")
         if sweep["passing_values"]:
@@ -131,13 +126,50 @@ def print_candidate_report(report):
             print(f"**Values that passed every configured gate across all fixtures** {values}.\n")
         else:
             print("**No tested value passed every configured gate across all fixtures.**\n")
+        return
+
+    row_field, column_field = sweep["fields"]
+    print(f"Tested {markdown_code(row_field)} (rows) and {markdown_code(column_field)} (columns) "
+          f"for alert {markdown_code(sweep['alertname'])}. Both axes follow the supplied value order.\n")
+    rows = {}
+    for candidate in candidates:
+        values = candidate["parameter_values"]
+        row = rows.setdefault(values[row_field], {})
+        row[values[column_field]] = "PASS" if candidate["passed"] else "FAIL"
+    # Every row tests the same column values in the requested order.
+    columns = list(next(iter(rows.values())))
+    table_row([f"{markdown_code(row_field)} ↓ / {markdown_code(column_field)} →", *map(markdown_code, columns)])
+    table_row(["---"] * (len(columns) + 1))
+    for label, results in rows.items():
+        table_row([markdown_code(label), *(results[column] for column in columns)])
+    print()
+    if sweep["passing_combinations"]:
+        pairs = (f"{row_field}={pair[row_field]}, {column_field}={pair[column_field]}"
+                 for pair in sweep["passing_combinations"])
+        print("**Combinations that passed every configured gate across all fixtures** "
+              f"{', '.join(map(markdown_code, pairs))}.\n")
+    else:
+        print("**No tested combination passed every configured gate across all fixtures.**\n")
+
+
+def print_candidate_report(report):
+    candidates = report["candidates"]
+    baseline = candidates[0]["comparison"]["summary"]["before"]
+    mode = candidates[0]["comparison"]["gate"]["mode"]
+    paths = ", ".join(map(markdown_code, report["baseline_rule_files"]))
+    sweep = report.get("sweep")
+    if sweep:
+        print_sweep_summary(sweep, candidates)
+        joint = "fields" in sweep
+        overall = "Overall result for all tested combinations" if joint else "Overall result for all tested values"
+        label = "Tested combination" if joint else "Tested value"
     else:
         print("## Prometheus alert rule candidates\n")
+        overall = "Overall result"
+        label = "Candidate"
     print(f"Baseline rules {paths} matched {baseline['matched']}/{baseline['total']} checkpoints.\n")
-    overall = "Overall result for all tested values" if sweep else "Overall result"
     print(f"Checkpoint gate {markdown_code(mode)}. {overall} **{verdict(report['passed'])}**.\n")
-    headers = ["Tested value" if sweep else "Candidate", "Checkpoints matched", "Newly failed", "Fixed",
-               "Checkpoint gate"]
+    headers = [label, "Checkpoints matched", "Newly failed", "Fixed", "Checkpoint gate"]
     has_timing = any(timeline_checks(row["comparison"]) for row in candidates)
     if has_timing:
         headers.append("Timing gate")
@@ -169,7 +201,9 @@ def candidate_junit_report(fixtures, report):
         # The ordinal keeps identities distinct even when names contain path separators or invalid XML characters.
         name = candidate["name"]
         if sweep := report.get("sweep"):
-            name = f"{sweep['alertname']}, {sweep['field']}={name}"
+            if "field" in sweep:
+                name = f"{sweep['field']}={name}"
+            name = f"{sweep['alertname']}, {name}"
         name = XML_INVALID.sub("\ufffd", name)
         prefix = f"Candidate {index} ({name}) / "
         for suite in comparison:

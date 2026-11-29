@@ -2,7 +2,7 @@
 
 Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
 
-See five `keep_firing_for` values tested against two payment queue incidents. Both **1m** and **2m** avoid a second firing during a brief dip. A second incident requires faster recovery, leaving **1m** as the only tested value that passes both replays. In a fork, choose **Run workflow → sweep** to try your own values. [View the completed comparison](https://github.com/cynkai/incident-to-promtool/actions/runs/46283043697) · [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+How long should an alert wait before firing, and how long should it stay active after recovery? Try nine combinations of `for` and `keep_firing_for` against three synthetic payment queue incidents. Only **1m / 1m** ignores the brief spike, still fires by 2m during a backlog, and clears in time without firing twice. [Run the example](#try-your-own-alert-hold-times) · [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 ## Quickstart
 
@@ -51,14 +51,23 @@ To test alert flapping, run `incident-to-promtool demo --flapping`. Of the three
 
 ### Try your own alert hold times
 
-Run the two-incident GitHub example locally with one baseline rule and the durations you want to test. The `sweep` extra supplies the YAML parser.
+Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
 python3 -m pip install 'incident-to-promtool[sweep] @ git+https://github.com/cynkai/incident-to-promtool.git'
-incident-to-promtool demo --sweep --keep-firing-for 1m --keep-firing-for 2m --output-dir queue-review
+incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
+  --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m --output-dir queue-review
 ```
 
-Open `queue-review/review.md` to see why **1m** passed both incidents. For your own fixtures, use `compare-candidates --vary-alert NAME` and repeat `--keep-firing-for DURATION`. The CLI evaluates each variation in memory and lists all values that satisfy your checks. [Replay your own rule](#같은-룰에서-경보-유지-시간-비교)
+| Firing delay (`for`) | Retain for 0s | Retain for 1m | Retain for 2m |
+| --- | --- | --- | --- |
+| 0s | Fires on spike | Fires on spike | Fires on spike |
+| 1m | Refires at 5m | **Pass** | Clears at 5m, due by 4m |
+| 2m | Misses 2m firing deadline | Misses 2m firing deadline | Misses 2m firing deadline |
+
+The table shows one reason each failing pair was rejected. Open `queue-review/review.md` for the checkpoints and observed firing and clearing times.
+
+For your own fixtures, use `compare-candidates --vary-alert NAME` with either option or both. Supplying one option leaves the other setting at its baseline value. To try just the retention values on two incidents, omit `--for` from the demo. [Replay your own rule](#경보-발화와-유지-시간을-함께-비교) · [View a completed retention comparison](https://github.com/cynkai/incident-to-promtool/actions/runs/46283043697)
 
 ### Run the demos from a clone
 
@@ -259,6 +268,22 @@ incident-to-promtool compare-candidates queue.test.yml recovery.test.yml --befor
   --vary-alert PaymentQueueBacklog --keep-firing-for 0s --keep-firing-for 1m \
   --keep-firing-for 2m --keep-firing-for 4m
 ```
+
+#### 경보 발화와 유지 시간을 함께 비교
+
+`for`는 조건이 참인 채로 얼마 동안 지속되어야 발화하는지 정합니다. `keep_firing_for`는 조건이 거짓이 된 뒤에도 경보를 얼마나 유지할지 정합니다. 두 설정을 함께 검사하려면 각각의 후보 값을 반복해서 지정하세요. 위 Quickstart를 실행한 위치에서 다음 명령으로 저장한 입력을 다시 검사할 수 있습니다.
+
+```sh
+cd queue-review
+incident-to-promtool compare-candidates queue.test.yml recovery.test.yml spike.test.yml \
+  --capture-summary capture.json --capture-summary recovery.capture.json --capture-summary spike.capture.json \
+  --before baseline.rules.yml --vary-alert PaymentQueueBacklog --timeline-policy sweep.policy.json \
+  --for 0s --for 1m --for 2m --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m
+```
+
+이 예제는 큐가 잠깐 줄었다 다시 차는 장애, 정상화 뒤 큐가 낮게 유지되는 장애, 평가 한 번 만에 사라지는 급증을 재생합니다. 기준 룰을 한 번 실행한 뒤 후보 9개를 검사합니다. **`for: 1m`, `keep_firing_for: 1m`** 조합만 세 기록의 조건을 모두 충족합니다. Markdown 첫 표에서 통과한 조합을 찾고, 아래 표에서 실패한 체크포인트와 실제 발화·해제 시간을 확인할 수 있습니다.
+
+두 옵션을 함께 쓰면 JSON의 `sweep.passing_combinations`에 통과한 값 쌍이 들어갑니다. 한 옵션만 쓰면 `sweep.passing_values`에 그 필드의 통과 값이 들어갑니다. GitHub의 **Payment replay demo → Run workflow → sweep**에서 같은 세 장애를 실행하려면 `for_values`와 `keep_firing_for_values`에 각각 `0s 1m 2m`를 입력하세요.
 
 ### 알람 발화 타임라인
 

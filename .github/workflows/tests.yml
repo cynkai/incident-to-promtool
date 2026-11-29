@@ -279,6 +279,8 @@ jobs:
               --json-report sweep.json --junit-report sweep.xml > sweep.md || status=$?
             test "$status" -eq 1
             "$cli" demo --sweep --promtool "$RUNNER_TEMP/promtool" --output-dir two-incidents > public-demo.md
+            "$cli" demo --sweep --for 0s --for 1m --keep-firing-for 0s --keep-firing-for 1m \
+              --promtool "$RUNNER_TEMP/promtool" --output-dir three-incidents > grid-demo.md
             "$smoke/venv/bin/python" -I - <<'PY'
           import json
           from pathlib import Path
@@ -293,6 +295,10 @@ jobs:
           public = json.loads(Path("two-incidents/review.json").read_bytes())
           assert public["sweep"]["passing_values"] == ["1m"]
           assert len(public["candidates"][0]["comparison"]["fixtures"]) == 2
+          grid = json.loads(Path("three-incidents/review.json").read_bytes())
+          assert grid["sweep"]["passing_combinations"] == [{"for": "1m", "keep_firing_for": "1m"}]
+          assert len(grid["candidates"]) == 4
+          assert all(len(row["comparison"]["fixtures"]) == 3 for row in grid["candidates"])
           PY
           )
           "$smoke/venv/bin/python" -m pip install "${wheels[0]}[kubernetes]"

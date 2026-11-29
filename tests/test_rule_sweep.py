@@ -7,8 +7,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from rule_sweep import expand_keep_firing_for, keep_firing_for_ms
+from rule_sweep import expand_keep_firing_for, keep_firing_for_ms, prepare_timing_sweep
 
 
 HAS_YAML = importlib.util.find_spec("yaml") is not None
@@ -66,6 +67,44 @@ SCALARS = b"""groups:
 
 @unittest.skipUnless(HAS_YAML, "PyYAML is required for rule sweeps")
 class RuleSweepTests(unittest.TestCase):
+    def test_prepare_validates_both_axes_and_all_rule_files_without_dumping_yaml(self):
+        import yaml
+
+        with patch.object(yaml, "dump", wraps=yaml.dump) as dump:
+            prepare_timing_sweep([DEPENDENCIES, ALERTS], TARGET, ["10s"], ["20s"])
+            for documents, pending, keep, message in (
+                ([ALERTS], ["1m", "60s"], ["20s"], "duplicate for duration"),
+                ([ALERTS], ["10s"], ["1m", "60s"], "duplicate keep_firing_for duration"),
+                ([ALERTS, b"groups: ["], ["10s"], ["20s"], "could not read native Prometheus YAML"),
+                ([ALERTS, ALERTS], ["10s"], ["20s"], "matches more than one rule"),
+                ([DEPENDENCIES], ["10s"], ["20s"], "was not found"),
+            ):
+                with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                    prepare_timing_sweep(documents, TARGET, pending, keep)
+            dump.assert_not_called()
+
+    def test_two_axes_dump_one_candidate_per_request_and_detach_both_inherited_fields(self):
+        import yaml
+
+        alerts = ALERTS.replace(
+            b"    keep_firing_for: &original_hold", b"    for: 10s\n    keep_firing_for: &original_hold",
+        )
+        original = yaml.safe_load(alerts)
+        with patch.object(yaml, "dump", wraps=yaml.dump) as dump:
+            variants = iter(prepare_timing_sweep([DEPENDENCIES, alerts], TARGET, ["0", "30s"], ["5s", "15s"]))
+            pairs = [("0", "5s"), ("0", "15s"), ("30s", "5s"), ("30s", "15s")]
+            for count, (pending, hold) in enumerate(pairs, 1):
+                params, (dependency, candidate) = next(variants)
+                self.assertEqual(dump.call_count, count)
+                self.assertEqual(params, {"for": pending, "keep_firing_for": hold})
+                self.assertEqual(dependency, DEPENDENCIES)
+                expected = copy.deepcopy(original)
+                expected["groups"][0]["rules"][1].update(params)
+                self.assertEqual(yaml.safe_load(candidate), expected)
+            with self.assertRaises(StopIteration):
+                next(variants)
+            self.assertEqual(dump.call_count, len(pairs))
+
     def test_exact_alert_replacement_detaches_merges_and_leaves_other_files_untouched(self):
         import yaml
 

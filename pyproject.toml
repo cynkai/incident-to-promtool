@@ -35,4 +35,5 @@ include-package-data = false
 "incident_to_promtool_demo.samples.recovery" = [
     "incident.json", "incident.matrix.json", "baseline.rules.yml", "keep-firing.rules.yml",
     "flapping.incident.json", "flapping.matrix.json", "long-hold.rules.yml", "sweep.policy.json",
+    "spike.incident.json", "spike.matrix.json",
 ]

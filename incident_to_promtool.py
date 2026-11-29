@@ -3571,14 +3571,14 @@ def main():
     if sys.argv[1:2] == ["export-rules"]:
         return export_rules_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
-        description=__doc__, epilog="Try demo --help for the payment error, queue recovery and retention sweep examples. "
+        description=__doc__, epilog="Try demo --help to replay a payment incident or test alert timing settings. "
         "See bundle --help for portable captures, verify-bundle --help for archive checks, "
         "verify-inputs --help to check local replay inputs, pack-inputs --help to archive them, "
         "plan-capture --help for metric selectors, "
         "snapshot --help for sample capture, "
         "inspect --help for sample coverage, timeline --help for firing times, "
         "compare --help and compare-bundle --help for rule comparisons, compare-candidates --help for multiple rulesets "
-        "or keep_firing_for values, and export-rules --help for Kubernetes manifests."
+        "or combinations of for and keep_firing_for, and export-rules --help for Kubernetes manifests."
     )
     parser.add_argument("config", type=Path, help="incident window and expected alert states (JSON)")
     add_capture_source_options(parser)

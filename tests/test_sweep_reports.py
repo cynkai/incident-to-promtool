@@ -14,20 +14,22 @@ VALUES = ("2m", "500ms", "1m")
 
 
 class SweepReportTests(unittest.TestCase):
-    def render(self, passing_values):
+    def render(self, passing_values, field="keep_firing_for"):
+        sweep = {"alertname": ALERT, "field": field, "passing_values": passing_values}
+        candidates = [{"name": value, "parameter_value_ms": duration_ms(value), "passed": value in passing_values}
+                      for value in VALUES]
+        return self.render_report(sweep, candidates)
+
+    def render_report(self, sweep, candidates):
         fixture = SimpleNamespace(path="incident.yml", checkpoints=1, checkpoint_keys=({(ALERT, 0)},),
                                   sha256=None, capture_summary=None)
-        candidates = []
-        for value in VALUES:
-            passed = value in passing_values
-            failures = {} if passed else {(1, ALERT, 0): "mismatch"}
-            comparison = build_comparison_report([fixture], [{}], [failures], None, "strict", None)
-            candidates.append({"name": value, "parameter_value_ms": duration_ms(value), "rule_files": ["queue.yml"],
-                               "passed": passed, "comparison": comparison})
+        for candidate in candidates:
+            candidate["rule_files"] = ["queue.yml"]
+            failures = {} if candidate["passed"] else {(1, ALERT, 0): "mismatch"}
+            candidate["comparison"] = build_comparison_report([fixture], [{}], [failures], None, "strict", None)
         report = {
             "schema_version": 1, "baseline_rule_files": ["queue.yml"], "passed": all(c["passed"] for c in candidates),
-            "sweep": {"alertname": ALERT, "field": "keep_firing_for", "passing_values": passing_values},
-            "candidates": candidates,
+            "sweep": sweep, "candidates": candidates,
         }
         output = StringIO()
         with redirect_stdout(output):
@@ -52,3 +54,50 @@ class SweepReportTests(unittest.TestCase):
         markdown, junit = self.render([])
         self.assertIn("No tested value passed every configured gate across all fixtures.", markdown)
         self.assertEqual(junit.get("failures"), str(len(VALUES)))
+
+    def test_for_only_uses_the_single_value_report(self):
+        markdown, junit = self.render(["2m"], field="for")
+        self.assertIn("Tested <code>for</code> for alert", markdown)
+        self.assertIn("| Tested value |", markdown)
+        self.assertNotIn("keep_firing_for", unescape(markdown))
+        self.assertIn(f"{ALERT}, for=2m", junit.find("testsuite/testcase").get("classname"))
+
+    def test_grid_preserves_axis_order_and_identifies_each_pair(self):
+        pairs = [("1m", "30s"), ("1m", "0s"), ("0s", "30s"), ("0s", "0s")]
+        for winners, cells in (
+            ([], ("FAIL | FAIL", "FAIL | FAIL")),
+            ([pairs[2]], ("FAIL | FAIL", "PASS | FAIL")),
+            ([pairs[0], pairs[3]], ("PASS | FAIL", "FAIL | PASS")),
+            (pairs, ("PASS | PASS", "PASS | PASS")),
+        ):
+            with self.subTest(winners=winners):
+                sweep = {"alertname": ALERT, "fields": ["for", "keep_firing_for"], "passing_combinations": []}
+                candidates = []
+                for hold, retain in pairs:
+                    values = {"for": hold, "keep_firing_for": retain}
+                    passed = (hold, retain) in winners
+                    if passed:
+                        sweep["passing_combinations"].append(values)
+                    candidates.append({
+                        "name": f"for={hold}, keep_firing_for={retain}", "passed": passed, "parameter_values": values,
+                        "parameter_values_ms": {field: duration_ms(value) for field, value in values.items()},
+                    })
+                raw, junit = self.render_report(sweep, candidates)
+                markdown = unescape(raw)
+                self.assertNotIn(ALERT, raw)
+                axes = "<code>for</code> ↓ / <code>keep_firing_for</code> →"
+                self.assertIn(f"| {axes} | <code>30s</code> | <code>0s</code> |", markdown)
+                self.assertIn(f"| <code>1m</code> | {cells[0]} |\n| <code>0s</code> | {cells[1]} |", markdown)
+                if winners:
+                    labels = ", ".join(
+                        f"<code>for={hold}, keep_firing_for={retain}</code>" for hold, retain in winners
+                    )
+                    self.assertIn(f"across all fixtures** {labels}.", markdown)
+                else:
+                    self.assertIn("No tested combination passed every configured gate across all fixtures.", markdown)
+                self.assertIn("| Tested combination | Checkpoints matched |", markdown)
+                self.assertEqual(junit.get("failures"), str(len(pairs) - len(winners)))
+                for suite, (hold, retain) in zip(junit.findall("testsuite"), pairs, strict=True):
+                    key = f"{ALERT}, for={hold}, keep_firing_for={retain}"
+                    self.assertIn(key, suite.get("name"))
+                    self.assertIn(key, suite.find("testcase").get("classname"))

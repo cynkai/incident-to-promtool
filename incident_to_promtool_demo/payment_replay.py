@@ -51,7 +51,7 @@ def run_payment_replay(workspace, hold, promtool):
 def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
-        description="Replay a payment alert or explore queue recovery, refiring and keep_firing_for durations.",
+        description="Replay a payment alert or compare how long a queue alert waits before firing and clearing.",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--candidate-for", metavar="DURATION",
@@ -61,16 +61,22 @@ def demo_main(argv):
     mode.add_argument("--flapping", action="store_true",
                       help="compare three alert retention choices across a brief queue dip and the final drain")
     mode.add_argument("--sweep", action="store_true",
-                      help="test keep_firing_for durations against both payment queue incidents (requires the sweep extra). "
-                           "The demo succeeds when all values have been evaluated.")
+                      help="test alert durations against payment queue incidents (requires the sweep extra). "
+                           "The demo succeeds when all settings have been evaluated.")
+    parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
+                        help="test this firing delay with --sweep and include a short queue spike; "
+                             "repeat for more delays or combine with --keep-firing-for to test every pair")
     parser.add_argument("--keep-firing-for", metavar="DURATION", action="append",
-                        help="duration to test with --sweep (repeat for each value, default: 0s, 1m, 2m, 4m)")
+                        help="retention duration to test with --sweep (repeat for more values). "
+                             "With neither duration option, test 0s, 1m, 2m and 4m.")
     parser.add_argument("--output-dir", type=Path, metavar="NEW", help="save the replay inputs and reports in a new directory")
     parser.add_argument("--promtool", metavar="PATH", default=os.environ.get("PROMTOOL") or "promtool",
                         help="promtool executable or path (default: PROMTOOL or promtool on PATH)")
     args = parser.parse_args(argv)
     if args.keep_firing_for is not None and not args.sweep:
         parser.error("--keep-firing-for requires --sweep")
+    if args.firing_durations is not None and not args.sweep:
+        parser.error("--for requires --sweep")
     candidate_for = args.candidate_for if args.candidate_for is not None else "2m"
     try:
         hold_ms = cli.duration_ms(candidate_for)
@@ -91,7 +97,7 @@ def demo_main(argv):
             if args.sweep:
                 from .sweep import run_sweep_demo
 
-                return run_sweep_demo(workspace, promtool, args.output_dir, args.keep_firing_for)
+                return run_sweep_demo(workspace, promtool, args.output_dir, args.firing_durations, args.keep_firing_for)
             if args.recovery or args.flapping:
                 from .recovery import run_queue_demo
 

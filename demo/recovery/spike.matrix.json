@@ -1,0 +1,17 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "matrix",
+    "result": [
+      {
+        "metric": {"__name__": "worker_queue_depth", "queue": "payments"},
+        "values": [
+          [1735689600, "0"],
+          [1735689660, "125"],
+          [1735689720, "20"],
+          [1735689780, "0"]
+        ]
+      }
+    ]
+  }
+}
