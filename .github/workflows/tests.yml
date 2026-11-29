@@ -173,20 +173,45 @@ jobs:
             status=0
             "$cli" demo --candidate-for 6m --promtool "$RUNNER_TEMP/promtool" --output-dir delayed > /dev/null || status=$?
             test "$status" -eq 1
+            (
+              cd fixed
+              status=0
+              "$cli" compare-candidates payment.test.yml --before before.rules.yml \
+                --candidate fast after.rules.yml --candidate slow ../delayed/after.rules.yml \
+                --capture-summary capture.json --timeline-alertname PaymentErrorsHigh --timeline-end 10m \
+                --timeline-fire-by 7m --promtool "$RUNNER_TEMP/promtool" \
+                --json-report ../candidates.json --junit-report ../candidates.xml > /dev/null || status=$?
+              test "$status" -eq 1
+            )
 
             "$smoke/venv/bin/python" -I - "$checkout" <<'PY'
           import json
           import os
           from pathlib import Path
           import sys
+          from xml.etree import ElementTree
 
-          for case, matched, fired_at in (("fixed", 2, 330_000), ("delayed", 1, 570_000)):
+          matrix = json.loads(Path("candidates.json").read_bytes())
+          assert matrix["passed"] is False
+          assert matrix["baseline_rule_files"] == ["before.rules.yml"]
+          assert [(row["name"], row["rule_files"]) for row in matrix["candidates"]] == [
+              ("fast", ["after.rules.yml"]), ("slow", ["../delayed/after.rules.yml"]),
+          ]
+          cases = ElementTree.parse("candidates.xml").findall("./testsuite/testcase")
+          expected = [("fixed", 2, 330_000, []), ("delayed", 1, 570_000, ["fire-by", "still_failing"])]
+          for row, (case, matched, fired_at, failures) in zip(matrix["candidates"], expected, strict=True):
               saved = Path(case)
               report = json.loads((saved / "review.json").read_bytes())
               assert report["summary"]["after"] == {"matched": matched, "total": 2}
               group, = report["timeline"]["groups"]
               assert group["after"]["first_firing_offset_ms"] == fired_at
               assert all(os.fsencode(sys.argv[1]) not in file.read_bytes() for file in saved.iterdir())
+              assert row["passed"] is (not failures)
+              assert row["comparison"]["summary"] == report["summary"]
+              assert row["comparison"]["timeline"]["groups"] == [group]
+              attributed = [item for item in cases if row["name"] in item.get("classname", "")]
+              assert len(attributed) == 3
+              assert sorted(node.get("type") for item in attributed for node in item.findall("failure")) == failures
           PY
 
             cp -R delayed "$smoke/copied case"

@@ -31,16 +31,19 @@ incident-to-promtool demo --candidate-for 3m30s --output-dir on-time
 incident-to-promtool demo --candidate-for 3m31s --output-dir late
 ```
 
-Both runs save the fixture, rules, capture summary, and Markdown, JSON, and JUnit reports. Use a new output directory for each run. To use a particular binary, add `--promtool /path/to/promtool`. To try your own rule, edit `late/after.rules.yml` and run the same checks from that directory.
+Both runs save the fixture, rules, capture summary, and Markdown, JSON, and JUnit reports. Use a new output directory for each run. To use a particular binary, add `--promtool /path/to/promtool`. Compare both candidates on the same capture by running this from the directory containing `on-time/` and `late/`.
 
 ```sh
-cd late
-incident-to-promtool compare payment.test.yml --capture-summary capture.json \
-  --before before.rules.yml --after after.rules.yml \
+cd on-time
+incident-to-promtool compare-candidates payment.test.yml --capture-summary capture.json \
+  --before before.rules.yml \
+  --candidate on-time after.rules.yml --candidate late ../late/after.rules.yml \
   --timeline-alertname PaymentErrorsHigh --timeline-end 10m --timeline-fire-by 7m
 ```
 
-To try a hold time in a fork, open **Actions → Payment replay demo → Run workflow** and set `candidate_for`. Open the job summary to see when the alert fired. For a completed comparison, download the `payment-replay` artifact from the run to get the inputs, rules, and reports.
+The command runs the baseline once, reports both candidates, and exits **1** because `late` misses the deadline. Use your own fixtures and rule files in the same command. [Compare multiple rule sets](#한-장애에서-여러-후보-룰-비교)
+
+To try a hold time in a fork, open **Actions → Payment replay demo → Run workflow** and set `candidate_for`. Select `compare_with_default` to see it beside the default 2m rule in the job summary. The `payment-replay` artifact contains the incident and single-candidate report. The optional `payment-candidates` artifact contains the reference rule and side-by-side results.
 
 ### Run the demos from a clone
 
@@ -179,6 +182,29 @@ python3 incident_to_promtool.py compare demo/generated/after.test.yml \
 리포트에는 게이트 결과와 새로 실패한 검사(`Newly failed`), 다시 통과한 검사(`Fixed`), 여전히 실패하는 검사(`Still failing`)가 표시됩니다. `regressions`에서 게이트를 통과해도 기존 실패는 리포트에 남습니다. 종료 코드는 게이트 통과 `0`, 게이트 실패 `1`, 입력 또는 `promtool` 실행 오류 `2`입니다. 실행 오류는 두 모드 모두 로그에 표시됩니다.
 
 캡처 요약을 보관했다면 `--capture-summary PATH`로 비교에 사용할 테스트 파일이 생성 당시와 같은지 검증할 수 있습니다. 이 옵션을 쓸 때는 위치 인자로 지정한 테스트 파일마다 하나씩, 같은 순서로 요약을 지정합니다. v1 요약의 `fixture_sha256`을 테스트 파일 바이트의 SHA-256과 대조합니다. 요약이 유효하지 않거나 해시가 다르면 `promtool` 실행 전에 종료 코드 `2`를 반환합니다. [캡처 요약 JSON](#캡처-요약-json)
+
+### 한 장애에서 여러 후보 룰 비교
+
+`compare-candidates`는 하나 이상의 장애 fixture에 기준 룰을 한 번 실행하고, 같은 체크포인트와 타이밍 조건으로 후보를 차례로 검사합니다. 예를 들어 결제 예제에서 만든 `payment-on-time/`과 `payment-late/`가 나란히 있다면 다음처럼 실행합니다.
+
+```sh
+cd payment-on-time
+incident-to-promtool compare-candidates payment.test.yml --capture-summary capture.json \
+  --before before.rules.yml \
+  --candidate on-time after.rules.yml --candidate late ../payment-late/after.rules.yml \
+  --timeline-alertname PaymentErrorsHigh --timeline-end 10m --timeline-fire-by 7m \
+  --json-report candidates.json --junit-report candidates.xml
+```
+
+재생 시작 후 `on-time`은 7분에 발화해 체크포인트 2개를 모두 충족합니다. `late`는 7분 30초에 발화해 1개만 충족합니다. JSON의 `candidates[].comparison`에는 각 후보의 일반 `compare` 보고서가 들어가고, JUnit에는 어느 후보의 검사가 실패했는지 표시됩니다.
+
+자기 룰을 비교할 때는 `--candidate 이름 파일`을 후보마다 지정합니다. 예를 들어 한 후보가 recording rule과 alert rule을 함께 사용한다면 `--candidate tuned recording.yml --candidate tuned alert.yml`로 두 파일을 묶습니다. 기준 룰도 파일이 여러 개면 `--before`를 반복합니다. Kubernetes `PrometheusRule`에는 `--rule-format kubernetes`를 사용합니다. 여러 fixture의 발화 조건은 `--timeline-policy`로 지정할 수 있습니다.
+
+CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명령에 `--fixture-inputs-archive working-inputs.zip --fixture-inputs-manifest review.json`을 추가합니다. fixture·캡처 요약·타이밍 정책 인자는 CI에 기록된 경로와 순서로 지정합니다. CLI는 ZIP에서 입력을 읽고 해시를 검증하므로, 원래 작업 디렉터리를 복원하지 않고도 새 후보 룰을 검사할 수 있습니다. [CI 입력 보관 방법](#ci에서-생성한-입력까지-보관하기)
+
+작업 트리에서 `--fixture-inputs-sha256 record --json-report candidates.json`으로 비교했다면 `pack-inputs candidates.json --output working-inputs.zip`으로 그 입력을 보관할 수 있습니다.
+
+기본값 `--gate strict`에서는 모든 후보가 체크포인트와 지정한 타이밍 조건을 충족하면 `0`입니다. 한 후보가 조건을 어겨도 나머지 후보를 평가하고 전체 결과와 종료 코드 `1`을 반환합니다. `--gate regressions`에서는 체크포인트 중 새로 실패한 항목을 판정에 사용합니다. 잘못된 입력이나 룰 실행 오류는 `2`로 종료합니다.
 
 ### 알람 발화 타임라인
 

@@ -1815,7 +1815,7 @@ def print_bundle_coverage_policy(report):
         print(f"| {markdown_code(check['path'])} | {gap} | {names} | {missing} | {result} |")
 
 
-def build_junit_report(fixtures, report):
+def comparison_junit_suites(fixtures, report):
     zero_counts = {"errors": "0", "skipped": "0"}
     timelines = report.get("timeline_policy", {}).get("checks", ())
     if "timeline" in report:
@@ -1870,8 +1870,16 @@ def build_junit_report(fixtures, report):
     if coverage_checks:
         failures += add_coverage_junit_suite(root, coverage_checks, coverage_test_count, zero_counts)
     root.set("failures", str(failures))
+    return root
+
+
+def serialize_junit(root):
     ElementTree.indent(root)
     return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+
+
+def build_junit_report(fixtures, report):
+    return serialize_junit(comparison_junit_suites(fixtures, report))
 
 
 def build_verification_junit_report(report):
@@ -1899,8 +1907,7 @@ def build_verification_junit_report(report):
     if coverage_checks:
         failures = add_coverage_junit_suite(root, coverage_checks, coverage_test_count, {"errors": "0", "skipped": "0"})
     root.set("failures", str(failures))
-    ElementTree.indent(root)
-    return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+    return serialize_junit(root)
 
 
 def coverage_junit_test_count(checks):
@@ -2000,24 +2007,21 @@ def write_reports(report, json_report, junit_report, junit_document):
             raise
 
 
-def compare(
-    fixtures, baseline_rule_sets, after, executable, revisions, gate, json_report, fixture_commit,
-    *, bundles=(), junit_report=None, rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
+def comparison_replay_inputs(fixtures, baseline_rule_sets, timelines):
+    if not timelines:
+        return fixtures, baseline_rule_sets
+    # Stage timing probes beside the checkpoint fixtures using the same rule bytes.
+    return (
+        [*fixtures, *(timeline.probes for _, timeline in timelines)],
+        [*baseline_rule_sets, *(baseline_rule_sets[index] for index, _ in timelines)],
+    )
+
+
+def evaluated_comparison_report(
+    fixtures, before_failures, after_failures, revisions, gate, fixture_commit,
+    *, bundles=(), rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
     bundle_coverage=None, fixture_inputs=None,
 ):
-    validate_report_paths(json_report, junit_report)
-    promtool = require_promtool(executable)
-
-    replay_fixtures = fixtures
-    if timelines:
-        # Stage timing probes beside the checkpoint fixtures using the same rule bytes.
-        replay_fixtures = [*fixtures, *(timeline.probes for _, timeline in timelines)]
-        baseline_rule_sets = [*baseline_rule_sets, *(baseline_rule_sets[index] for index, _ in timelines)]
-    with TemporaryDirectory() as temporary:
-        path = Path(temporary)
-        before_failures = test_rule_version(promtool, replay_fixtures, baseline_rule_sets, path / "before")
-        after_failures = test_rule_version(promtool, replay_fixtures, [after] * len(replay_fixtures), path / "after")
-
     fixture_count = len(fixtures)
     timing_reports = []
     for (index, timeline), before_probes, after_probes in zip(
@@ -2029,7 +2033,6 @@ def compare(
             bundle=bundles[index] if bundles else None,
         )
         timing_reports.append(timing_report)
-    timing_passed = all(timeline_passed(timing_report) for timing_report in timing_reports)
     report = build_comparison_report(
         fixtures, before_failures[:fixture_count], after_failures[:fixture_count], revisions, gate, fixture_commit,
     )
@@ -2045,22 +2048,50 @@ def compare(
     if show_rule_paths and rule_paths is not None:
         report["rule_files"] = rule_paths
     if timeline_policy is not None:
+        timing_passed = all(timeline_passed(timing_report) for timing_report in timing_reports)
         report["timeline_policy"] = {**timeline_policy, "passed": timing_passed, "checks": timing_reports}
     elif timing_reports:
         report["timeline"] = timing_reports[0]
+    return report
+
+
+def comparison_passed(report):
+    return (
+        report["gate"]["passed"]
+        and ("timeline" not in report or timeline_passed(report["timeline"]))
+        and all(report[key]["passed"] for key in ("timeline_policy", "bundle_coverage") if key in report)
+    )
+
+
+def compare(
+    fixtures, baseline_rule_sets, after, executable, revisions, gate, json_report, fixture_commit,
+    *, bundles=(), junit_report=None, rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
+    bundle_coverage=None, fixture_inputs=None,
+):
+    validate_report_paths(json_report, junit_report)
+    promtool = require_promtool(executable)
+    replay_fixtures, replay_baselines = comparison_replay_inputs(fixtures, baseline_rule_sets, timelines)
+    with TemporaryDirectory() as temporary:
+        path = Path(temporary)
+        before_failures = test_rule_version(promtool, replay_fixtures, replay_baselines, path / "before")
+        after_failures = test_rule_version(promtool, replay_fixtures, [after] * len(replay_fixtures), path / "after")
+    report = evaluated_comparison_report(
+        fixtures, before_failures, after_failures, revisions, gate, fixture_commit, bundles=bundles,
+        rule_paths=rule_paths, show_rule_paths=show_rule_paths, timelines=timelines, timeline_policy=timeline_policy,
+        bundle_coverage=bundle_coverage, fixture_inputs=fixture_inputs,
+    )
     if json_report is not None or junit_report is not None:
         junit_document = build_junit_report(fixtures, report) if junit_report is not None else None
         write_reports(report, json_report, junit_report, junit_document)
     print_markdown_report(report)
-    if bundle_coverage is not None:
-        print_bundle_coverage_report(bundle_coverage)
-    if timeline_policy is not None:
+    if "bundle_coverage" in report:
+        print_bundle_coverage_report(report["bundle_coverage"])
+    if "timeline_policy" in report:
         print_timeline_policy(report["timeline_policy"])
-    elif timing_reports:
+    elif "timeline" in report:
         print()
-        print_timeline_report(timing_reports[0])
-    bundle_coverage_passed = bundle_coverage is None or bundle_coverage["passed"]
-    return int(not (report["gate"]["passed"] and timing_passed and bundle_coverage_passed))
+        print_timeline_report(report["timeline"])
+    return int(not comparison_passed(report))
 
 
 def add_report_paths(parser):
@@ -2705,13 +2736,7 @@ def comparison_input_archive(args):
     return open_input_archive(args.fixture_inputs_archive, layout)
 
 
-def compare_main(argv):
-    parser = argparse.ArgumentParser(
-        prog=f"{Path(sys.argv[0]).name} compare",
-        description="Compare two rulesets against identical captured samples and alert expectations.",
-    )
-    parser.add_argument("fixtures", metavar="fixture", type=Path, nargs="+", help="test fixtures generated by this CLI")
-    add_rule_comparison_options(parser)
+def add_working_input_options(parser):
     parser.add_argument(
         "--fixture-inputs-sha256", metavar="record|HEX",
         help="record or verify the SHA-256 of working fixtures, capture summaries and timeline policy in input order",
@@ -2728,67 +2753,94 @@ def compare_main(argv):
         "--capture-summary", type=Path, action="append",
         help="verify the fixture hash against this capture summary (one per fixture, in the same order)",
     )
-    add_comparison_timeline_options(parser, "fixture", path_type=Path)
-    add_comparison_report_options(parser)
-    args = parser.parse_args(argv)
+
+
+def validate_working_input_options(parser, args, fixture_ref=None):
     expected = args.fixture_inputs_sha256
     manifest = args.fixture_inputs_manifest
-    if args.fixture_inputs_archive is not None and args.fixture_ref is not None:
+    if args.fixture_inputs_archive is not None and fixture_ref is not None:
         parser.error("--fixture-inputs-archive cannot be used with --fixture-ref")
     if manifest is not None:
-        if args.fixture_ref is not None:
+        if fixture_ref is not None:
             parser.error("--fixture-inputs-manifest cannot be used with --fixture-ref")
         if expected == "record":
             parser.error("--fixture-inputs-manifest cannot be used with --fixture-inputs-sha256=record")
     if expected is not None:
-        if args.fixture_ref is not None:
+        if fixture_ref is not None:
             parser.error("--fixture-inputs-sha256 cannot be used with --fixture-ref")
         if expected != "record" and not SHA256_HEX.fullmatch(expected):
             parser.error("--fixture-inputs-sha256 must be 'record' or a 64-digit hexadecimal SHA-256")
     if args.capture_summary is not None and len(args.capture_summary) != len(args.fixtures):
         parser.error("provide one --capture-summary per incident fixture, in the same order")
+
+
+def comparison_input_expectation(args):
+    expected = args.fixture_inputs_sha256
+    if args.fixture_inputs_manifest is None:
+        return expected, None
+    inventory = load_fixture_inputs_manifest(args.fixture_inputs_manifest)
+    recorded_digest = inventory.sha256()
+    if expected is not None and expected.lower() != recorded_digest:
+        raise ValueError(f"--fixture-inputs-sha256 {expected} differs from the manifest SHA-256 {recorded_digest}")
+    return recorded_digest, inventory
+
+
+def load_comparison_inputs(args, timing_index, repo=None, fixture_commit=None, *, expectation=None):
+    expected, expected_inputs = comparison_input_expectation(args) if expectation is None else expectation
+    inventory = None
+    if expected is not None or args.fixture_inputs_archive is not None:
+        from fixture_inputs import InputInventory, describe_drift
+
+        inventory = InputInventory()
+    validation_errors = [] if expected not in (None, "record") else None
+    with comparison_input_archive(args) as read_archive:
+        collect_unreadable = expected_inputs is not None and read_archive is None
+        fixtures = load_replay_fixtures(
+            args.fixtures, args.capture_summary, repo, fixture_commit, inventory=inventory,
+            collect_unreadable=collect_unreadable, validation_errors=validation_errors, read_archive=read_archive,
+        )
+        policy_source = None
+        if inventory is not None and args.timeline_policy is not None:
+            policy_source = read_checks_policy_source(
+                args.timeline_policy, repo, None, "timeline policy", inventory=inventory,
+                collect_unreadable=collect_unreadable, read_archive=read_archive,
+            )
+    if expected_inputs is not None:
+        if drift := describe_drift(expected_inputs, inventory):
+            raise ValueError(drift)
+    elif expected not in (None, "record"):
+        actual = inventory.sha256()
+        if expected.lower() != actual:
+            raise ValueError(
+                f"fixture inputs SHA-256 mismatch: expected {expected}, actual {actual}. "
+                "Restore the original fixtures, capture summaries and timeline policy in the same input order."
+            )
+    if validation_errors:
+        raise validation_errors[0]
+    timelines, policy = prepare_comparison_timelines(
+        args, fixtures, timing_index, args.fixtures, repo=repo, commit=fixture_commit, policy_source=policy_source,
+    )
+    return fixtures, timelines, policy, inventory
+
+
+def compare_main(argv):
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} compare",
+        description="Compare two rulesets against identical captured samples and alert expectations.",
+    )
+    parser.add_argument("fixtures", metavar="fixture", type=Path, nargs="+", help="test fixtures generated by this CLI")
+    add_rule_comparison_options(parser)
+    add_working_input_options(parser)
+    add_comparison_timeline_options(parser, "fixture", path_type=Path)
+    add_comparison_report_options(parser)
+    args = parser.parse_args(argv)
+    validate_working_input_options(parser, args, args.fixture_ref)
     timing_index = comparison_timeline_index(parser, args, args.fixtures, args.timeline_fixture, "fixture")
     try:
-        expected_inputs = load_fixture_inputs_manifest(manifest) if manifest is not None else None
-        if expected_inputs is not None:
-            recorded_digest = expected_inputs.sha256()
-            if expected is not None and expected.lower() != recorded_digest:
-                raise ValueError(f"--fixture-inputs-sha256 {expected} differs from the manifest SHA-256 {recorded_digest}")
-            expected = recorded_digest
+        expectation = comparison_input_expectation(args)
         sources = load_comparison_rules(parser, args)
-        inventory = None
-        if expected is not None or args.fixture_inputs_archive is not None:
-            from fixture_inputs import InputInventory, describe_drift
-
-            inventory = InputInventory()
-        validation_errors = [] if expected not in (None, "record") else None
-        with comparison_input_archive(args) as read_archive:
-            collect_unreadable = expected_inputs is not None and read_archive is None
-            fixtures = load_replay_fixtures(
-                args.fixtures, args.capture_summary, sources.repo, sources.fixture_commit, inventory=inventory,
-                collect_unreadable=collect_unreadable, validation_errors=validation_errors, read_archive=read_archive,
-            )
-            policy_source = None
-            if inventory is not None and args.timeline_policy is not None:
-                policy_source = read_checks_policy_source(
-                    args.timeline_policy, sources.repo, None, "timeline policy", inventory=inventory,
-                    collect_unreadable=collect_unreadable, read_archive=read_archive,
-                )
-        if expected_inputs is not None:
-            if drift := describe_drift(expected_inputs, inventory):
-                raise ValueError(drift)
-        elif expected not in (None, "record"):
-            actual = inventory.sha256()
-            if expected.lower() != actual:
-                raise ValueError(
-                    f"fixture inputs SHA-256 mismatch: expected {expected}, actual {actual}. "
-                    "Restore the original fixtures, capture summaries and timeline policy in the same input order."
-                )
-        if validation_errors:
-            raise validation_errors[0]
-        timelines, policy = prepare_comparison_timelines(
-            args, fixtures, timing_index, args.fixtures, repo=sources.repo, commit=sources.fixture_commit,
-            policy_source=policy_source,
+        fixtures, timelines, policy, inventory = load_comparison_inputs(
+            args, timing_index, sources.repo, sources.fixture_commit, expectation=expectation,
         )
         before_rules = comparison_rule_bytes(sources.before, args.rule_format)
         after_rules = comparison_rule_bytes(sources.after, args.rule_format)
@@ -3330,6 +3382,10 @@ def main():
         return timeline_main(sys.argv[2:])
     if sys.argv[1:2] == ["compare"]:
         return compare_main(sys.argv[2:])
+    if sys.argv[1:2] == ["compare-candidates"]:
+        from candidate_comparison import candidates_main
+
+        return candidates_main(sys.argv[2:])
     if sys.argv[1:2] == ["compare-bundle"]:
         return compare_bundle_main(sys.argv[2:])
     if sys.argv[1:2] == ["export-rules"]:
@@ -3341,7 +3397,7 @@ def main():
         "plan-capture --help for metric selectors, "
         "snapshot --help for sample capture, "
         "inspect --help for sample coverage, timeline --help for firing times, "
-        "compare --help and compare-bundle --help for rule comparisons, "
+        "compare --help and compare-bundle --help for rule comparisons, compare-candidates --help for multiple proposals, "
         "or export-rules --help for Kubernetes manifests."
     )
     parser.add_argument("config", type=Path, help="incident window and expected alert states (JSON)")

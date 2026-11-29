@@ -9,6 +9,10 @@ on:
         required: true
         type: string
         default: '2m'
+      compare_with_default:
+        description: 'Also compare the requested hold and the default 2m candidate side by side.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,4 +59,36 @@ jobs:
         with:
           name: payment-replay
           path: ${{ runner.temp }}/payment-replay
+          if-no-files-found: error
+
+      - name: Compare the two candidates on the same capture
+        id: candidates
+        if: ${{ !cancelled() && inputs.compare_with_default && steps.replay.outputs.complete == 'true' }}
+        env:
+          CANDIDATE_FOR: ${{ inputs.candidate_for }}
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/payment-replay"
+          results="$RUNNER_TEMP/payment-candidates"
+          mkdir "$results"
+          cp "$GITHUB_WORKSPACE/demo/after.rules.yml" "$results/default-2m.rules.yml"
+          status=0
+          python3 "$GITHUB_WORKSPACE/incident_to_promtool.py" compare-candidates payment.test.yml \
+            --before before.rules.yml --capture-summary capture.json \
+            --candidate 'Default (2m)' ../payment-candidates/default-2m.rules.yml \
+            --candidate "Requested ($CANDIDATE_FOR)" after.rules.yml \
+            --timeline-alertname PaymentErrorsHigh --timeline-end 10m --timeline-fire-by 7m \
+            --promtool "$RUNNER_TEMP/promtool" --json-report "$results/candidates.json" \
+            --junit-report "$results/candidates.xml" > "$results/candidates.md" || status=$?
+          if (( status > 1 )); then exit "$status"; fi
+          cat "$results/candidates.md" >> "$GITHUB_STEP_SUMMARY"
+          echo 'complete=true' >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Upload the candidate comparison
+        if: ${{ !cancelled() && steps.candidates.outputs.complete == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payment-candidates
+          path: ${{ runner.temp }}/payment-candidates
           if-no-files-found: error
