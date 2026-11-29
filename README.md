@@ -26,7 +26,7 @@ The ten-minute replay checks that `PaymentErrorsHigh` is quiet at **1m30s** and 
 
 Deploying this alert with Helm or Kustomize? Check that the rendered `PrometheusRule` still has the rule that fired at 5m30s. [Verify a rendered PrometheusRule](#verify-a-rendered-prometheusrule) · [See the edits that made it miss the deadline](#explain-a-change-to-an-alert)
 
-Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. [Replay the receiver check](#check-which-alertmanager-receiver-matches)
+Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. A new audit route can also drop the on-call receiver while the rule stays the same. [See the receiver diff](demo/kubernetes/payment-routing-comparison.md) · [Compare routes on a pull request](#compare-alertmanager-routes-before-merging)
 
 Try two hold times one second apart. The rule evaluates every 30 seconds. With `3m30s` it fires exactly at **7m**. With `3m31s` it first fires at **7m30s**, and the command exits **1**.
 
@@ -232,6 +232,49 @@ incident-to-promtool check-routing edited.webhook.json --config alertmanager.yml
 The check uses each alert's own labels, including any external labels present in the webhook. It ignores the webhook's historical `receiver` and runs `amtool` in its default matcher mode. The result describes label matching in the local route tree. Silences, inhibition, mute or active time intervals and notification delivery take effect separately in a running Alertmanager.
 
 Use a complete webhook with at least one alert. A positive `truncatedAlerts` count means the capture omitted alerts and the check exits **2**. Configured receiver names containing commas or line breaks also produce an input error because `amtool config routes test` prints receiver names as a single comma-separated line.
+
+### Compare Alertmanager routes before merging
+
+Adding an audit receiver above the payment on-call route can drop the on-call page. Alertmanager stops at the first matching sibling unless the route sets `continue: true`. Replay the same saved webhook through both configurations to see which receivers each alert gained or lost. From a clone with the `routing` extra and `amtool` installed, try the change that keeps the on-call receiver. [Original route](demo/payment-routing.yml) · [Route with audit copy](demo/payment-routing-audit.yml)
+
+```sh
+incident-to-promtool compare-routing demo/alertmanager.webhook.json \
+  --before demo/payment-routing.yml --after demo/payment-routing-audit.yml --fail-on removal
+```
+
+The payment demo compares two alerts. The original configuration routes the page to `payments-oncall` and the warning to `payments-triage`. [Read the receiver diff for both alerts](demo/kubernetes/payment-routing-comparison.md)
+
+| Proposed audit route | Page gains | Page loses | Warning | Removal check |
+| --- | --- | --- | --- | --- |
+| Stops at audit | `payments-audit` | `payments-oncall` | Unchanged | Fail |
+| Continues to the next route | `payments-audit` | None | Unchanged | Pass |
+
+By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. Both modes exit **0** when the check passes and **2** when an input or the routing engine fails. The comparison covers the individual alerts in the supplied webhooks. A receiver rename counts as a removal and an addition.
+
+For pull requests, read the same config path from the base and head commits and keep the incident labels pinned to the base. In a `pull_request` job with the CLI and `amtool` installed, this step uses a checkout with `fetch-depth: 0`. Replace the config and webhook paths with yours.
+
+```yaml
+- name: Check for lost alert receivers
+  env:
+    BASE: ${{ github.event.pull_request.base.sha }}
+    HEAD: ${{ github.event.pull_request.head.sha }}
+  run: |
+    incident-to-promtool compare-routing incidents/page.json incidents/warning.json \
+      --before alertmanager.yml --before-ref "$BASE" \
+      --after alertmanager.yml --after-ref "$HEAD" \
+      --webhook-ref "$BASE" --fail-on removal >> "$GITHUB_STEP_SUMMARY"
+```
+
+Each ref is optional. Paths paired with a ref are relative to the Git repository root. Other paths are read from the current directory, so you can also compare a committed baseline against a local edit. Use `--repo DIR` for a different repository. Add `--format json` for exact SHA-256 digests, resolved commit IDs for Git inputs, and the receivers added and removed for each alert.
+
+To reproduce the table, open `named-rules/routing/` in the **Payment replay demo** Kubernetes artifact and run the following commands. The first exits **1** and the second exits **0**. [Open the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+
+```sh
+incident-to-promtool compare-routing reviewed.webhook.json edited.webhook.json \
+  --before alertmanager.yml --after audit-stop.yml --fail-on removal
+incident-to-promtool compare-routing reviewed.webhook.json edited.webhook.json \
+  --before alertmanager.yml --after audit-continue.yml --fail-on removal
+```
 
 ### Verify a rendered PrometheusRule
 
@@ -1484,6 +1527,8 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 라우팅, 사일런스, 억제 설정은 웹훅에 포함된 알람 집합에 영향을 줍니다. 선택한 평가 시점에 해당 알람에서 기대하는 발화 인스턴스 전체를 담은 웹훅을 사용하세요.
 
 웹훅의 각 경보가 새 Alertmanager 설정에서 어느 수신자로 연결되는지는 `check-routing`으로 검사합니다. 예를 들어 결제 경보의 `severity`를 `page`에서 `warning`으로 바꾸면 최초 발화는 여전히 5분 30초지만, 예제 설정에서 수신자는 `payments-oncall`에서 `payments-triage`로 바뀝니다. [로컬에서 수신자 검사 실행](#check-which-alertmanager-receiver-matches)
+
+라우팅 설정 자체를 바꾸는 PR에서는 `compare-routing`으로 같은 웹훅을 두 커밋에 재생할 수 있습니다. `--fail-on removal`을 쓰면 감사용 수신자를 추가하는 변경은 통과하고, 기존 당직 수신자가 빠지는 변경은 실패합니다. [결제 예제와 PR 워크플로](#compare-alertmanager-routes-before-merging)
 
 결제 예제는 조용한 시점을 수동으로 지정하고, 장애 시작 5분 시점의 발화 기대값은 합성 웹훅에서 읽습니다.
 

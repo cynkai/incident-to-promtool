@@ -569,6 +569,7 @@ jobs:
           cmp "$results/current.md" demo/kubernetes/missing-alert-name.md
           cmp "$results/current-fields.md" demo/kubernetes/changed-rule-fields.md
           cmp "$results/current-metadata.md" demo/kubernetes/changed-rule-metadata.md
+          cmp "$results/routing/audit-stop.md" demo/kubernetes/payment-routing-comparison.md
           sed -n '/^## Prometheus alert firing timeline$/,$p' "$results/field-replay.md" | cmp - demo/kubernetes/field-change-replay.md
           {
             echo '## Threshold and duration edit'
@@ -579,6 +580,20 @@ jobs:
             cat "$results/routing/reviewed-route.md"
             echo '## Edited alert routing at 7m'
             cat "$results/routing/edited-route.md"
+            echo '## Adding an audit receiver'
+            echo
+            echo 'The removal gate checks that the page keeps its on-call receiver. The any-change gate also flags the added audit receiver.'
+            echo
+            echo '<details><summary>Audit route stops after its first match</summary>'
+            echo
+            cat "$results/routing/audit-stop.md"
+            echo
+            echo '</details>'
+            echo '<details open><summary>Audit route continues to the on-call route</summary>'
+            echo
+            cat "$results/routing/audit-continue.md"
+            echo
+            echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
           cd "$results"
           "${cli[@]}" export-candidate passing-rules.zip --diff --rule-format kubernetes --against without-payment.yml > restore.patch

@@ -3564,6 +3564,10 @@ def main():
         from alertmanager_routing import check_routing_main
 
         return check_routing_main(sys.argv[2:])
+    if sys.argv[1:2] == ["compare-routing"]:
+        from alertmanager_routing import compare_routing_main
+
+        return compare_routing_main(sys.argv[2:])
     if sys.argv[1:2] == ["snapshot"]:
         return snapshot_main(sys.argv[2:])
     if sys.argv[1:2] == ["inspect"]:
@@ -3590,6 +3594,7 @@ def main():
         "verify-inputs --help to check local replay inputs, pack-inputs --help to archive them, "
         "plan-capture --help for metric selectors, "
         "check-routing --help to test Alertmanager receiver selection, "
+        "compare-routing --help to compare receivers before and after a routing change, "
         "snapshot --help for sample capture, "
         "inspect --help for sample coverage, timeline --help for firing times, "
         "compare --help and compare-bundle --help for rule comparisons, compare-candidates --help for multiple rulesets "
