@@ -318,6 +318,11 @@ jobs:
             test "$status" -eq 1
             PATH='' "$cli" export-candidate reviewed.zip --check-current --against before.rules.yml \
               --expect baseline --compare-rule-names baseline --compare-rule-fields candidate --format json > fields.json
+            sed 's/severity: page/severity: warning/' after.rules.yml > warning.rules.yml
+            status=0
+            PATH='' "$cli" export-candidate reviewed.zip --check-current --against warning.rules.yml \
+              --expect candidate --compare-rule-fields candidate --format json > metadata.json || status=$?
+            test "$status" -eq 1
             "$smoke/venv/bin/python" - <<'PY'
           import json
           from pathlib import Path
@@ -334,6 +339,11 @@ jobs:
               {"group": "payment", "kind": "alert", "name": "PaymentErrorsHigh",
                "field": "for", "reference_value": "120s", "current_value": "6m"},
           ]}
+          metadata = json.loads(Path("metadata.json").read_bytes())
+          assert metadata["rule_fields"]["changes"] == [
+              {"group": "payment", "kind": "alert", "name": "PaymentErrorsHigh", "field": "labels",
+               "key": "severity", "reference_value": "page", "current_value": "warning"},
+          ]
           PY
           )
           "$smoke/venv/bin/python" -m pip install "${wheels[0]}[sweep]"

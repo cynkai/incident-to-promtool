@@ -14,7 +14,7 @@ inputs:
     description: Report alert and recording rule name counts that differ from the baseline or candidate. Requires PyYAML 6.
     required: false
   compare-rule-fields:
-    description: Report field changes such as expression and firing delay for rules uniquely matched by group, type and name against the baseline or candidate. Requires PyYAML 6.
+    description: Compare expressions, configured labels, alert durations and alert annotations against the baseline or candidate for rules uniquely matched by group, type and name. Requires PyYAML 6.
     required: false
   candidate:
     description: Exact passing candidate name. Optional when the archive has a single passing candidate.

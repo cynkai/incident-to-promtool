@@ -118,8 +118,8 @@ def export_candidate_main(argv):
                         help="with --check-current, also show which alert and recording rule name counts differ "
                              "from this archived version (requires PyYAML)")
     parser.add_argument("--compare-rule-fields", choices=("baseline", "candidate"),
-                        help="with --check-current, show changes to expr and alert timing fields for rules "
-                             "matched by group, kind and name against this archived version (requires PyYAML)")
+                        help="with --check-current, compare expressions, configured labels, alert timing and "
+                             "annotations by group, kind and rule name against this archived version (requires PyYAML)")
     parser.add_argument("--candidate", metavar="NAME",
                         help="exact passing candidate name (optional for a sole candidate)")
     parser.add_argument("--format", choices=("markdown", "json"),

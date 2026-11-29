@@ -11,7 +11,7 @@ Alert and recording rule name counts match the archived <code>candidate</code> a
 
 ### Rule fields
 
-Compared with the archived <code>candidate</code>. A unique match has one rule on each side with the same group, type and name. Compared fields are `expr` for all rules and `for` and `keep_firing_for` for alerts.
+Compared with the archived <code>candidate</code>. A unique match has one rule on each side with the same group, type and name. Compared fields include `expr` and `labels` for all rules, plus `for`, `keep_firing_for` and `annotations` for alerts. Rules inherit their group's configured labels. A rule label overrides the group value for the same key.
 
 | Group | Rule type | Name | Field | Archived value | Current value |
 | --- | --- | --- | --- | --- | --- |

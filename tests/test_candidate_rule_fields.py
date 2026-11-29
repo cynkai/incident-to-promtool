@@ -58,12 +58,17 @@ class CandidateRuleFieldsTests(unittest.TestCase):
                         *options, status=status, no_site=no_site)
 
     def assert_fields(self, report, reference, changes=(), unpaired=()):
+        expected = []
+        for group, kind, name, field, old, new in changes:
+            entry = {"group": group, "kind": kind, "name": name, "reference_value": old, "current_value": new}
+            if isinstance(field, tuple):
+                entry["field"], entry["key"] = field
+            else:
+                entry["field"] = field
+            expected.append(entry)
         self.assertEqual(report["rule_fields"], {
             "reference": reference,
-            "changes": [
-                {"group": group, "kind": kind, "name": name, "field": field,
-                 "reference_value": old, "current_value": new} for group, kind, name, field, old, new in changes
-            ],
+            "changes": expected,
             "unpaired": [
                 {"group": group, "kind": kind, "name": name, "reference_count": old, "current_count": new}
                 for group, kind, name, old, new in unpaired
@@ -75,12 +80,15 @@ class CandidateRuleFieldsTests(unittest.TestCase):
         demo = ROOT / "demo"
         base_extra = self.write("baseline-extra.yml", rules("aux", {"record": "old_metric", "expr": "vector(1)"}))
         new_extra = self.write("winner-extra.yml", rules("aux", {"record": "new_metric", "expr": "vector(1)"}))
+        summary = "Payment service is returning HTTP 500 responses"
+        previous = (demo / "before.rules.yml").read_bytes().replace(b"severity: page", b"severity: ticket")
+        previous = self.write("previous.yml", previous.replace(summary.encode(), b"Check the payment dashboard"))
         contents = (demo / "after.rules.yml").read_bytes().replace(
             b"for: 2m\n", b"for: 2m\n        keep_firing_for: 1m\n",
         )
         tuned = self.write("tuned.yml", contents)
         self.cli(demo / "demo.json", "--matrix", demo / "incident.matrix.json", "--output", "payment.test.yml")
-        self.cli("compare-candidates", "payment.test.yml", "--before", demo / "before.rules.yml", "--before", base_extra,
+        self.cli("compare-candidates", "payment.test.yml", "--before", previous, "--before", base_extra,
                  "--candidate", "tuned", tuned, "--candidate", "tuned", new_extra, "--include-baseline",
                  "--export-passing", self.archive, "--promtool", PROMTOOL)
         winner = [tuned, new_extra]
@@ -94,6 +102,8 @@ class CandidateRuleFieldsTests(unittest.TestCase):
         self.assert_fields(report, "baseline", [
             ("payment", "alert", "PaymentErrorsHigh", "for", "6m", "2m"),
             ("payment", "alert", "PaymentErrorsHigh", "keep_firing_for", None, "1m"),
+            ("payment", "alert", "PaymentErrorsHigh", ("labels", "severity"), "ticket", "page"),
+            ("payment", "alert", "PaymentErrorsHigh", ("annotations", "summary"), "Check the payment dashboard", summary),
         ], [("aux", "record", "new_metric", 0, 1), ("aux", "record", "old_metric", 1, 0)])
         other = json.loads(self.check(winner, "--expect=baseline", "--compare-rule-fields=candidate",
                                       "--compare-rule-names=baseline", status=1).stdout)
@@ -133,7 +143,8 @@ class CandidateRuleFieldsTests(unittest.TestCase):
         self.assert_fields(exact, "candidate", unpaired=[
             ("a", "alert", "Twin", 2, 2), ("a", "record", "decreased", 2, 2),
         ])
-        paths[0].write_bytes(rules("a", {"alert": "Twin", "expr": "new"}, {"alert": "Clone", "expr": "up"},
+        paths[0].write_bytes(rules("a", {"alert": "Twin", "expr": "new", "labels": {"team": "red"}},
+                                   {"alert": "Clone", "expr": "up", "annotations": {"note": "new copy"}},
                                    {"record": "decreased", "expr": "changed"}))
         paths[1].write_bytes(rules("a", {"alert": "Twin", "expr": "newer"}, {"alert": "Clone", "expr": "other"},
                                    {"record": "added", "expr": "up"}))
@@ -180,12 +191,14 @@ class CandidateRuleFieldsTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_YAML, "Kubernetes manifests require PyYAML")
     def test_kubernetes_resource_reorder_and_absence_do_not_change_rule_identity(self):
-        def manifest(groups):
-            items = [{"apiVersion": "monitoring.coreos.com/v1", "kind": "PrometheusRule",
-                      "metadata": {"name": name}, "spec": json.loads(rules(name, rule))} for name, rule in groups]
+        def manifest(groups, team="core"):
+            items = [{"apiVersion": "monitoring.coreos.com/v1", "kind": "PrometheusRule", "metadata": {"name": name},
+                      "spec": {"groups": [{"name": name, "labels": {"team": team}, "rules": [rule]}]}}
+                     for name, rule in groups]
             return json.dumps({"apiVersion": "v1", "kind": "List", "items": items}).encode()
 
-        alert = {"alert": "Queue", "expr": "up", "for": "1m"}
+        alert = {"alert": "Queue", "expr": "up", "for": "1m", "labels": {"team": "fixed"},
+                 "annotations": {"summary": "Queue is full"}}
         record = {"record": "Queue", "expr": "up"}
         path = self.write("deployed.yml", manifest([("east", alert), ("west", record)]))
         native = self.root / "native"
@@ -193,9 +206,13 @@ class CandidateRuleFieldsTests(unittest.TestCase):
         verified = [(native / f"rules-{slot}.yml").read_bytes() for slot in (1, 2)]
         self.archive_rules(verified, verified)
         opts = ["--rule-format=kubernetes", "--compare-rule-fields=candidate"]
-        path.write_bytes(manifest([("west", record), ("east", {**alert, "for": "15s"})]))
+        path.write_bytes(manifest([("west", record), ("east", {**alert, "for": "15s", "annotations": {}})], team="ops"))
         partially_changed = json.loads(self.check([path], *opts, status=1).stdout)
-        self.assert_fields(partially_changed, "candidate", [("east", "alert", "Queue", "for", "1m", "15s")])
+        self.assert_fields(partially_changed, "candidate", [
+            ("east", "alert", "Queue", "for", "1m", "15s"),
+            ("east", "alert", "Queue", ("annotations", "summary"), "Queue is full", None),
+            ("west", "record", "Queue", ("labels", "team"), "core", "ops"),
+        ])
         path.write_bytes(manifest([]))
         absent = json.loads(self.check([path], *opts, status=1).stdout)
         self.assert_fields(absent, "candidate", unpaired=[("east", "alert", "Queue", 1, 0),
@@ -217,11 +234,89 @@ class CandidateRuleFieldsTests(unittest.TestCase):
             malformed_group, b"groups: [{name: a, rules: [{alert: Broken, expr: [up]}]}]",
             b"groups: [{name: a, rules: [{alert: Twice, for: [1m]}, {alert: Twice}]}]",
             b"groups: [{name: a, rules: [{alert: Broken, expr: !!binary /w==}]}]",
+            b"groups: [{name: a, labels: [bad], rules: [{alert: Broken, expr: up}]}]",
+            b"groups: [{name: a, rules: [{record: Broken, expr: up, labels: {x: [bad]}}]}]",
+            b"groups: [{name: a, rules: [{alert: Broken, expr: up, annotations: [bad]}]}]",
+            b"groups: [{name: a, rules: [{alert: D, annotations: {msg: !!binary /w==}}, {alert: D}]}]",
         ):
             with self.subTest(rule=bad):
                 late.write_bytes(bad)
                 failed = self.check([live, late], "--compare-rule-fields=baseline", status=2)
                 self.assertIn(late.name.encode(), failed.stderr)
+
+    @unittest.skipUnless(PROMTOOL and HAS_YAML, "needs real promtool and PyYAML")
+    def test_configured_label_overrides_and_raw_annotation_templates_match_native_behavior(self):
+        archived = b"""groups:
+- name: live
+  labels: {region: west, inherit: shared, overridden: staging, mute: inherited, same: stable}
+  rules:
+  - record: result_metric
+    expr: vector(1)
+    labels: {overridden: local}
+  - alert: Queue
+    expr: vector(1)
+    labels: {overridden: local, inherit: manual, triage: !!int 0017}
+    annotations: {dropped: old, summary: old, decoded: !!binary b24=, empty: null, null: ignored}
+"""
+        current = b"""groups:
+- name: live
+  labels: {mute: inherited, overridden: changed, region: east, inherit: shared}
+  rules:
+  - alert: Queue
+    expr: vector(1)
+    labels: {overridden: local, mute: null, same: stable, triage: 'null'}
+    annotations: {summary: '{{ "on" }}', added: null, empty: '', decoded: 'on'}
+  - record: result_metric
+    expr: vector(1)
+    labels: {overridden: local, same: stable, mute: ''}
+"""
+        path = self.write("current.yml", current)
+        emitted = {"region": "east", "inherit": "shared", "overridden": "local", "same": "stable"}
+        check = self.write("labels.test.yml", json.dumps({
+            "rule_files": [path.name], "evaluation_interval": "1m",
+            "tests": [{"alert_rule_test": [{"eval_time": "0s", "alertname": "Queue", "exp_alerts": [
+                {"exp_labels": {**emitted, "triage": "null"},
+                 "exp_annotations": {"summary": "on", "added": "", "empty": "", "decoded": "on"}},
+            ]}], "promql_expr_test": [{"eval_time": "0s", "expr": "result_metric", "exp_samples": [
+                {"labels": 'result_metric{inherit="shared",overridden="local",region="east",same="stable"}', "value": 1},
+            ]}]}],
+        }).encode())
+        verified = subprocess.run([PROMTOOL, "test", "rules", check], cwd=self.root, capture_output=True, timeout=30)
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        self.archive_rules([archived], [current])
+        opts = ["--expect=candidate", "--compare-rule-fields=baseline", "--compare-rule-names=candidate"]
+        report = json.loads(self.check([path], *opts).stdout)
+        self.assertEqual((report["status"], report["passed"], report["rule_names"]["changes"]), ("candidate", True, []))
+        self.assert_fields(report, "baseline", [
+            ("live", "alert", "Queue", ("labels", "inherit"), "manual", "shared"),
+            ("live", "alert", "Queue", ("labels", "mute"), "inherited", ""),
+            ("live", "alert", "Queue", ("labels", "region"), "west", "east"),
+            ("live", "alert", "Queue", ("labels", "triage"), "0017", "null"),
+            ("live", "alert", "Queue", ("annotations", "added"), None, ""),
+            ("live", "alert", "Queue", ("annotations", "dropped"), "old", None),
+            ("live", "alert", "Queue", ("annotations", "summary"), "old", '{{ "on" }}'),
+            ("live", "record", "result_metric", ("labels", "mute"), "inherited", ""),
+            ("live", "record", "result_metric", ("labels", "region"), "west", "east"),
+        ])
+
+    @unittest.skipUnless(HAS_YAML, "field comparison requires PyYAML")
+    def test_null_maps_ignored_record_annotations_and_printable_control_characters(self):
+        ref = rules("g", {"record": "m", "expr": "up", "labels": None, "annotations": ["ignored"]},
+                    {"alert": "A", "expr": "up", "labels": None, "annotations": None})
+        key = 'note|"key"\t'
+        template = 'value={{ $value }}\nnext line\t| <tag>'
+        live = rules("g", {"alert": "A", "expr": "up", "labels": {}, "annotations": {key: template}},
+                     {"record": "m", "expr": "up", "annotations": {"whatever": {"ignored": True}}})
+        self.archive_rules([ref], [ref])
+        path = self.write("current.yml", live)
+        opts = ["--compare-rule-fields=baseline"]
+        report = json.loads(self.check([path], *opts, status=1).stdout)
+        self.assert_fields(report, "baseline", [("g", "alert", "A", ("annotations", key), None, template)])
+        markdown = self.check([path], *opts, status=1, fmt="markdown").stdout.decode()
+        self.assertNotIn("<tag>", markdown)
+        self.assertNotIn("\t", markdown)
+        self.assertIn(json.dumps(key), unescape(markdown))
+        self.assertIn(json.dumps(template), unescape(markdown))
 
     def test_default_needs_no_parser_and_invalid_modes_emit_no_stdout(self):
         good = rules("simple", {"alert": "Healthy", "expr": "up"})

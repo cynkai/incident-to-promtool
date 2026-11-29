@@ -1,3 +1,4 @@
+from html import unescape
 import importlib.util
 import json
 import os
@@ -184,6 +185,42 @@ class CheckCurrentActionTests(unittest.TestCase):
         summary = self.summary.read_text()
         for label in ("QueueBacklog", "expr", "pending &#62; 20", "pending &#62; 30", "for", "2m", "5m"):
             self.assertIn(f"<code>{label}</code>", summary)
+
+    def test_metadata_only_drift_reports_each_label_and_annotation_key_offline(self):
+        python = self.offline_yaml_python()
+
+        def rules(labels, summary):
+            alert = {"alert": "QueueBacklog", "expr": "pending > 10",
+                     "labels": labels, "annotations": {"summary": summary}}
+            group = {"name": "queue", "labels": {"severity": "warning"}, "rules": [alert]}
+            return json.dumps({"groups": [group]}).encode()
+
+        archived = rules({}, "Inspect the queue")
+        with ZipFile(self.root / self.archive, "w") as bundle:
+            writer = PassingRulesWriter(bundle)
+            writer.add_baseline([archived])
+            writer.add(self.candidate, [archived])
+            writer.finish("strict")
+        (self.root / self.first).write_bytes(rules({"severity": "critical"}, "Page payments"))
+        result, outputs = self.check(python=python, PIP_NO_INDEX="1", PYTHONPATH=str(self.root),
+                                     INCIDENT_RULES=self.first, INCIDENT_EXPECT="candidate",
+                                     INCIDENT_COMPARE_RULE_NAMES="candidate", INCIDENT_COMPARE_RULE_FIELDS="candidate")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((outputs["status"], outputs["passed"]), ("drifted", "false"))
+        report = json.loads(Path(outputs["report-path"]).read_bytes())
+        self.assertEqual(report["rule_names"], {"reference": "candidate", "changes": []})
+        fields = report["rule_fields"]
+        self.assertEqual((fields["reference"], fields["unpaired"]), ("candidate", []))
+        rule = {"group": "queue", "kind": "alert", "name": "QueueBacklog"}
+        self.assertCountEqual(fields["changes"], [
+            {**rule, "field": "labels", "key": "severity", "reference_value": "warning", "current_value": "critical"},
+            {**rule, "field": "annotations", "key": "summary",
+             "reference_value": "Inspect the queue", "current_value": "Page payments"},
+        ])
+        summary = unescape(self.summary.read_text())
+        self.assertIn('<code>labels["severity"]</code> | <code>warning</code> | <code>critical</code>', summary)
+        self.assertIn('<code>annotations["summary"]</code> | <code>Inspect the queue</code> | <code>Page payments</code>',
+                      summary)
 
     def test_kubernetes_uses_preinstalled_venv_offline_and_preserves_manifest_order(self):
         python = self.offline_yaml_python()
