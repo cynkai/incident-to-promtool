@@ -92,6 +92,11 @@ def read_input_manifest(source):
         report = json.load(source, object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"fixture input manifest must contain valid JSON: {exc}") from exc
+    return inventory_from_report(report)
+
+
+def inventory_from_report(report):
+    """Validate per-file inventory entries and their aggregate digest in a parsed report."""
     if not isinstance(report, dict):
         raise ValueError("fixture input manifest must contain a JSON object")
     if "fixture_inputs" not in report:

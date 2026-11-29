@@ -1,0 +1,224 @@
+"""Combine a candidate's recorded comparisons after verifying its native rules and evidence."""
+
+from collections import Counter
+import json
+import math
+
+from candidate_archive import open_candidate_archive, select_candidate
+from candidate_reports import TIMING_REQUIREMENTS
+from fixture_inputs import checked_sha256, inventory_from_report, reject_constant, unique_object
+
+
+def finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        reject_constant(value)
+    return number
+
+
+def number(value, label, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{label} must be an integer at least {minimum}")
+    return value
+
+
+def text_label(value, label):
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError(f"{label} must be a nonempty string without NUL")
+    return value
+
+
+def rows(value, label):
+    if not isinstance(value, list) or not value or not all(isinstance(row, dict) for row in value):
+        raise ValueError(f"{label} must be a nonempty array of objects")
+    return value
+
+
+def passed(gate, label):
+    if not isinstance(gate, dict) or gate.get("passed") is not True:
+        raise ValueError(f"{label} must record a passing result")
+
+
+def checkpoint_counts(record, side):
+    matched = number(record[side]["matched"], f"{side}.matched")
+    total = number(record[side]["total"], f"{side}.total")
+    if matched > total:
+        raise ValueError(f"{side}.matched exceeds {side}.total")
+    return matched, total
+
+
+def validate_checkpoints(report, gate, fixtures):
+    passed(report["gate"], "checkpoint gate")
+    if report["gate"].get("mode") != gate:
+        raise ValueError("checkpoint gate does not match the archive manifest")
+    summary = report["summary"]
+    all_changes = Counter()
+    after_matched = before_matched = total = 0
+    categories = ("fixed", "newly_failed", "still_failing")
+    for fixture in fixtures:
+        before, count = checkpoint_counts(fixture, "before")
+        after, after_total = checkpoint_counts(fixture, "after")
+        if not isinstance(fixture["changes"], list):
+            raise ValueError("fixture changes must be an array")
+        changes = Counter(row["change"] for row in fixture["changes"])
+        if (changes.keys() - set(categories) or count != after_total
+                or count - before != changes["fixed"] + changes["still_failing"]
+                or count - after != changes["newly_failed"] + changes["still_failing"]):
+            raise ValueError("fixture checkpoint changes disagree with its counts")
+        all_changes.update(changes)
+        before_matched += before
+        after_matched += after
+        total += count
+    if (checkpoint_counts(summary, "after") != (after_matched, total)
+            or checkpoint_counts(summary, "before") != (before_matched, total)
+            or any(number(summary[k], k) != all_changes[k] for k in categories)):
+        raise ValueError("fixture checkpoint counts do not match the comparison summary")
+    if all_changes["newly_failed"] or (gate == "strict" and after_matched != total):
+        raise ValueError(f"checkpoint counts are inconsistent with a passing {gate} gate")
+
+
+def fixture_digests(report, fixtures):
+    for fixture in fixtures:
+        text_label(fixture["path"], "fixture path")
+    digests = [checked_sha256(f["sha256"], "fixture sha256") if "sha256" in f else None for f in fixtures]
+    if "fixture_inputs" in report:
+        # A working-tree capture can record digests only in its per-file inventory.
+        inventory = inventory_from_report(report)
+        records = [row for row in inventory.files if row["role"] == "fixture"]
+        if [row["path"] for row in records] != [f["path"] for f in fixtures]:
+            raise ValueError("fixture_inputs paths or order do not match the comparison fixtures")
+        for index, record in enumerate(records):
+            if digests[index] not in (None, record["sha256"]):
+                raise ValueError(f"fixture_inputs SHA-256 disagrees with fixture {record['path']!r}")
+            digests[index] = record["sha256"]
+    return digests
+
+
+def validate_timeline(check, paths, *, policy=False):
+    if text_label(check["fixture_path"], "timeline fixture path") not in paths:
+        raise ValueError("timeline fixture path is missing from the comparison")
+    text_label(check["alertname"], "timeline alertname")
+    start = number(check["start_offset_ms"], "timeline start")
+    end = number(check["end_offset_ms"], "timeline end", start)
+    groups = set()
+    for group in rows(check["groups"], "timeline groups"):
+        group_id = number(group["group"], "timeline group", 1)
+        if group_id in groups:
+            raise ValueError("duplicate timeline group")
+        groups.add(group_id)
+        first = group["after"]["first_firing_offset_ms"]
+        if first is not None and number(first, "candidate first firing", start) > end:
+            raise ValueError("candidate first firing is outside the observed window")
+    if "passed" in check:
+        passed(check, "timeline")
+    if policy and not any(key in check for key in TIMING_REQUIREMENTS):
+        raise ValueError("a timeline policy check must record a timing gate")
+    for key, (label, limit_key) in TIMING_REQUIREMENTS.items():
+        if key not in check:
+            continue
+        gate = check[key]
+        passed(gate, label)
+        if gate["mode"] != limit_key.removesuffix("_ms").replace("_", "-"):
+            raise ValueError(f"{label} has an inconsistent timing gate mode")
+        limit = number(gate[limit_key], limit_key)
+        checked_groups = set()
+        seen = set()
+        for row in rows(gate["groups"], f"{label} groups"):
+            group_id = number(row["group"], f"{label} group", 1)
+            if group_id not in groups or group_id in seen:
+                raise ValueError(f"{label} refers to a duplicate or unknown timeline group")
+            seen.add(group_id)
+            if key == "gate" and row["status"] == "no_baseline":
+                continue
+            if row["status"] != "passed":
+                raise ValueError(f"{label} group {group_id} did not pass")
+            checked_groups.add(group_id)
+            if key == "gate":
+                observed = row["first_firing_delta_ms"]
+                if type(observed) is not int:
+                    raise ValueError("firing shift must be an integer")
+            else:
+                field = {"deadline_gate": "after_first_firing_offset_ms", "resolution_gate": "after_resolved_offset_ms",
+                         "refire_gate": "after_refires"}[key]
+                observed = number(row[field], field)
+            if observed > limit:
+                raise ValueError(f"{label} group {group_id} exceeds its recorded limit")
+        if number(gate["checked_groups"], "checked_groups", 1) != len(checked_groups):
+            raise ValueError(f"{label} checked_groups is inconsistent with its recorded groups")
+
+
+def checked_comparison(document, gate):
+    report = json.loads(document, object_pairs_hook=unique_object, parse_constant=reject_constant, parse_float=finite_float)
+    if not isinstance(report, dict) or type(report.get("schema_version")) is not int or report["schema_version"] != 1:
+        raise ValueError("expected comparison JSON with schema_version 1")
+    fixtures = rows(report["fixtures"], "comparison fixtures")
+    digests = fixture_digests(report, fixtures)
+    validate_checkpoints(report, gate, fixtures)
+    paths = {f["path"] for f in fixtures}
+    if "timeline" in report:
+        if "timeline_policy" in report:
+            raise ValueError("comparison records both an inline timeline and a timeline policy")
+        validate_timeline(report["timeline"], paths)
+    if "timeline_policy" in report:
+        policy = report["timeline_policy"]
+        passed(policy, "timeline policy")
+        for check in rows(policy["checks"], "timeline policy checks"):
+            validate_timeline(check, paths, policy=True)
+    if "bundle_coverage" in report:
+        coverage = report["bundle_coverage"]
+        passed(coverage, "bundle coverage")
+        for check in rows(coverage["checks"], "bundle coverage checks"):
+            detail = check["coverage"]
+            if detail["gate"] is not None:
+                passed(detail["gate"], "sample gap gate")
+            if "required_metrics" in detail:
+                passed(detail["required_metrics"], "required metrics")
+                if detail["required_metrics"]["missing"] != []:
+                    raise ValueError("bundle coverage records missing required metrics")
+    return report, digests
+
+
+def read_stage(path, name, expected_rules, stage_number):
+    try:
+        with open_candidate_archive(path) as archive:
+            archive.require_evidence()
+            row = select_candidate(archive.manifest["candidates"], name)
+            if expected_rules is not None and row["rules"] != expected_rules:
+                raise ValueError(f"candidate {name!r} has different rule SHA-256 digests or rule-file order")
+            for _ in archive.read_rules(row):
+                pass
+            archive.read_evidence(row, "markdown")
+            gate = archive.manifest["gate"]
+            comparison, digests = checked_comparison(archive.read_evidence(row, "json"), gate)
+            stage = {"archive": str(path), "gate": gate, "evidence_sha256": row["evidence"], "comparison": comparison}
+            return row, stage, digests
+    except (KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError(f"stage {stage_number}, archive {str(path)!r}: malformed comparison evidence ({exc})") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"stage {stage_number}, archive {str(path)!r}: {exc}") from exc
+
+
+def build_candidate_review(archive, name, previous_archives):
+    """Verify the selected rules and comparisons, preserving the supplied stage order."""
+    previous = list(previous_archives)
+    selected, final_stage, final_digests = read_stage(archive, name, None, len(previous) + 1)
+    stages, digests_by_stage = [], []
+    for index, path in enumerate(previous, 1):
+        _, stage, digests = read_stage(path, selected["name"], selected["rules"], index)
+        stages.append(stage)
+        digests_by_stage.append(digests)
+    stages.append(final_stage)
+    digests_by_stage.append(final_digests)
+
+    seen, shared = set(), set()
+    unverified = 0
+    for digests in digests_by_stage:
+        unverified += digests.count(None)
+        known = {digest for digest in digests if digest is not None}
+        shared.update(seen & known)
+        seen.update(known)
+    status = "overlap" if shared else "unknown" if unverified else "distinct"
+    return {
+        "schema_version": 1, "candidate": selected["name"], "rule_sha256": selected["rules"], "stages": stages,
+        "fixture_overlap": {"status": status, "shared_sha256": sorted(shared), "unverified_count": unverified},
+    }

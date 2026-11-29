@@ -143,6 +143,20 @@ def manifest_candidates(manifest):
     return candidates
 
 
+def select_candidate(candidates, name):
+    if not candidates:
+        raise ValueError("the archive contains no passing candidates to export")
+    if name is None:
+        if len(candidates) == 1:
+            return candidates[0]
+        raise ValueError("multiple candidates passed. Use --list to see their names, "
+                         "then select one with --candidate NAME.")
+    for candidate in candidates:
+        if candidate["name"] == name:
+            return candidate
+    raise ValueError(f"no passing candidate named {name!r}. Use --list to see the recorded names.")
+
+
 class CandidateArchive:
     def __init__(self, archive, manifest, candidates, description):
         self.manifest = manifest

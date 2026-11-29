@@ -171,6 +171,15 @@ jobs:
           cmp selected-rules/review.json selected-review.json
           echo 'An independent replay of the exported rule on the spike matched its archived Markdown and JSON byte for byte.' >> "$GITHUB_STEP_SUMMARY"
 
+          mkdir "$RUNNER_TEMP/offline-review"
+          cp training-passing.zip holdout-passing.zip "$RUNNER_TEMP/offline-review/"
+          cd "$RUNNER_TEMP/offline-review"
+          review=("${cli[0]}" -S "${cli[1]}" export-candidate holdout-passing.zip --explain --also-passed training-passing.zip)
+          PATH='' "${review[@]}" | cmp - "$RUNNER_TEMP/queue-replay/winner-review.md"
+          PATH='' "${review[@]}" --format json | cmp - "$RUNNER_TEMP/queue-replay/winner-review.json"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/queue-replay/winner-review.md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Sweep queue alert durations
         if: ${{ inputs.scenario == 'sweep' }}
         env:

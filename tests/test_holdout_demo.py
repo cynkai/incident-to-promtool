@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import os
@@ -7,9 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from xml.etree import ElementTree
 
-from incident_to_promtool_demo.holdout import holdout_summary
+from incident_to_promtool_demo.holdout import holdout_summary, run_holdout_demo
 
 
 CLI = Path(__file__).resolve().parents[1] / "incident_to_promtool.py"
@@ -46,7 +48,7 @@ class HoldoutDemoTests(unittest.TestCase):
             "spike.incident.json", "spike.matrix.json", "baseline.rules.yml", "sweep.policy.json", "queue.test.yml",
             "capture.json", "recovery.test.yml", "recovery.capture.json", "spike.test.yml", "spike.capture.json",
             "training.md", "training.json", "training.xml", "training-passing.zip",
-            "holdout.md", "holdout.json", "holdout.xml", "holdout-passing.zip",
+            "holdout.md", "holdout.json", "holdout.xml", "holdout-passing.zip", "winner-review.md", "winner-review.json",
         })
         training = json.loads((saved / "training.json").read_bytes())
         trained = [row for row in training["candidates"] if row["passed"]]
@@ -91,6 +93,48 @@ class HoldoutDemoTests(unittest.TestCase):
         self.assertNotIn("timeline_policy", evidence)
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required to create the two passing-rule archives")
+    def test_saved_winner_review_identifies_the_same_rules_and_distinct_incidents(self):
+        demo = self.cli("demo", "--holdout", "--output-dir", "published")
+        self.assertEqual(demo.returncode, 0, demo.stderr)
+        self.assertIn(b"winner-review.md", demo.stdout)
+        self.assertIn(b"winner-review.json", demo.stdout)
+        saved = self.root / "published"
+        docs = {"markdown": (saved / "winner-review.md").read_bytes(), "json": (saved / "winner-review.json").read_bytes()}
+        review = json.loads(docs["json"])
+        self.assertEqual(review["candidate"], DELAYED)
+        self.assertEqual(review["fixture_overlap"], {"status": "distinct", "shared_sha256": [], "unverified_count": 0})
+        self.assertEqual([(stage["archive"], stage["gate"]) for stage in review["stages"]],
+                         [("training-passing.zip", "strict"), ("holdout-passing.zip", "strict")])
+
+        expected_stages = (("training", 6, ["queue.test.yml", "recovery.test.yml"]), ("holdout", 3, ["spike.test.yml"]))
+        for stage, (stem, count, fixtures) in zip(review["stages"], expected_stages, strict=True):
+            machine = json.loads((saved / f"{stem}.json").read_bytes())
+            candidate, = [row for row in machine["candidates"] if row["name"] == DELAYED]
+            self.assertTrue(candidate["passed"])
+            self.assertEqual(stage["comparison"], candidate["comparison"])
+            self.assertEqual(stage["comparison"]["summary"]["after"], {"matched": count, "total": count})
+            self.assertEqual([fixture["path"] for fixture in stage["comparison"]["fixtures"]], fixtures)
+            for fmt in ("markdown", "json"):
+                evidence = self.cli("export-candidate", stage["archive"], "--candidate", DELAYED,
+                                    "--explain", "--format", fmt, cwd=saved)
+                self.assertEqual(evidence.returncode, 0, evidence.stderr)
+                self.assertEqual(stage["evidence_sha256"][fmt], hashlib.sha256(evidence.stdout).hexdigest())
+
+        extracted = self.root / "verified rules"
+        result = self.cli("export-candidate", "holdout-passing.zip", "--output-dir", extracted, cwd=saved)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(review["rule_sha256"], [hashlib.sha256((extracted / "rules-1.yml").read_bytes()).hexdigest()])
+        for archive in ("training-passing.zip", "holdout-passing.zip"):
+            (saved / archive).rename(self.root / archive)
+        shutil.rmtree(saved)
+        for fmt, document in docs.items():
+            regenerated = self.cli("export-candidate", "holdout-passing.zip", "--explain",
+                                   "--also-passed", "training-passing.zip", "--format", fmt,
+                                   promtool=self.root / "absent-engine")
+            self.assertEqual(regenerated.returncode, 0, regenerated.stderr)
+            self.assertEqual(regenerated.stdout, document)
+
     def test_fixed_demo_rejects_extra_modes_and_parameters_before_engine_lookup(self):
         for options in (["--candidate-for=2m"], ["--recovery"], ["--flapping"], ["--sweep"],
                         ["--for=1m"], ["--keep-firing-for=1m"], ["--save-passing"], ["--include-evidence"]):
@@ -101,6 +145,27 @@ class HoldoutDemoTests(unittest.TestCase):
                 self.assertFalse(demo.stdout)
                 self.assertNotIn(b"promtool executable not found", demo.stderr)
                 self.assertFalse((self.root / "unpublished").exists())
+
+    def test_failure_building_winner_json_keeps_both_reviews_unpublished(self):
+        destination = self.root / "unpublished"
+
+        def explain(workspace, args, *, stdout):
+            self.assertEqual(args[:5], ["export-candidate", "holdout-passing.zip", "--explain",
+                                        "--also-passed", "training-passing.zip"])
+            if args[-1] == "markdown":
+                stdout.write(b"# Completed Markdown review\n")
+                return subprocess.CompletedProcess(args, 0)
+            return subprocess.CompletedProcess(args, 2)
+
+        with (
+            patch("incident_to_promtool_demo.holdout.prepare_queue_traces",
+                  return_value=([], ["train.yml", "spike.yml"], ["train.json", "spike.json"])),
+            patch("incident_to_promtool_demo.holdout.compare_stage", return_value={"candidates": []}),
+            patch("incident_to_promtool_demo.holdout.run_demo_cli", side_effect=explain) as invoked,
+        ):
+            self.assertEqual(run_holdout_demo(self.scratch, "unused", destination), 2)
+        self.assertEqual(invoked.call_count, 2)
+        self.assertFalse(destination.exists())
 
     def test_summary_uses_observed_counts_and_firing_offsets(self):
         candidates = []
