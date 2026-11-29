@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from candidate_archive import PassingRulesWriter, check_candidate_name
+from candidate_archive import PassingRulesWriter, check_candidate_name, open_candidate_archive, rule_member
 from candidate_reports import candidate_junit_report, print_candidate_report
 from fixture_inputs import open_regular_input
 import incident_to_promtool as core
@@ -61,7 +61,7 @@ def test_ruleset(promtool, replay_fixtures, rules, side, label):
         raise ValueError(f"{label}: {exc}") from exc
 
 
-def sweep_candidates(variants):
+def sweep_candidates(variants, rule_paths):
     from rule_sweep import rule_duration_ms
 
     for values, rules in variants:
@@ -74,7 +74,34 @@ def sweep_candidates(variants):
                 "parameter_values": values,
                 "parameter_values_ms": {field: rule_duration_ms(value, field) for field, value in values.items()},
             }
-        yield name, rules, parameters
+        yield name, rule_paths, rules, parameters
+
+
+@contextmanager
+def candidate_rule_sets(args, candidates):
+    before, proposed = snapshot_rule_sets(args.before, candidates, args.rule_format)
+    if args.from_passing is not None:
+        with open_candidate_archive(args.from_passing) as source:
+            selected = source.select_candidates(args.select_candidate)
+            manifest = source.manifest
+            origin = {"path": str(args.from_passing), "gate": manifest["gate"],
+                      "candidate_count": len(manifest["candidates"])}
+            if "sweep" in manifest:
+                origin["sweep"] = manifest["sweep"]
+            cases = (
+                (row["name"], [rule_member(digest) for digest in row["rules"]], list(source.read_rules(row)), {})
+                for row in selected
+            )
+            yield before, cases, origin
+        return
+    if args.vary_alert is not None:
+        from rule_sweep import prepare_timing_sweep
+
+        variants = prepare_timing_sweep(before, args.vary_alert, args.pending_for, args.keep_firing_for)
+        cases = sweep_candidates(variants, args.before)
+    else:
+        cases = ((name, candidates[name], rules, {}) for name, rules in proposed.items())
+    yield before, cases, None
 
 
 def comparison_evidence(comparison):
@@ -86,42 +113,35 @@ def comparison_evidence(comparison):
 def evaluate_candidates(args, timing_index, passing_writer=None):
     candidates = group_candidates(args.candidate or ())
     fixtures, timelines, policy, inventory = core.load_comparison_inputs(args, timing_index)
-    before, proposed = snapshot_rule_sets(args.before, candidates, args.rule_format)
-    if args.vary_alert is not None:
-        from rule_sweep import prepare_timing_sweep
-
-        variants = prepare_timing_sweep(before, args.vary_alert, args.pending_for, args.keep_firing_for)
-        cases = sweep_candidates(variants)
-    else:
-        cases = ((name, rules, {}) for name, rules in proposed.items())
-    replay_fixtures, baseline_rules = core.comparison_replay_inputs(fixtures, [before] * len(fixtures), timelines)
-    promtool = core.require_promtool(args.promtool)
-
-    baseline_failures = test_ruleset(promtool, replay_fixtures, baseline_rules, "before", "baseline")
     results = []
-    for name, rules, parameters in cases:
-        failures = test_ruleset(
-            promtool, replay_fixtures, [rules] * len(replay_fixtures), "after", f"candidate {name!r}",
-        )
-        try:
-            comparison = core.evaluated_comparison_report(
-                fixtures, baseline_failures, failures, revisions=None, gate=args.gate, fixture_commit=None,
-                timelines=timelines, timeline_policy=policy, fixture_inputs=inventory,
+    with candidate_rule_sets(args, candidates) as (before, cases, origin):
+        replay_fixtures, baseline_rules = core.comparison_replay_inputs(fixtures, [before] * len(fixtures), timelines)
+        promtool = core.require_promtool(args.promtool)
+        baseline_failures = test_ruleset(promtool, replay_fixtures, baseline_rules, "before", "baseline")
+        for name, paths, rules, parameters in cases:
+            failures = test_ruleset(
+                promtool, replay_fixtures, [rules] * len(replay_fixtures), "after", f"candidate {name!r}",
             )
-        except (OSError, ValueError, TypeError) as exc:
-            raise ValueError(f"candidate {name!r}: {exc}") from exc
-        passed = core.comparison_passed(comparison)
-        if passed and passing_writer is not None:
-            passing_writer.add(name, rules, evidence=comparison_evidence(comparison) if args.include_evidence else None)
-        paths = args.before if args.vary_alert is not None else candidates[name]
-        results.append({
-            "name": name, "rule_files": [str(path) for path in paths],
-            "passed": passed, "comparison": comparison, **parameters,
-        })
+            try:
+                comparison = core.evaluated_comparison_report(
+                    fixtures, baseline_failures, failures, revisions=None, gate=args.gate, fixture_commit=None,
+                    timelines=timelines, timeline_policy=policy, fixture_inputs=inventory,
+                )
+            except (OSError, ValueError, TypeError) as exc:
+                raise ValueError(f"candidate {name!r}: {exc}") from exc
+            passed = core.comparison_passed(comparison)
+            if passed and passing_writer is not None:
+                passing_writer.add(name, rules, evidence=comparison_evidence(comparison) if args.include_evidence else None)
+            results.append({
+                "name": name, "rule_files": [str(path) for path in paths],
+                "passed": passed, "comparison": comparison, **parameters,
+            })
     report = {
         "schema_version": 1, "passed": all(row["passed"] for row in results),
         "baseline_rule_files": [str(path) for path in args.before], "candidates": results,
     }
+    if origin is not None:
+        report["candidate_archive"] = origin
     if args.vary_alert is not None:
         passing = [row for row in results if row["passed"]]
         if args.pending_for is not None and args.keep_firing_for is not None:
@@ -151,7 +171,7 @@ def staged_candidate_results(args, timing_index):
         with output, ZipFile(output, "w") as archive:
             writer = PassingRulesWriter(archive, include_evidence=args.include_evidence)
             fixtures, report = evaluate_candidates(args, timing_index, writer)
-            sweep = report.get("sweep")
+            sweep = report.get("sweep") or report.get("candidate_archive", {}).get("sweep")
             if sweep is not None:
                 fields = sweep["fields"] if "fields" in sweep else [sweep["field"]]
                 sweep = {"alertname": sweep["alertname"], "fields": fields}
@@ -162,7 +182,7 @@ def staged_candidate_results(args, timing_index):
 def candidates_main(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} compare-candidates",
-        description="Evaluate a baseline once and compare named rulesets or timing settings for one alert.",
+        description="Evaluate a baseline once against named rulesets, timing settings or archived passing candidates.",
     )
     parser.add_argument("fixtures", metavar="FIXTURE", type=Path, nargs="+",
                         help="incident fixture paths or their recorded names in --fixture-inputs-archive")
@@ -174,6 +194,10 @@ def candidates_main(argv):
     mode.add_argument("--vary-alert", metavar="ALERT",
                       help="vary for, keep_firing_for or both on the single matching baseline alert "
                            "(also the default --timeline-alertname with --timeline-end)")
+    mode.add_argument("--from-passing", metavar="ZIP", type=Path,
+                      help="re-evaluate native rules from a passing-rules archive against the current fixtures and gates")
+    parser.add_argument("--select-candidate", metavar="NAME", action="append",
+                        help="select an exact name from --from-passing (repeatable, default: all in archive order)")
     parser.add_argument("--for", dest="pending_for", metavar="DURATION", action="append",
                         help="test how long the condition must hold before firing (repeat for each value)")
     parser.add_argument("--keep-firing-for", metavar="DURATION", action="append",
@@ -181,7 +205,7 @@ def candidates_main(argv):
                              "(repeat for each value, or combine with --for to test all pairs)")
     core.add_working_input_options(parser)
     parser.add_argument("--rule-format", choices=("prometheus", "kubernetes"), default="prometheus",
-                        help="format for all baseline and candidate rule files (default: prometheus)")
+                        help="format for local rule files, including the baseline with --from-passing (default: prometheus)")
     core.add_comparison_timeline_options(parser, "fixture", path_type=Path)
     core.add_comparison_report_options(parser)
     parser.add_argument("--export-passing", type=Path, metavar="FILE.zip",
@@ -192,9 +216,13 @@ def candidates_main(argv):
     args = parser.parse_args(argv)
     if args.include_evidence and args.export_passing is None:
         parser.error("--include-evidence requires --export-passing FILE.zip")
+    if args.select_candidate is not None and args.from_passing is None:
+        parser.error("--select-candidate requires --from-passing ZIP")
     has_values = args.pending_for is not None or args.keep_firing_for is not None
     if has_values != (args.vary_alert is not None):
-        parser.error("use --vary-alert with --for, --keep-firing-for or both. These options cannot be combined with --candidate.")
+        incompatible = "--from-passing" if args.from_passing is not None else "--candidate"
+        parser.error("use --vary-alert with --for, --keep-firing-for or both. "
+                     f"These options cannot be combined with {incompatible}.")
     if (args.vary_alert is not None and args.timeline_end is not None
             and args.timeline_alertname is None and args.timeline_policy is None):
         args.timeline_alertname = args.vary_alert

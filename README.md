@@ -2,7 +2,7 @@
 
 Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
 
-How long should an alert wait before firing, and how long should it stay active after recovery? Of nine combinations tested on three synthetic payment queue incidents, only **`for: 1m` / `keep_firing_for: 1m`** ignores the brief spike, fires by 2m during a backlog, and clears in time without firing twice. Open its archived review to see the checkpoints and measured firing and recovery times. [Read the passing rule’s report](demo/recovery/example-review.md) · [See all nine candidates on GitHub](https://github.com/cynkai/incident-to-promtool/actions/runs/46289942140) · [Run the example](#try-your-own-alert-hold-times)
+Would an alert tuned on two past incidents page you during a brief spike? Two of nine settings passed both synthetic payment queue backlogs. On a third incident held out of tuning, the rule with no firing delay was firing at both 1m and 2m, when the alert should have been quiet. The rule with a one-minute delay stayed quiet at all three checkpoints. [Read the held-out comparison](demo/recovery/holdout-review.md) · [Run the example](#test-passing-rules-on-a-new-incident)
 
 ## Quickstart
 
@@ -67,7 +67,7 @@ incident-to-promtool export-candidate queue-review/passing-rules.zip --explain
 | 1m | Refires at 5m | **Pass** | Clears at 5m, due by 4m |
 | 2m | Misses 2m firing deadline | Misses 2m firing deadline | Misses 2m firing deadline |
 
-The table shows one reason each failing pair was rejected. Open `queue-review/review.md` for the first blocking checkpoint and timing check per pair, followed by the full firing and clearing observations.
+The table shows one reason each failing pair was rejected. Open `queue-review/review.md` for the first blocking checkpoint and timing check per pair, followed by the full firing and clearing observations. [Read the passing rule’s report](demo/recovery/example-review.md) · [See all nine candidates on GitHub](https://github.com/cynkai/incident-to-promtool/actions/runs/46289942140)
 
 Send `queue-review/passing-rules.zip` to a reviewer. With just the CLI, they can use `--explain` to read the recorded checkpoints, first firing, refires and recovery times. For this candidate the two sustained backlogs both triggered at **2m** and cleared at **8m** and **4m**. The brief spike passed all three quiet checkpoints.
 
@@ -80,6 +80,30 @@ incident-to-promtool export-candidate queue-review/passing-rules.zip --output-di
 To run it in a fork, open **Payment replay demo → Run workflow**, select `sweep`, enter `0s 1m 2m` in both duration lists and enable `save_passing`. The job extracts the sole passing rule, replays it against the three fixtures and compares both reports byte for byte with the archived evidence. Download `payment-queue-sweep` for the ZIP, the independent replay and the samples. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 For your own fixtures, use `compare-candidates --vary-alert NAME` with either option or both. Supplying one option leaves the other setting at its baseline value. To try just the retention values on two incidents, omit `--for` from the demo. [Replay your own rule](#경보-발화와-유지-시간을-함께-비교) · [View a completed retention comparison](https://github.com/cynkai/incident-to-promtool/actions/runs/46283043697)
+
+### Test passing rules on a new incident
+
+Two alert settings pass both sustained backlog incidents. Would either raise a false alarm during a brief spike? The holdout demo sets that third trace aside until the first comparison has finished. Run it locally with the CLI's `sweep` extra installed.
+
+```sh
+incident-to-promtool demo --holdout --output-dir queue-holdout
+```
+
+| Candidate saved after the first two incidents | State at 1m | State at 2m | State at 3m |
+| --- | --- | --- | --- |
+| `for=0s, keep_firing_for=1m` | Firing | Firing | Quiet |
+| `for=1m, keep_firing_for=1m` | Quiet | Quiet | Quiet |
+
+Open `training.md` and `holdout.md` inside `queue-holdout/` to see both decisions. To replay the second comparison yourself, run this inside that directory. It exits **1** because one of the two candidates fires on the spike.
+
+```sh
+incident-to-promtool compare-candidates spike.test.yml --capture-summary spike.capture.json \
+  --before baseline.rules.yml --from-passing training-passing.zip
+```
+
+Use the same command with your own fixtures and current baseline. It reads the tested rule bytes directly from the ZIP and evaluates the baseline once. To narrow the comparison, repeat `--select-candidate 'NAME'` for the names you want. [Archive replay options](#통과한-후보를-새-장애에서-재검사)
+
+To run it in a fork, select `holdout` in **Payment replay demo → Run workflow**. Download `payment-queue-holdout` for both comparisons, the incident inputs and the winning rule. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 ### Run the demos from a clone
 
@@ -326,6 +350,22 @@ incident-to-promtool export-candidate passing-rules.zip --output-dir review-copy
 ```
 
 `--explain`은 선택한 룰과 요청한 보고서의 SHA-256을 확인하고 저장된 결과를 출력합니다. 원본 장애 기록이나 `promtool`이 없는 곳에서도 사용할 수 있습니다. `review-copy/`에는 룰과 함께 `review.md`, `review.json`이 저장됩니다. 기존 룰 전용 ZIP(v1)은 목록 조회와 YAML 추출을 지원합니다. 보고서를 포함하려면 원본 입력으로 비교를 다시 실행해 `--include-evidence`가 적용된 ZIP(v2)을 만드세요.
+
+#### 통과한 후보를 새 장애에서 재검사
+
+`compare-candidates --from-passing ZIP`은 ZIP에 보관된 후보를 새 fixture와 이번 실행의 조건으로 검사합니다. `--before`에는 현재 기준 룰을 지정합니다. 룰 전용 ZIP(v1)과 판정 보고서를 포함한 ZIP(v2)을 모두 읽습니다. 이전 실행의 타이밍 제한을 이번 장애에서도 쓰려면 `--timeline-policy` 또는 개별 타이밍 조건을 지정하세요. 기본 체크포인트 게이트는 `strict`입니다.
+
+다음 예제는 `demo --holdout`이 저장한 `queue-holdout/`에서 실행합니다. 첫 두 장애에서 통과한 후보 중 하나를 골라 짧은 급증에 대해 다시 검사하고, 새 판정 근거를 보관합니다.
+
+```sh
+incident-to-promtool compare-candidates spike.test.yml --capture-summary spike.capture.json \
+  --before baseline.rules.yml --from-passing training-passing.zip \
+  --select-candidate 'for=1m, keep_firing_for=1m' \
+  --json-report spike-review.json --export-passing spike-passing.zip --include-evidence
+incident-to-promtool export-candidate spike-passing.zip --explain
+```
+
+`--select-candidate`를 생략하면 모든 후보를 보관 순서로 검사합니다. `--export-passing`은 이번 검사에서 통과한 후보만 새 ZIP에 저장합니다. 위 `spike-passing.zip`의 보고서는 급증 사례의 체크포인트 3개를 다루며, 앞선 두 장애의 측정값은 `training-passing.zip`에서 볼 수 있습니다.
 
 ### 알람 발화 타임라인
 

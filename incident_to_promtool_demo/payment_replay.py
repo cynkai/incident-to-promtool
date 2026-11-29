@@ -63,6 +63,9 @@ def demo_main(argv):
     mode.add_argument("--sweep", action="store_true",
                       help="test alert durations against payment queue incidents (requires the sweep extra). "
                            "The demo succeeds when all settings have been evaluated.")
+    mode.add_argument("--holdout", action="store_true",
+                      help="test nine queue alert settings on two incidents, then replay the passing rules on a "
+                           "separate short spike (requires the sweep extra)")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -105,6 +108,10 @@ def demo_main(argv):
     try:
         with TemporaryDirectory(prefix="incident-payment-") as temporary:
             workspace = Path(temporary)
+            if args.holdout:
+                from .holdout import run_holdout_demo
+
+                return run_holdout_demo(workspace, promtool, args.output_dir)
             if args.sweep:
                 from .sweep import run_sweep_demo
 
