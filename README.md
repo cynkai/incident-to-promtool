@@ -1,10 +1,50 @@
 # Incident to Promtool
 
-Turn a past Prometheus incident into a pull request check.
+Find out whether a proposed Prometheus alert rule would have paged in time during a past incident. Replay the captured samples with `promtool`, compare when each rule first fires, and run the same check on pull requests.
+
+[View the payment replay on GitHub](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 ## Quickstart
 
-Clone the repository and run the demo.
+### Install the CLI from GitHub
+
+With Python 3.10+, Git, and `promtool` 3.9+ on your `PATH`, run these commands from any directory. The installation includes a synthetic payment incident and its alert rules, so the demo runs offline.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install 'git+https://github.com/cynkai/incident-to-promtool.git'
+incident-to-promtool demo --output-dir payment-demo
+```
+
+The ten-minute replay checks that `PaymentErrorsHigh` is quiet at **1m30s** and firing at **7m**. It also measures first firing against a **7m** deadline. Times are measured from the start of replay.
+
+| Rule | Checkpoints matched | First firing | Deadline |
+| --- | ---: | ---: | --- |
+| Baseline (`for: 6m`) | 1/2 | 9m30s | Missed |
+| Default candidate (`for: 2m`) | 2/2 | 5m30s | Met |
+
+Try two hold times one second apart. The rule evaluates every 30 seconds. With `3m30s` it fires exactly at **7m**. With `3m31s` it first fires at **7m30s**, and the command exits **1**.
+
+```sh
+incident-to-promtool demo --candidate-for 3m30s --output-dir on-time
+incident-to-promtool demo --candidate-for 3m31s --output-dir late
+```
+
+Both runs save the fixture, rules, capture summary, and Markdown, JSON, and JUnit reports. Use a new output directory for each run. To use a particular binary, add `--promtool /path/to/promtool`. To try your own rule, edit `late/after.rules.yml` and run the same checks from that directory.
+
+```sh
+cd late
+incident-to-promtool compare payment.test.yml --capture-summary capture.json \
+  --before before.rules.yml --after after.rules.yml \
+  --timeline-alertname PaymentErrorsHigh --timeline-end 10m --timeline-fire-by 7m
+```
+
+To try a hold time in a fork, open **Actions → Payment replay demo → Run workflow** and set `candidate_for`. Open the job summary to see when the alert fired. For a completed comparison, download the `payment-replay` artifact from the run to get the inputs, rules, and reports.
+
+### Run the demos from a clone
+
+On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
 git clone https://github.com/cynkai/incident-to-promtool.git
@@ -12,47 +52,47 @@ cd incident-to-promtool
 bash scripts/demo.sh
 ```
 
-The demo replays synthetic payment metrics without a Prometheus server. It checks that the alert stays quiet before the outage and is firing five minutes after it starts. The original rule matches **1/2** checkpoints. The revised rule matches **2/2** and passes the check.
-
 Run `bash scripts/demo.sh --timing` for the same offline payment replay with a seven-minute firing deadline. [Payment timing demo](#발화-기한-예제)
+
+Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
+
+### Check a rule change in CI
 
 Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
 When a rule change fails replay, GitHub Checks shows the alert and the failed checkpoint, timing limit or sample coverage check. The report includes a replay command pinned to the same Git commits. If CI generated the fixture, set `archive-working-inputs: 'true'` and save `replay.sh` and `working-inputs.zip` together. From a clone with the recorded commits, run `sh /path/to/replay.sh` to reproduce the check with the original samples. [Pull request checks](#github-actions에서-pr-검사) · [Save CI-generated fixtures](#ci에서-생성한-입력까지-보관하기)
 
-Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
-
 Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a directory. Add `--changed-since REF` to check bundles added or changed since a baseline commit. For large batches, the GitHub Action shows failures first in the step summary and provides the full report through `report-path`. [Directory verification](#git-디렉터리에서-번들-찾기) · [PR workflow](#pr에서-새-번들-검증)
-
-Rule replay uses Python 3.10+ and `promtool` 3.9+. With no local `promtool`, the demo downloads and verifies a pinned binary on Linux x64. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-### Install the CLI from GitHub
-
-Install the command in a Python virtual environment.
-
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install 'git+https://github.com/cynkai/incident-to-promtool.git'
-```
-
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ git+https://github.com/cynkai/incident-to-promtool.git'`. Install `promtool` 3.9+ separately for rule comparisons. From the cloned repository, try the installed command on the demo files.
-
-```sh
-mkdir -p demo/generated
-incident-to-promtool demo/demo.json --matrix demo/incident.matrix.json \
-  --output demo/generated/installed.test.yml
-incident-to-promtool compare demo/generated/installed.test.yml \
-  --before demo/before.rules.yml --after demo/after.rules.yml
-```
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ git+https://github.com/cynkai/incident-to-promtool.git'`.
 
 장애 구간의 시계열과 팀이 정한 알람 기대 동작으로 `promtool` 테스트 파일을 만듭니다. 같은 데이터에서 기존 룰과 수정 룰을 비교해 PR에 붙일 Markdown 리포트를 만들고, 테스트 파일을 커밋해 이후 변경에도 같은 검사를 실행할 수 있습니다.
 
 ## 결제 장애 예제 실행
 
-저장소 루트에서 `bash scripts/demo.sh`로 데모를 바로 실행하거나 아래 단계를 차례로 실행할 수 있습니다. 수동 실행에는 Python 3.10 이상과 `promtool` 3.9 이상이 필요합니다. 예제는 `alarm-study`의 결제 장애에서 착안한 합성 데이터입니다. [alarm-study](https://github.com/cynkai/alarm-study)
+설치한 CLI에서 `incident-to-promtool demo --output-dir payment-demo`를 실행하면 합성 결제 장애에서 `PaymentErrorsHigh`가 언제 발화하는지 볼 수 있습니다. 필요한 시계열과 룰은 패키지에 들어 있습니다. 재생 시작부터 10분 동안 기준 룰(`for: 6m`)은 기대 동작 두 개 중 하나를 충족하고 `9m30s`에 처음 발화합니다. 기본 후보(`for: 2m`)는 두 개 모두 충족하고 `5m30s`에 발화해 `7m` 기한을 지킵니다. [CLI 설치](#install-the-cli-from-github)
+
+이 룰의 평가 간격은 30초입니다. 아래 첫 번째 후보는 정확히 `7m`에 발화합니다. 대기 시간을 1초 늘린 두 번째 후보는 다음 평가 시점인 `7m30s`에 발화해 종료 코드 `1`과 실패 보고서를 남깁니다.
+
+```sh
+incident-to-promtool demo --candidate-for 3m30s --output-dir payment-on-time
+incident-to-promtool demo --candidate-for 3m31s --output-dir payment-late
+```
+
+각 출력 디렉터리는 새 경로여야 합니다. 안에는 시나리오와 시계열 원본(`demo.json`, `incident.matrix.json`), 두 룰(`before.rules.yml`, `after.rules.yml`), 테스트와 캡처 요약(`payment.test.yml`, `capture.json`), 결과(`review.md`, `review.json`, `review.xml`)가 저장됩니다. `after.rules.yml`을 수정한 뒤 같은 입력과 발화 기한으로 다시 검사할 수 있습니다. 실행 파일을 직접 지정하려면 `--promtool /경로/promtool`을 추가하세요.
+
+```sh
+cd payment-late
+incident-to-promtool compare payment.test.yml --capture-summary capture.json \
+  --before before.rules.yml --after after.rules.yml \
+  --timeline-alertname PaymentErrorsHigh --timeline-end 10m --timeline-fire-by 7m
+```
+
+### 저장소에서 예제 실행
+
+저장소 루트에서 `bash scripts/demo.sh`로 데모를 실행하거나 아래 단계를 차례로 실행할 수 있습니다. 수동 실행에는 Python 3.10 이상과 `promtool` 3.9 이상이 필요합니다. 예제는 `alarm-study`의 결제 장애에서 착안한 합성 데이터입니다. [alarm-study](https://github.com/cynkai/alarm-study)
 
 ```sh
 mkdir -p demo/generated

@@ -22,3 +22,11 @@ Issues = "https://github.com/cynkai/incident-to-promtool/issues"
 
 [tool.setuptools]
 py-modules = ["incident_to_promtool", "kubernetes_rules", "capture_planner", "fixture_inputs", "fixture_archive"]
+packages = ["incident_to_promtool_demo", "incident_to_promtool_demo.samples"]
+include-package-data = false
+
+[tool.setuptools.package-dir]
+"incident_to_promtool_demo.samples" = "demo"
+
+[tool.setuptools.package-data]
+"incident_to_promtool_demo.samples" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]

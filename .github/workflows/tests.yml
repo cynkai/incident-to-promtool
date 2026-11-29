@@ -148,19 +148,60 @@ jobs:
                   "inter-sample gap", "2025-01-01T00:00:30+00:00", "2025-01-01T00:01:30+00:00", "60s", "45s",
               ))
           PY
-      - name: Smoke test the installed wheel
+      - name: Build the wheel from the source distribution and smoke test the installed CLI
         if: matrix.version == '3.11.0'
         run: |
           smoke=$(mktemp -d "$RUNNER_TEMP/wheel-smoke.XXXXXXXX")
-          "$RUNNER_TEMP/test-venv/bin/python" -m pip wheel --no-deps --wheel-dir "$smoke/wheels" .
-          wheels=("$smoke"/wheels/*.whl)
+          build_python="$RUNNER_TEMP/test-venv/bin/python"
+          "$build_python" -m pip install --disable-pip-version-check 'build==1.3.0'
+          # The default build creates an sdist, then builds the wheel from the unpacked sdist.
+          "$build_python" -m build --outdir "$smoke/dist"
+          wheels=("$smoke"/dist/*.whl)
           [[ ${#wheels[@]} -eq 1 && -f ${wheels[0]} ]]
           python3 -m venv "$smoke/venv"
-          "$smoke/venv/bin/python" -m pip install "${wheels[0]}[kubernetes]"
+          "$smoke/venv/bin/python" -m pip install --no-index --no-deps "${wheels[0]}"
+          cli="$smoke/venv/bin/incident-to-promtool"
+          mkdir "$smoke/no-checkout"
+          (
+            cd "$smoke/no-checkout"
+            checkout="$GITHUB_WORKSPACE"
+            unset GITHUB_WORKSPACE GITHUB_ACTION_PATH PYTHONPATH PROMTOOL
+            export PATH="$RUNNER_TEMP:$PATH"
+            "$cli" demo > "$smoke/default.md"
+            test -z "$(ls -A)"
+            "$cli" demo --output-dir fixed > /dev/null
+            status=0
+            "$cli" demo --candidate-for 6m --promtool "$RUNNER_TEMP/promtool" --output-dir delayed > /dev/null || status=$?
+            test "$status" -eq 1
 
+            "$smoke/venv/bin/python" -I - "$checkout" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          for case, matched, fired_at in (("fixed", 2, 330_000), ("delayed", 1, 570_000)):
+              saved = Path(case)
+              report = json.loads((saved / "review.json").read_bytes())
+              assert report["summary"]["after"] == {"matched": matched, "total": 2}
+              group, = report["timeline"]["groups"]
+              assert group["after"]["first_firing_offset_ms"] == fired_at
+              assert all(os.fsencode(sys.argv[1]) not in file.read_bytes() for file in saved.iterdir())
+          PY
+
+            cp -R delayed "$smoke/copied case"
+            cd "$smoke/copied case"
+            status=0
+            "$cli" compare payment.test.yml --before before.rules.yml --after after.rules.yml \
+              --capture-summary capture.json --timeline-alertname PaymentErrorsHigh --timeline-end 10m \
+              --timeline-fire-by 7m --json-report replay.json > /dev/null || status=$?
+            test "$status" -eq 1
+            cmp -- review.json replay.json
+          )
+
+          "$smoke/venv/bin/python" -m pip install "${wheels[0]}[kubernetes]"
           cd "$smoke"
           demo="$GITHUB_WORKSPACE/demo"
-          cli="$smoke/venv/bin/incident-to-promtool"
           "$cli" snapshot "$demo/alertmanager.incident.json" --matrix "$demo/incident.matrix.json" \
             --output payment.matrix.json
           "$cli" inspect "$demo/alertmanager.incident.json" --matrix payment.matrix.json \

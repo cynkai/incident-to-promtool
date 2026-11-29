@@ -1,6 +1,5 @@
 """Build and replay the sample coverage example for demo.sh."""
 
-from contextlib import ExitStack
 import json
 from pathlib import Path
 import shutil
@@ -10,24 +9,14 @@ from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from incident_to_promtool_demo.export_example import export_example
+
+
 DEMO = ROOT / "demo"
 CLI = [sys.executable, str(ROOT / "incident_to_promtool.py")]
-
-
-def export_example(example, destination):
-    # Reserve the new directory before publishing any files. A competing run
-    # must leave its contents to the process that created it.
-    with ExitStack() as rollback:
-        destination.mkdir()
-        rollback.callback(destination.rmdir)
-        for name in ("complete.zip", "sparse.zip", "coverage.policy.json", "candidate.rules.yml",
-                     "review.md", "review.json", "review.xml"):
-            source = example / name
-            target = destination / name
-            with source.open("rb") as original, target.open("xb") as output:
-                rollback.callback(target.unlink)
-                shutil.copyfileobj(original, output)
-        rollback.pop_all()
+COVERAGE_FILES = ("complete.zip", "sparse.zip", "coverage.policy.json", "candidate.rules.yml",
+                  "review.md", "review.json", "review.xml")
 
 
 def run_demo(scratch, promtool, destination):
@@ -70,7 +59,7 @@ def run_demo(scratch, promtool, destination):
             or gap_results != [("complete.zip", True), ("sparse.zip", False)]):
         raise ValueError("Expected four matched checkpoints and only the sparse bundle's gap check to fail.")
     if destination is not None:
-        export_example(example, destination)
+        export_example(example, destination, COVERAGE_FILES)
         print(f"Saved replay inputs and reports to {destination}.", file=sys.stderr)
     sys.stdout.buffer.write(markdown.read_bytes())
 

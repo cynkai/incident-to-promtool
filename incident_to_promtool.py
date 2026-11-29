@@ -3308,6 +3308,10 @@ def verify_inputs_main(argv):
 
 
 def main():
+    if sys.argv[1:2] == ["demo"]:
+        from incident_to_promtool_demo.payment_replay import demo_main
+
+        return demo_main(sys.argv[2:])
     if sys.argv[1:2] == ["bundle"]:
         return bundle_main(sys.argv[2:])
     if sys.argv[1:2] == ["verify-bundle"]:
@@ -3331,7 +3335,8 @@ def main():
     if sys.argv[1:2] == ["export-rules"]:
         return export_rules_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
-        description=__doc__, epilog="See bundle --help for portable captures, verify-bundle --help for archive checks, "
+        description=__doc__, epilog="Try demo --help to replay the bundled payment incident. "
+        "See bundle --help for portable captures, verify-bundle --help for archive checks, "
         "verify-inputs --help to check local replay inputs, pack-inputs --help to archive them, "
         "plan-capture --help for metric selectors, "
         "snapshot --help for sample capture, "
