@@ -24,7 +24,8 @@ Issues = "https://github.com/cynkai/incident-to-promtool/issues"
 [tool.setuptools]
 py-modules = ["incident_to_promtool", "kubernetes_rules", "capture_planner", "fixture_inputs", "fixture_archive",
               "candidate_comparison", "candidate_reports", "candidate_archive", "candidate_export",
-              "candidate_review", "candidate_review_report", "candidate_diff", "rule_sweep"]
+              "candidate_review", "candidate_review_report", "candidate_diff",
+              "candidate_state", "candidate_state_report", "rule_sweep"]
 packages = ["incident_to_promtool_demo", "incident_to_promtool_demo.samples", "incident_to_promtool_demo.samples.recovery"]
 include-package-data = false
 
