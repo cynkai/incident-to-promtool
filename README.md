@@ -2,7 +2,7 @@
 
 Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
 
-How long should an alert wait before firing, and how long should it stay active after recovery? Of nine combinations tested on three synthetic payment queue incidents, only **`for: 1m` / `keep_firing_for: 1m`** ignores the brief spike, fires by 2m during a backlog, and clears in time without firing twice. The completed run includes the passing YAML and its replay against all nine checkpoints. [See the comparison and exported rule](https://github.com/cynkai/incident-to-promtool/actions/runs/46288902925) · [Run the example](#try-your-own-alert-hold-times)
+How long should an alert wait before firing, and how long should it stay active after recovery? Of nine combinations tested on three synthetic payment queue incidents, only **`for: 1m` / `keep_firing_for: 1m`** ignores the brief spike, fires by 2m during a backlog, and clears in time without firing twice. Open its archived review to see the checkpoints and measured firing and recovery times. [Read the passing rule’s report](demo/recovery/example-review.md) · [See all nine candidates on GitHub](https://github.com/cynkai/incident-to-promtool/actions/runs/46289942140) · [Run the example](#try-your-own-alert-hold-times)
 
 ## Quickstart
 
