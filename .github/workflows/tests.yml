@@ -204,6 +204,14 @@ jobs:
             "$cli" demo --flapping --output-dir "queue dip" > "$smoke/flapping.md"
             grep -Fx '| bridge | 3/3 | 120s | 0 | — | 540s | Passed |' "$smoke/flapping.md"
             test -s "queue dip/review.xml"
+            (
+              cd "queue dip"
+              status=0
+              "$cli" compare-candidates queue.test.yml --before baseline.rules.yml \
+                --vary-alert PaymentQueueBacklog --keep-firing-for 1m > /dev/null 2> no-yaml.txt || status=$?
+              test "$status" -eq 2
+              grep -F '[sweep]' no-yaml.txt
+            )
             "$cli" demo --output-dir fixed > /dev/null
             status=0
             "$cli" demo --candidate-for 6m --promtool "$RUNNER_TEMP/promtool" --output-dir delayed > /dev/null || status=$?
@@ -259,6 +267,34 @@ jobs:
             cmp -- review.json replay.json
           )
 
+          "$smoke/venv/bin/python" -m pip install "${wheels[0]}[sweep]"
+          (
+            cd "$smoke/no-checkout/queue dip"
+            unset PYTHONPATH
+            status=0
+            "$cli" compare-candidates queue.test.yml --before baseline.rules.yml --capture-summary capture.json \
+              --vary-alert PaymentQueueBacklog --keep-firing-for 0 --keep-firing-for 1m \
+              --keep-firing-for 120s --keep-firing-for 4m --timeline-end 12m --timeline-fire-by 2m \
+              --timeline-resolve-by 9m --timeline-max-refires 0 --promtool "$RUNNER_TEMP/promtool" \
+              --json-report sweep.json --junit-report sweep.xml > sweep.md || status=$?
+            test "$status" -eq 1
+            "$cli" demo --sweep --promtool "$RUNNER_TEMP/promtool" --output-dir two-incidents > public-demo.md
+            "$smoke/venv/bin/python" -I - <<'PY'
+          import json
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = json.loads(Path("sweep.json").read_bytes())
+          assert report["sweep"]["passing_values"] == ["1m", "120s"]
+          assert [row["name"] for row in report["candidates"]] == ["0", "1m", "120s", "4m"]
+          assert [row["parameter_value_ms"] for row in report["candidates"]] == [0, 60_000, 120_000, 240_000]
+          junit = ElementTree.parse("sweep.xml").getroot()
+          assert (junit.get("tests"), junit.get("failures")) == ("16", "2")
+          public = json.loads(Path("two-incidents/review.json").read_bytes())
+          assert public["sweep"]["passing_values"] == ["1m"]
+          assert len(public["candidates"][0]["comparison"]["fixtures"]) == 2
+          PY
+          )
           "$smoke/venv/bin/python" -m pip install "${wheels[0]}[kubernetes]"
           cd "$smoke"
           demo="$GITHUB_WORKSPACE/demo"

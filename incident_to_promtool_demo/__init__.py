@@ -26,7 +26,7 @@ def run_demo_cli(workspace, arguments, *, stdout, check=False):
     )
 
 
-def capture_demo_fixture(workspace, config, fixture):
-    with (workspace / "capture.json").open("wb") as summary:
-        run_demo_cli(workspace, [config, "--matrix", "incident.matrix.json", "--output", fixture,
-                                 "--summary-format", "json"], stdout=summary, check=True)
+def capture_demo_fixture(workspace, config, fixture, *, matrix="incident.matrix.json", summary="capture.json"):
+    with (workspace / summary).open("wb") as output:
+        run_demo_cli(workspace, [config, "--matrix", matrix, "--output", fixture,
+                                 "--summary-format", "json"], stdout=output, check=True)

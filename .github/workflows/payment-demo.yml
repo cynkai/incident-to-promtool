@@ -1,5 +1,5 @@
 name: Payment replay demo
-run-name: ${{ (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario) || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
+run-name: ${{ inputs.scenario == 'sweep' && format('Payment queue retention sweep ({0})', inputs.keep_firing_for_values) || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario) || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
 
 on:
   workflow_dispatch:
@@ -13,6 +13,7 @@ on:
           - firing
           - recovery
           - flapping
+          - sweep
       candidate_for:
         description: 'Firing scenario only. How long the condition must hold. Try 2m or 6m.'
         required: true
@@ -22,6 +23,10 @@ on:
         description: 'Firing scenario only. Also compare the requested hold with the default 2m candidate.'
         type: boolean
         default: false
+      keep_firing_for_values:
+        description: 'Sweep only. Enter keep_firing_for durations on one line, separated by spaces or tabs.'
+        type: string
+        default: '0s 1m 2m 4m'
 
 permissions:
   contents: read
@@ -105,7 +110,7 @@ jobs:
 
   queue:
     name: Replay payment queue ${{ inputs.scenario }}
-    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' }}
+    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -116,11 +121,41 @@ jobs:
         run: bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
 
       - name: Compare the queue alert rules
+        if: ${{ inputs.scenario != 'sweep' }}
         env:
           SCENARIO: ${{ inputs.scenario }}
         run: |
           python3 incident_to_promtool.py demo "--$SCENARIO" --promtool "$RUNNER_TEMP/promtool" \
             --output-dir "$RUNNER_TEMP/queue-replay" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install the YAML parser for varying alert rules
+        if: ${{ inputs.scenario == 'sweep' }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/queue-sweep-venv"
+          "$RUNNER_TEMP/queue-sweep-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
+
+      - name: Sweep queue alert retention times
+        if: ${{ inputs.scenario == 'sweep' }}
+        env:
+          KEEP_FIRING_FOR_VALUES: ${{ inputs.keep_firing_for_values }}
+        shell: bash
+        run: |
+          if [[ "$KEEP_FIRING_FOR_VALUES" == *$'\n'* || "$KEEP_FIRING_FOR_VALUES" == *$'\r'* ]]; then
+            echo 'Enter keep_firing_for durations on a single line.' >&2
+            exit 2
+          fi
+          IFS=$' \t' read -r -a values <<< "$KEEP_FIRING_FOR_VALUES"
+          if (( ${#values[@]} == 0 )); then
+            echo 'Enter at least one keep_firing_for duration.' >&2
+            exit 2
+          fi
+          options=()
+          for value in "${values[@]}"; do
+            options+=("--keep-firing-for=$value")
+          done
+
+          "$RUNNER_TEMP/queue-sweep-venv/bin/python" incident_to_promtool.py demo --sweep "${options[@]}" \
+            --output-dir "$RUNNER_TEMP/queue-replay" --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the samples, rules, and comparison reports
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

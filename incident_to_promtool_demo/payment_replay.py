@@ -51,8 +51,7 @@ def run_payment_replay(workspace, hold, promtool):
 def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
-        description="Replay a captured payment error spike and check whether the candidate alert fires by 7m, "
-                    "or use --recovery or --flapping to replay a payment queue incident.",
+        description="Replay a payment alert or explore queue recovery, refiring and keep_firing_for durations.",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--candidate-for", metavar="DURATION",
@@ -61,10 +60,16 @@ def demo_main(argv):
                       help="demonstrate the 4m recovery deadline and succeed when only the held alert clears late")
     mode.add_argument("--flapping", action="store_true",
                       help="compare three alert retention choices across a brief queue dip and the final drain")
+    mode.add_argument("--sweep", action="store_true",
+                      help="test keep_firing_for durations against both payment queue incidents")
+    parser.add_argument("--keep-firing-for", metavar="DURATION", action="append",
+                        help="duration to test with --sweep (repeat for each value, default: 0s, 1m, 2m, 4m)")
     parser.add_argument("--output-dir", type=Path, metavar="NEW", help="save the replay inputs and reports in a new directory")
     parser.add_argument("--promtool", metavar="PATH", default=os.environ.get("PROMTOOL") or "promtool",
                         help="promtool executable or path (default: PROMTOOL or promtool on PATH)")
     args = parser.parse_args(argv)
+    if args.keep_firing_for is not None and not args.sweep:
+        parser.error("--keep-firing-for requires --sweep")
     candidate_for = args.candidate_for if args.candidate_for is not None else "2m"
     try:
         hold_ms = cli.duration_ms(candidate_for)
@@ -82,6 +87,10 @@ def demo_main(argv):
     try:
         with TemporaryDirectory(prefix="incident-payment-") as temporary:
             workspace = Path(temporary)
+            if args.sweep:
+                from .sweep import run_sweep_demo
+
+                return run_sweep_demo(workspace, promtool, args.output_dir, args.keep_firing_for)
             if args.recovery or args.flapping:
                 from .recovery import run_queue_demo
 

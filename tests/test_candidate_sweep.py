@@ -1,0 +1,201 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from xml.etree import ElementTree
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "incident_to_promtool.py"
+SAMPLES = ROOT / "demo" / "recovery"
+PROMTOOL = shutil.which(os.environ.get("PROMTOOL", "promtool"))
+ALERT = "PaymentQueueBacklog"
+FIXTURE, CAPTURE, RULES = "queue.test.yml", "capture.json", "baseline.rules.yml"
+CHECKS = [
+    FIXTURE, "--capture-summary", CAPTURE, "--timeline-end", "12m",
+    "--timeline-fire-by", "2m", "--timeline-resolve-by", "9m", "--timeline-max-refires", "0",
+]
+
+
+def cli(directory, *arguments):
+    return subprocess.run([sys.executable, CLI, *arguments], cwd=directory, capture_output=True, text=True, timeout=30)
+
+
+@unittest.skipUnless(PROMTOOL and importlib.util.find_spec("yaml"), "promtool and PyYAML are required for a sweep")
+class CandidateSweepTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "capture"
+        self.source.mkdir()
+        shutil.copyfile(SAMPLES / RULES, self.source / RULES)
+        capture = cli(self.source, SAMPLES / "flapping.incident.json", "--matrix", SAMPLES / "flapping.matrix.json",
+                      "--output", FIXTURE, "--summary-format=json")
+        self.assertEqual(capture.returncode, 0, capture.stderr)
+        (self.source / CAPTURE).write_text(capture.stdout, encoding="utf-8")
+        self.machine, self.junit = self.root / "review.json", self.root / "review.xml"
+        self.log = self.root / "calls"
+
+    def proxy(self, *, fail_at=None):
+        executable = self.root / "counting promtool"
+        calls = shlex.quote(str(self.log))
+        script = f'#!/bin/sh\nprintf "%s\\n" "$3" >> {calls}\n'
+        if fail_at is not None:
+            script += f'if [ "$(wc -l < {calls})" -eq {fail_at} ]; then echo "test engine failure" >&2; exit 2; fi\n'
+        executable.write_text(script + f'exec {shlex.quote(PROMTOOL)} "$@"\n', encoding="utf-8")
+        executable.chmod(0o755)
+        return executable
+
+    def compare(self, options, *, directory=None, rules=RULES, promtool=PROMTOOL):
+        return cli(directory or self.source, "compare-candidates", *CHECKS, "--before", rules, *options,
+                   "--promtool", promtool, "--json-report", self.machine, "--junit-report", self.junit)
+
+    def test_queue_sweep_matches_independent_rule_replays_without_changing_sources(self):
+        values = ["0s", "1m", "2m", "4m"]
+        options = ["--vary-alert", ALERT, *(arg for value in values for arg in ("--keep-firing-for", value))]
+        original = {path.name: path.read_bytes() for path in self.source.iterdir()}
+        result = self.compare(options, promtool=self.proxy())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        calls = [Path(arg.removeprefix("--junit=")).parent.name for arg in self.log.read_text().splitlines()]
+        self.assertEqual(calls, ["before", "after", "after", "after", "after"])
+        self.assertEqual({path.name: path.read_bytes() for path in self.source.iterdir()}, original)
+
+        report = json.loads(self.machine.read_bytes())
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["sweep"], {
+            "field": "keep_firing_for", "alertname": ALERT, "passing_values": ["1m", "2m"],
+        })
+        self.assertEqual([row["name"] for row in report["candidates"]], values)
+        self.assertEqual([row["parameter_value_ms"] for row in report["candidates"]], [0, 60_000, 120_000, 240_000])
+        cases = ElementTree.parse(self.junit).findall(".//testcase")
+        self.assertEqual((len(cases), sum(case.find("failure") is not None for case in cases)), (16, 2))
+        observed = [(420_000, 1), (480_000, 0), (540_000, 0), (660_000, 0)]
+        for row, (clears_at, refires) in zip(report["candidates"], observed, strict=True):
+            with self.subTest(hold=row["name"]):
+                self.assertEqual(row["rule_files"], [RULES])
+                explicit_rules = self.root / "explicit.rules.yml"
+                explicit_rules.write_bytes(original[RULES] + f"        keep_firing_for: {row['name']}\n".encode())
+                review = self.root / f"{row['name']}.json"
+                single = cli(self.source, "compare", *CHECKS, "--timeline-alertname", ALERT, "--before", RULES,
+                             "--after", explicit_rules, "--promtool", PROMTOOL, "--json-report", review)
+                self.assertEqual(single.returncode, int(not row["passed"]), single.stderr)
+                comparison = row["comparison"]
+                self.assertEqual(comparison, json.loads(review.read_bytes()))
+                self.assertEqual(comparison["summary"]["after"], {"matched": 3, "total": 3})
+                timeline = comparison["timeline"]
+                self.assertEqual(timeline["resolution_gate"]["groups"][0]["after_resolved_offset_ms"], clears_at)
+                group = timeline["refire_gate"]["groups"][0]
+                self.assertEqual((group["after_refires"], group["first_excess_refire_offset_ms"]),
+                                 (refires, 300_000 if refires else None))
+
+    def test_hold_must_meet_the_policy_for_both_incidents(self):
+        recovery = "short recovery.test.yml"
+        capture = cli(self.source, SAMPLES / "incident.json", "--matrix", SAMPLES / "incident.matrix.json",
+                      "--output", recovery)
+        self.assertEqual(capture.returncode, 0, capture.stderr)
+        policy = self.source / "timing policy.json"
+        # Checks are intentionally ordered differently from the fixture arguments.
+        policy.write_text(json.dumps({"schema_version": 1, "checks": [
+            {"source": recovery, "alertname": ALERT, "end": "6m", "fire_by": "2m", "resolve_by": "4m"},
+            {"source": FIXTURE, "alertname": ALERT, "end": "12m", "fire_by": "2m", "resolve_by": "9m", "max_refires": 0},
+        ]}), encoding="utf-8")
+        result = cli(self.source, "compare-candidates", FIXTURE, recovery, "--before", RULES,
+                     "--vary-alert", ALERT, "--keep-firing-for", "1m", "--keep-firing-for", "2m",
+                     "--timeline-policy", policy.name, "--promtool", self.proxy(), "--json-report", self.machine)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        calls = [Path(arg.removeprefix("--junit=")).parent.name for arg in self.log.read_text().splitlines()]
+        self.assertEqual(calls, ["before", "after", "after"])
+
+        report = json.loads(self.machine.read_bytes())
+        self.assertEqual(report["sweep"]["passing_values"], ["1m"])
+        self.assertFalse(report["passed"])
+        first, second = report["candidates"]
+        self.assertEqual([(row["name"], row["passed"]) for row in (first, second)], [("1m", True), ("2m", False)])
+        for row, clear_times in ((first, (240_000, 480_000)), (second, (300_000, 540_000))):
+            comparison = row["comparison"]
+            self.assertEqual(comparison["summary"]["after"], {"matched": 6, "total": 6})
+            self.assertEqual([item["path"] for item in comparison["fixtures"]], [FIXTURE, recovery])
+            checks = comparison["timeline_policy"]["checks"]
+            self.assertEqual([check["fixture_path"] for check in checks], [recovery, FIXTURE])
+            self.assertEqual([check["passed"] for check in checks], [row["passed"], True])
+            for check, limit, cleared in zip(checks, (240_000, 540_000), clear_times, strict=True):
+                gate = check["resolution_gate"]
+                self.assertEqual((gate["resolve_by_ms"], gate["groups"][0]["after_resolved_offset_ms"]), (limit, cleared))
+
+    def test_kubernetes_sweep_uses_archived_inputs_and_preserves_user_duration_labels(self):
+        recorded = self.root / "original.json"
+        initial = cli(self.source, "compare", *CHECKS, "--timeline-alertname", ALERT, "--before", RULES,
+                      "--after", SAMPLES / "keep-firing.rules.yml", "--fixture-inputs-sha256=record",
+                      "--promtool", PROMTOOL, "--json-report", recorded)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        archive = self.root / "captured.zip"
+        packed = cli(self.root, "pack-inputs", recorded, "--base-dir", self.source, "--output", archive)
+        self.assertEqual(packed.returncode, 0, packed.stderr)
+        shutil.rmtree(self.source)
+        replay = self.root / "new checkout"
+        replay.mkdir()
+        kubernetes = replay / "queue rule.json"
+        rule = {"alert": ALERT, "expr": 'worker_queue_depth{queue="payments"} > 100', "for": "1m", "keep_firing_for": "4m"}
+        content = json.dumps({
+            "apiVersion": "monitoring.coreos.com/v1", "kind": "PrometheusRule", "metadata": {"name": "queue"},
+            "spec": {"groups": [{"name": "payment-queue", "interval": "1m", "rules": [rule]}]},
+        }).encode()
+        kubernetes.write_bytes(content)
+        result = self.compare([
+            "--rule-format=kubernetes", "--vary-alert", ALERT, "--keep-firing-for", "120s", "--keep-firing-for", "60s",
+            "--fixture-inputs-archive", archive, "--fixture-inputs-manifest", recorded,
+        ], directory=replay, rules=kubernetes.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(self.machine.read_bytes())
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["sweep"]["passing_values"], ["120s", "60s"])
+        for row, clears_at in zip(report["candidates"], (540_000, 480_000), strict=True):
+            timeline = row["comparison"]["timeline"]
+            self.assertEqual(timeline["resolution_gate"]["groups"][0]["before_resolved_offset_ms"], 660_000)
+            self.assertEqual(timeline["resolution_gate"]["groups"][0]["after_resolved_offset_ms"], clears_at)
+        self.assertEqual({file.name: file.read_bytes() for file in replay.iterdir()}, {kubernetes.name: content})
+
+    def test_checkpoint_only_sweep_does_not_add_a_timing_gate(self):
+        result = cli(self.source, "compare-candidates", FIXTURE, "--before", RULES, "--vary-alert", ALERT,
+                     "--keep-firing-for", "4m", "--promtool", PROMTOOL, "--json-report", self.machine)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(self.machine.read_bytes())
+        self.assertEqual(report["sweep"]["passing_values"], ["4m"])
+        row, = report["candidates"]
+        self.assertEqual(row["comparison"]["summary"]["after"], {"matched": 3, "total": 3})
+        self.assertNotIn("timeline", row["comparison"])
+
+    def test_invalid_modes_and_values_stop_before_promtool_or_report_writes(self):
+        promtool = self.proxy()
+        sweep = ["--vary-alert", ALERT, "--keep-firing-for", "1m"]
+        for options in (
+            [], ["--vary-alert", ALERT], ["--keep-firing-for", "0s"], [*sweep, "--candidate", "explicit", RULES],
+            [*sweep, "--keep-firing-for", "60s"], [*sweep, "--keep-firing-for=-1m"],
+            [*sweep, "--timeline-alertname", "NoCheckpointForThisAlert"],
+            ["--vary-alert", "NoSuchAlert", "--keep-firing-for", "1m"],
+        ):
+            with self.subTest(options=options):
+                result = self.compare(options, promtool=promtool)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(self.log.exists())
+                self.assertFalse(self.machine.exists())
+                self.assertFalse(self.junit.exists())
+
+    def test_failure_during_second_generated_candidate_publishes_no_partial_report(self):
+        result = self.compare(["--vary-alert", ALERT, "--keep-firing-for", "1m", "--keep-firing-for", "2m"],
+                              promtool=self.proxy(fail_at=3))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("2m", result.stderr)
+        self.assertIn("test engine failure", result.stderr)
+        self.assertEqual(len(self.log.read_text().splitlines()), 3)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.machine.exists())
+        self.assertFalse(self.junit.exists())

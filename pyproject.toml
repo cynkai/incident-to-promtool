@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 [project.optional-dependencies]
 kubernetes = ["PyYAML>=6,<7"]
 planner = ["PyYAML>=6,<7"]
+sweep = ["PyYAML>=6,<7"]
 
 [project.scripts]
 incident-to-promtool = "incident_to_promtool:main"
@@ -22,7 +23,7 @@ Issues = "https://github.com/cynkai/incident-to-promtool/issues"
 
 [tool.setuptools]
 py-modules = ["incident_to_promtool", "kubernetes_rules", "capture_planner", "fixture_inputs", "fixture_archive",
-              "candidate_comparison", "candidate_reports"]
+              "candidate_comparison", "candidate_reports", "rule_sweep"]
 packages = ["incident_to_promtool_demo", "incident_to_promtool_demo.samples", "incident_to_promtool_demo.samples.recovery"]
 include-package-data = false
 
@@ -33,5 +34,5 @@ include-package-data = false
 "incident_to_promtool_demo.samples" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
 "incident_to_promtool_demo.samples.recovery" = [
     "incident.json", "incident.matrix.json", "baseline.rules.yml", "keep-firing.rules.yml",
-    "flapping.incident.json", "flapping.matrix.json", "long-hold.rules.yml",
+    "flapping.incident.json", "flapping.matrix.json", "long-hold.rules.yml", "sweep.policy.json",
 ]

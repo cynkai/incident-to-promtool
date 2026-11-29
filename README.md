@@ -2,7 +2,7 @@
 
 Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
 
-[View the payment replay on GitHub](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+Try the payment queue replay on GitHub. In a fork, choose **Run workflow → sweep** and enter the `keep_firing_for` values you want to test. Both **1m** and **2m** avoid a second firing during a brief dip. A second incident requires faster recovery, leaving **1m** as the only one of the four default values that passes both replays. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 ## Quickstart
 
@@ -47,7 +47,18 @@ To try a hold time in a fork, open **Actions → Payment replay demo → Run wor
 
 To check when an alert clears, run `incident-to-promtool demo --recovery`. Two queue alerts fire on time and pass every checkpoint. One clears at **3m**, while the other stays active past a **4m** deadline. Add `--output-dir queue-replay` to keep the samples, rules, and reports. [Recovery example](#경보-해제-기한)
 
-To test alert flapping, run `incident-to-promtool demo --flapping`. The queue briefly dips below its threshold. Three rules fire on time, but only the **2m** `keep_firing_for` setting avoids a second firing and clears by **9m**. To try this on GitHub, choose the `flapping` scenario in **Payment replay demo**. The run summary shows all three rules and the `payment-queue-flapping` artifact contains the samples and reports. [Flapping example](#경보-재발화-횟수-제한) · [Run on GitHub](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+To test alert flapping, run `incident-to-promtool demo --flapping`. Of the three bundled rules, the **2m** `keep_firing_for` setting avoids a second firing and clears by **9m**. [Flapping example](#경보-재발화-횟수-제한)
+
+### Try your own alert hold times
+
+Run the two-incident GitHub example locally with one baseline rule and the durations you want to test. The `sweep` extra supplies the YAML parser.
+
+```sh
+python3 -m pip install 'incident-to-promtool[sweep] @ git+https://github.com/cynkai/incident-to-promtool.git'
+incident-to-promtool demo --sweep --keep-firing-for 1m --keep-firing-for 2m --output-dir queue-review
+```
+
+Open `queue-review/review.md` to see why **1m** passed both incidents. For your own fixtures, use `compare-candidates --vary-alert NAME` and repeat `--keep-firing-for DURATION`. The CLI evaluates each variation in memory and lists all values that satisfy your checks. [Replay your own rule](#같은-룰에서-경보-유지-시간-비교)
 
 ### Run the demos from a clone
 
@@ -211,6 +222,43 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 작업 트리에서 `--fixture-inputs-sha256 record --json-report candidates.json`으로 비교했다면 `pack-inputs candidates.json --output working-inputs.zip`으로 그 입력을 보관할 수 있습니다.
 
 기본값 `--gate strict`에서는 모든 후보가 체크포인트와 지정한 타이밍 조건을 충족하면 `0`입니다. 한 후보가 조건을 어겨도 나머지 후보를 평가하고 전체 결과와 종료 코드 `1`을 반환합니다. `--gate regressions`에서는 체크포인트 중 새로 실패한 항목을 판정에 사용합니다. 잘못된 입력이나 룰 실행 오류는 `2`로 종료합니다.
+
+#### 같은 룰에서 경보 유지 시간 비교
+
+한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
+
+```sh
+python3 -m pip install 'incident-to-promtool[sweep] @ git+https://github.com/cynkai/incident-to-promtool.git'
+incident-to-promtool demo --flapping --output-dir queue-sweep
+cd queue-sweep
+incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
+  --before baseline.rules.yml --vary-alert PaymentQueueBacklog \
+  --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m --keep-firing-for 4m \
+  --timeline-end 12m --timeline-fire-by 2m --timeline-resolve-by 9m --timeline-max-refires 0 \
+  --json-report sweep.json --junit-report sweep.xml
+```
+
+| 검사한 값 | 재발화 | 최종 해제 | 결과 |
+| --- | --- | ---: | --- |
+| `0s` | 5분에 1회 | 7분 | 재발화 한도 초과 |
+| `1m` | 0회 | 8분 | 통과 |
+| `2m` | 0회 | 9분 | 통과 |
+| `4m` | 0회 | 11분 | 해제 기한 초과 |
+
+네 후보 모두 2분에 발화하고 체크포인트 3개를 통과합니다. Markdown과 JSON의 `sweep.passing_values`는 지정한 모든 검사를 통과한 값(`1m`, `2m`)을 입력 순서로 보여줍니다. 후보 두 개가 실패했으므로 비교 명령의 종료 코드는 `1`입니다. 여기에 `--keep-firing-for 2m1ms`를 추가하면 해제가 9분에서 다음 평가 시점인 10분으로 넘어갑니다. 여러 장애의 fixture를 한꺼번에 지정하면 각 후보가 모든 fixture에서 선택한 조건을 충족해야 통과합니다.
+
+자기 룰을 검사할 때는 fixture와 `--before` 경로를 바꾸고 `--vary-alert`에 정확한 경보 이름을 넣으세요. 의존 룰 파일은 `--before`를 반복해 추가합니다. 대상 경보는 전체 기준 룰에서 한 번만 정의돼 있어야 합니다. Kubernetes 매니페스트에는 `--rule-format kubernetes`를 지정합니다. `--timeline-end` 등 개별 타이밍 조건은 기본으로 `--vary-alert`의 경보를 검사하며, 다른 경보에 미치는 영향은 `--timeline-alertname`으로 선택할 수 있습니다. `1m`과 `60s`처럼 표기가 달라도 시간이 같은 후보를 함께 넣으면 입력 오류(`2`)입니다.
+
+두 장애를 함께 비교하려면 `incident-to-promtool demo --sweep --output-dir two-incidents`를 실행하세요. 두 번째 장애에서는 큐가 정상화된 뒤 경보가 4분까지 해제돼야 합니다. `1m`은 정확히 4분에 해제되고 `2m`은 5분에 해제돼, 기본 후보 네 개 중 **두 기록을 모두 통과하는 값은 `1m`**입니다. GitHub의 **Payment replay demo → Run workflow → sweep**에서도 같은 예제를 실행할 수 있습니다. `keep_firing_for_values`에 공백으로 구분한 값을 입력해 후보를 바꿀 수 있습니다. [두 장애의 정책](demo/recovery/sweep.policy.json) · [GitHub에서 실행](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+
+데모는 비교를 완료하면 성공하며, 실패한 후보도 실행 요약과 `payment-queue-sweep` 아티팩트에 남깁니다. 아티팩트를 푼 디렉터리에서는 아래 명령으로 같은 비교를 다시 실행할 수 있습니다.
+
+```sh
+incident-to-promtool compare-candidates queue.test.yml recovery.test.yml --before baseline.rules.yml \
+  --capture-summary capture.json --capture-summary recovery.capture.json --timeline-policy sweep.policy.json \
+  --vary-alert PaymentQueueBacklog --keep-firing-for 0s --keep-firing-for 1m \
+  --keep-firing-for 2m --keep-firing-for 4m
+```
 
 ### 알람 발화 타임라인
 

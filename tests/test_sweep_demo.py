@@ -1,0 +1,104 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+CLI = Path(__file__).resolve().parents[1] / "incident_to_promtool.py"
+PROMTOOL = shutil.which(os.environ.get("PROMTOOL", "promtool"))
+HAS_SWEEP = bool(PROMTOOL and importlib.util.find_spec("yaml"))
+
+
+class SweepDemoTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name)
+        self.caller = self.work / "outside checkout"
+        self.caller.mkdir()
+        self.scratch = self.work / "temp files"
+        self.scratch.mkdir()
+
+    def cli(self, *args, cwd=None):
+        cwd = cwd or self.caller
+        env = dict(os.environ, PATH="", TMPDIR=os.path.relpath(self.scratch, cwd),
+                   PROMTOOL=os.path.abspath(PROMTOOL or sys.executable))
+        return subprocess.run([sys.executable, CLI, *args], cwd=cwd, env=env, capture_output=True, timeout=30)
+
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required for the retention demo")
+    def test_default_exploration_exports_both_incidents_for_an_identical_replay(self):
+        demo = self.cli("demo", "--sweep", "--output-dir", "queue review")
+        self.assertEqual(demo.returncode, 0, demo.stderr)
+        moved = self.work / "moved review"
+        (self.caller / "queue review").rename(moved)
+        self.assertEqual({path.name for path in moved.iterdir()}, {
+            "flapping.incident.json", "flapping.matrix.json", "incident.json", "incident.matrix.json",
+            "baseline.rules.yml", "sweep.policy.json", "queue.test.yml", "capture.json", "recovery.test.yml",
+            "recovery.capture.json", "review.md", "review.json", "review.xml",
+        })
+        markdown = (moved / "review.md").read_bytes()
+        self.assertTrue(demo.stdout.endswith(markdown))
+        report = json.loads((moved / "review.json").read_bytes())
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["sweep"]["passing_values"], ["1m"])
+        self.assertEqual([row["name"] for row in report["candidates"]], ["0s", "1m", "2m", "4m"])
+        checks = report["candidates"][2]["comparison"]["timeline_policy"]["checks"]
+        self.assertEqual([(check["fixture_path"], check["passed"]) for check in checks],
+                         [("queue.test.yml", True), ("recovery.test.yml", False)])
+        replay = self.cli(
+            "compare-candidates", "queue.test.yml", "recovery.test.yml", "--before", "baseline.rules.yml",
+            "--capture-summary", "capture.json", "--capture-summary", "recovery.capture.json",
+            "--timeline-policy", "sweep.policy.json", "--vary-alert", "PaymentQueueBacklog",
+            "--keep-firing-for", "0s", "--keep-firing-for", "1m", "--keep-firing-for", "2m", "--keep-firing-for", "4m",
+            "--promtool", os.path.abspath(PROMTOOL), "--json-report", "replayed.json", "--junit-report", "replayed.xml",
+            cwd=moved,
+        )
+        self.assertEqual(replay.returncode, 1, replay.stderr)
+        self.assertEqual(replay.stdout, markdown)
+        for extension in ("json", "xml"):
+            self.assertEqual((moved / f"replayed.{extension}").read_bytes(), (moved / f"review.{extension}").read_bytes())
+
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required for the retention demo")
+    def test_custom_all_pass_and_all_fail_are_both_completed_explorations(self):
+        for values, passed in ((["60s"], True), (["4m", "0s"], False)):
+            with self.subTest(values=values):
+                options = [f"--keep-firing-for={value}" for value in values]
+                demo = self.cli("demo", "--sweep", *options)
+                self.assertEqual(demo.returncode, 0, demo.stderr)
+                verdict = b"Passed" if passed else b"Failed"
+                self.assertIn(b"Overall result for all tested values **" + verdict + b"**", demo.stdout)
+                for value in values:
+                    self.assertIn(b"<code>" + value.encode() + b"</code>", demo.stdout)
+                self.assertEqual(list(self.caller.iterdir()), [])
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_sweep_options_are_exclusive_and_fail_without_exporting(self):
+        for arguments in (["--keep-firing-for", "1m"], ["--sweep", "--candidate-for", "2m"],
+                          ["--sweep", "--flapping"], ["--sweep", "--recovery"]):
+            with self.subTest(arguments=arguments):
+                result = self.cli("demo", *arguments, "--output-dir", "unpublished")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"--sweep", result.stderr.strip().splitlines()[-1])
+                self.assertFalse(result.stdout)
+                self.assertEqual(list(self.caller.iterdir()), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML is required to exercise the replay engine")
+    def test_duplicate_values_and_native_errors_leave_no_partial_case(self):
+        for values in (["1m", "60s"], ["1m"]):
+            with self.subTest(values=values):
+                result = self.cli("demo", "--sweep", *(f"--keep-firing-for={value}" for value in values),
+                                  "--promtool", sys.executable, "--output-dir", "unpublished")
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(result.stdout)
+                self.assertTrue(result.stderr.strip())
+                self.assertEqual(list(self.caller.iterdir()), [])
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

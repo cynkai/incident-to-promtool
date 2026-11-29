@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "source": "queue.test.yml",
+      "alertname": "PaymentQueueBacklog",
+      "end": "12m",
+      "fire_by": "2m",
+      "resolve_by": "9m",
+      "max_refires": 0
+    },
+    {
+      "source": "recovery.test.yml",
+      "alertname": "PaymentQueueBacklog",
+      "end": "6m",
+      "fire_by": "2m",
+      "resolve_by": "4m",
+      "max_refires": 0
+    }
+  ]
+}

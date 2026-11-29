@@ -65,17 +65,21 @@ def test_ruleset(promtool, replay_fixtures, rules, side, label):
 
 
 def evaluate_candidates(args, timing_index):
-    candidates = group_candidates(args.candidate)
+    candidates = group_candidates(args.candidate or ())
     fixtures, timelines, policy, inventory = core.load_comparison_inputs(args, timing_index)
     before, proposed = snapshot_rule_sets(args.before, candidates, args.rule_format)
+    if args.vary_alert is not None:
+        from rule_sweep import expand_keep_firing_for, keep_firing_for_ms
+
+        proposed = expand_keep_firing_for(before, args.vary_alert, args.keep_firing_for)
     replay_fixtures, baseline_rules = core.comparison_replay_inputs(fixtures, [before] * len(fixtures), timelines)
     promtool = core.require_promtool(args.promtool)
 
     baseline_failures = test_ruleset(promtool, replay_fixtures, baseline_rules, "before", "baseline")
     results = []
-    for name, paths in candidates.items():
+    for name, rules in proposed.items():
         failures = test_ruleset(
-            promtool, replay_fixtures, [proposed[name]] * len(replay_fixtures), "after", f"candidate {name!r}",
+            promtool, replay_fixtures, [rules] * len(replay_fixtures), "after", f"candidate {name!r}",
         )
         try:
             comparison = core.evaluated_comparison_report(
@@ -84,14 +88,23 @@ def evaluate_candidates(args, timing_index):
             )
         except (OSError, ValueError, TypeError) as exc:
             raise ValueError(f"candidate {name!r}: {exc}") from exc
-        results.append({
+        paths = args.before if args.vary_alert is not None else candidates[name]
+        result = {
             "name": name, "rule_files": [str(path) for path in paths],
             "passed": core.comparison_passed(comparison), "comparison": comparison,
-        })
+        }
+        if args.vary_alert is not None:
+            result["parameter_value_ms"] = keep_firing_for_ms(name)
+        results.append(result)
     report = {
         "schema_version": 1, "passed": all(row["passed"] for row in results),
         "baseline_rule_files": [str(path) for path in args.before], "candidates": results,
     }
+    if args.vary_alert is not None:
+        report["sweep"] = {
+            "alertname": args.vary_alert, "field": "keep_firing_for",
+            "passing_values": [row["name"] for row in results if row["passed"]],
+        }
     if inventory is not None:
         report["fixture_inputs_sha256"] = inventory.sha256()
         report["fixture_inputs"] = inventory.files
@@ -101,20 +114,31 @@ def evaluate_candidates(args, timing_index):
 def candidates_main(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} compare-candidates",
-        description="Evaluate a baseline once and compare multiple named rulesets against the same incident fixtures.",
+        description="Evaluate a baseline once and compare named rulesets or keep_firing_for durations for one alert.",
     )
     parser.add_argument("fixtures", metavar="FIXTURE", type=Path, nargs="+",
                         help="incident fixture paths or their recorded names in --fixture-inputs-archive")
     parser.add_argument("--before", metavar="RULE", type=Path, action="append", required=True,
                         help="baseline rule file (repeat to include additional files)")
-    parser.add_argument("--candidate", metavar=("NAME", "RULE"), nargs=2, action="append", required=True,
-                        help="candidate name and rule file (repeat the name to add files to that ruleset)")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--candidate", metavar=("NAME", "RULE"), nargs=2, action="append",
+                      help="candidate name and rule file (repeat the name to add files to that ruleset)")
+    mode.add_argument("--vary-alert", metavar="ALERT",
+                      help="vary keep_firing_for on the single matching baseline alert "
+                           "(also the default --timeline-alertname with --timeline-end)")
+    parser.add_argument("--keep-firing-for", metavar="DURATION", action="append",
+                        help="test this value on --vary-alert (repeat for each duration to compare)")
     core.add_working_input_options(parser)
     parser.add_argument("--rule-format", choices=("prometheus", "kubernetes"), default="prometheus",
                         help="format for all baseline and candidate rule files (default: prometheus)")
     core.add_comparison_timeline_options(parser, "fixture", path_type=Path)
     core.add_comparison_report_options(parser)
     args = parser.parse_args(argv)
+    if (args.vary_alert is None) != (args.keep_firing_for is None):
+        parser.error("--vary-alert and --keep-firing-for must be used together and cannot be combined with --candidate")
+    if (args.vary_alert is not None and args.timeline_end is not None
+            and args.timeline_alertname is None and args.timeline_policy is None):
+        args.timeline_alertname = args.vary_alert
     core.validate_working_input_options(parser, args)
     timing_index = core.comparison_timeline_index(parser, args, args.fixtures, args.timeline_fixture, "fixture")
     try:

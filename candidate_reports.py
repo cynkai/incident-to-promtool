@@ -121,10 +121,23 @@ def print_candidate_report(report):
     baseline = candidates[0]["comparison"]["summary"]["before"]
     mode = candidates[0]["comparison"]["gate"]["mode"]
     paths = ", ".join(map(markdown_code, report["baseline_rule_files"]))
-    print("## Prometheus alert rule candidates\n")
+    sweep = report.get("sweep")
+    if sweep:
+        print("## Prometheus alert parameter sweep\n")
+        print(f"Tested {markdown_code(sweep['field'])} for alert {markdown_code(sweep['alertname'])}. "
+              "Rows follow the supplied value order.\n")
+        if sweep["passing_values"]:
+            values = ", ".join(map(markdown_code, sweep["passing_values"]))
+            print(f"**Values that passed every configured gate across all fixtures** {values}.\n")
+        else:
+            print("**No tested value passed every configured gate across all fixtures.**\n")
+    else:
+        print("## Prometheus alert rule candidates\n")
     print(f"Baseline rules {paths} matched {baseline['matched']}/{baseline['total']} checkpoints.\n")
-    print(f"Checkpoint gate {markdown_code(mode)}. Overall result **{verdict(report['passed'])}**.\n")
-    headers = ["Candidate", "Checkpoints matched", "Newly failed", "Fixed", "Checkpoint gate"]
+    overall = "Overall result for all tested values" if sweep else "Overall result"
+    print(f"Checkpoint gate {markdown_code(mode)}. {overall} **{verdict(report['passed'])}**.\n")
+    headers = ["Tested value" if sweep else "Candidate", "Checkpoints matched", "Newly failed", "Fixed",
+               "Checkpoint gate"]
     has_timing = any(timeline_checks(row["comparison"]) for row in candidates)
     if has_timing:
         headers.append("Timing gate")
@@ -154,7 +167,10 @@ def candidate_junit_report(fixtures, report):
     for index, candidate in enumerate(report["candidates"], start=1):
         comparison = comparison_junit_suites(fixtures, candidate["comparison"])
         # The ordinal keeps identities distinct even when names contain path separators or invalid XML characters.
-        name = XML_INVALID.sub("\ufffd", candidate["name"])
+        name = candidate["name"]
+        if sweep := report.get("sweep"):
+            name = f"{sweep['alertname']}, {sweep['field']}={name}"
+        name = XML_INVALID.sub("\ufffd", name)
         prefix = f"Candidate {index} ({name}) / "
         for suite in comparison:
             suite.set("name", prefix + suite.attrib["name"])
