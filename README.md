@@ -123,6 +123,41 @@ incident-to-promtool export-candidate holdout-passing.zip --diff
 
 For your own comparisons, add `--include-baseline` to `compare-candidates --export-passing FILE.zip` to save the exact native rule files that `promtool` used for the baseline. To compare the candidate with a local rule instead, run `incident-to-promtool export-candidate FILE.zip --diff --against current.rules.yml`. This also works with older archives. Repeat `--against` in replay order for multiple native files. An empty patch means the compared files match byte for byte.
 
+### Check the rules before and after a change
+
+Before applying a reviewed patch, check that the local rule files still match the baseline used in the replay. After the change, use `--expect candidate` on the updated files. To try both checks on the payment queue example, run these commands inside `queue-holdout/`.
+
+```sh
+incident-to-promtool export-candidate holdout-passing.zip --check-current --against baseline.rules.yml --expect baseline
+incident-to-promtool export-candidate holdout-passing.zip --output-dir winning-rules
+incident-to-promtool export-candidate holdout-passing.zip --check-current --against winning-rules/rules-1.yml --expect candidate
+```
+
+The check reads the local files and verifies the rule payloads in the ZIP. It compares exact bytes, including comments and line endings. With multiple files, repeat `--against` in replay order. The report identifies each file by its position, path and digest.
+
+| Reported state | What the supplied files match |
+| --- | --- |
+| `baseline` | The complete tested baseline |
+| `candidate` | The complete passing candidate |
+| `unchanged` | Both complete versions, which have identical rule bytes |
+| `partial` | A mixture of baseline and candidate files |
+| `drifted` | At least one position matches neither recorded version |
+
+By default either complete version passes. The CLI exits **0** for the expected state, **1** for a mismatch with a report, and **2** for an input error such as an unreadable file or an archive without a baseline. Use `--format json` for full SHA-256 digests. [See the report after a one-line edit](demo/recovery/current-rules-drift.md)
+
+In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make the reviewed ZIP available, then add this step. It fails the job if the supplied file differs from the tested candidate and shows which file differed in the job summary.
+
+```yaml
+- name: Verify reviewed payment rule
+  uses: cynkai/incident-to-promtool/check-current@main
+  with:
+    archive: review/holdout-passing.zip
+    rules: rules/payment-queue.yml
+    expect: candidate
+```
+
+For multiple files use a YAML block scalar for `rules`, one path per line. If the archive contains multiple passing candidates, supply `candidate` with the exact name. The step publishes `status`, `passed` and `report-path` on both matches and mismatches. [Action inputs and outputs](check-current/action.yml)
+
 ### Run the demos from a clone
 
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
@@ -404,6 +439,17 @@ incident-to-promtool export-candidate holdout-passing.zip --diff
 ```
 
 현재 운영 설정과 비교하려면 `--against current.rules.yml`을 추가하세요. 이 방식은 이전 ZIP(v1·v2)에서도 동작합니다. 입력은 네이티브 Prometheus 룰입니다. 파일이 여러 개면 평가 순서대로 `--against`를 반복하세요. 패치의 `rules-1.yml`, `rules-2.yml`은 각 순서의 파일에 대응합니다. 후보가 여러 개면 `--candidate 'NAME'`으로 선택하고, 비교한 내용이 같으면 빈 패치가 출력됩니다.
+
+#### 패치 전후에 로컬 룰의 상태 확인
+
+패치 직전에는 `--expect baseline`으로 현재 파일이 실제 검증에 사용한 기준 룰과 같은지 확인하세요. 적용한 뒤에는 같은 파일에 `--expect candidate`를 지정하면 통과한 후보의 바이트와 대조합니다. 기준 룰을 담은 ZIP(v3)과 로컬 파일만 필요합니다.
+
+```sh
+incident-to-promtool export-candidate holdout-passing.zip --check-current \
+  --against current.rules.yml --expect baseline --format json
+```
+
+기댓값을 생략하면 기준 룰과 후보 중 어느 한쪽 전체와 일치할 때 통과합니다. 파일 여러 개 중 일부만 후보로 바뀌면 `partial`, 어느 쪽에도 없는 변경이 한 곳이라도 있으면 `drifted`입니다. 주석만 달라져도 감지합니다. 종료 코드 `0`은 일치, `1`은 판정이 완료된 불일치, `2`는 입력 오류입니다. [GitHub Actions에서 적용 전후 검사하기](#check-the-rules-before-and-after-a-change)
 
 ### 알람 발화 타임라인
 

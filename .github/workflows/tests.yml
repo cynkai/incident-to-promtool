@@ -310,6 +310,20 @@ jobs:
             cmp -- held-out/holdout.md "$GITHUB_WORKSPACE/demo/recovery/holdout-review.md"
             cmp -- held-out/winner-review.md "$GITHUB_WORKSPACE/demo/recovery/winner-review.md"
             cmp -- held-out/winner.patch "$GITHUB_WORKSPACE/demo/recovery/winner.patch"
+            cp held-out/holdout-passing.zip "$RUNNER_TEMP/checked-rules.zip"
+            (
+              cd held-out
+              cp baseline.rules.yml rules-1.yml
+              check=("$cli" export-candidate holdout-passing.zip --check-current --against rules-1.yml)
+              PATH='' "${check[@]}" --expect baseline > /dev/null
+              git apply winner.patch
+              PATH='' "${check[@]}" --expect candidate > /dev/null
+              printf '%s\n' '# independent edit' >> rules-1.yml
+              status=0
+              PATH='' "${check[@]}" --expect candidate > drift.md || status=$?
+              test "$status" -eq 1
+              cmp -- drift.md "$GITHUB_WORKSPACE/demo/recovery/current-rules-drift.md"
+            )
             "$cli" demo --sweep --for 0s --for 1m --keep-firing-for 0s --keep-firing-for 1m \
               --promtool "$RUNNER_TEMP/promtool" --save-passing --include-evidence --output-dir three-incidents > grid-demo.md
             (
@@ -501,6 +515,14 @@ jobs:
           "$RUNNER_TEMP/promtool" test rules incident.test.yml
           "$cli" incident.json --matrix incident.matrix.json --output regenerated.test.yml
           cmp -- incident.test.yml regenerated.test.yml
+
+      - name: Check the checkout against the baseline saved by the installed CLI
+        if: matrix.version == '3.11.0'
+        uses: ./check-current
+        with:
+          archive: ${{ runner.temp }}/checked-rules.zip
+          rules: demo/recovery/baseline.rules.yml
+          expect: baseline
 
   composite-action:
     name: Composite Action smoke test

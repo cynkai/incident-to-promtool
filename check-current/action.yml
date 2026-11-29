@@ -1,0 +1,38 @@
+name: Check current alert rules
+description: Compare local native Prometheus rule files with a recorded baseline and passing candidate.
+inputs:
+  archive:
+    description: Path to a passing-rules ZIP containing the tested baseline.
+    required: true
+  rules:
+    description: Paths to the current native rule files, one per line in replay order.
+    required: true
+  candidate:
+    description: Exact passing candidate name. Optional when the archive has a single passing candidate.
+    required: false
+  expect:
+    description: Require an exact match to the baseline, the candidate, or either.
+    default: either
+outputs:
+  status:
+    description: The observed rule state (baseline, candidate, unchanged, partial or drifted).
+    value: ${{ steps.check.outputs.status }}
+  passed:
+    description: The string true or false indicating whether the observed state matches the expectation.
+    value: ${{ steps.check.outputs.passed }}
+  report-path:
+    description: Path to the JSON report on the runner when the check completes.
+    value: ${{ steps.check.outputs.report-path }}
+runs:
+  using: composite
+  steps:
+    - name: Check the current rule files
+      id: check
+      shell: bash
+      env:
+        INCIDENT_ACTION_PATH: ${{ github.action_path }}
+        INCIDENT_ARCHIVE: ${{ inputs.archive }}
+        INCIDENT_RULES: ${{ inputs.rules }}
+        INCIDENT_CANDIDATE: ${{ inputs.candidate }}
+        INCIDENT_EXPECT: ${{ inputs.expect }}
+      run: python3 -I "$INCIDENT_ACTION_PATH/run.py"

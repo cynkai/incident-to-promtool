@@ -11,6 +11,11 @@ from candidate_archive import open_candidate_archive, select_candidate
 from incident_to_promtool_demo.export_example import export_example
 
 
+def review_json_bytes(report):
+    # Preserve POSIX paths with undecodable filename bytes as JSON escapes.
+    return (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8", "backslashreplace")
+
+
 def print_checkpoint_gate(gate):
     note = " Previously failing checkpoints are allowed by this gate." if gate == "regressions" else ""
     print(f"Checkpoint gate {gate}.{note}")
@@ -27,6 +32,7 @@ def list_candidates(archive):
         print("Use --explain to read the recorded Markdown or JSON evidence for a passing candidate.")
     if "baseline_rules" in manifest:
         print("Use --diff to compare a passing candidate with the recorded baseline.")
+        print("Use --check-current --against RULE to identify which version your local files match.")
     if not candidates:
         print("No passing candidates in this archive.")
         return
@@ -43,8 +49,7 @@ def explain_candidate(archive, name, report_format, previous_archives=()):
 
         review = build_candidate_review(archive, name, previous_archives)
         if report_format == "json":
-            # Preserve POSIX paths with undecodable filename bytes as JSON escapes.
-            document = (json.dumps(review, ensure_ascii=False, indent=2) + "\n").encode("utf-8", "backslashreplace")
+            document = review_json_bytes(review)
         else:
             document = render_candidate_review(review).encode("utf-8")
     else:
@@ -97,15 +102,18 @@ def export_candidate_main(argv):
                       help="write the selected candidate's recorded report to stdout")
     mode.add_argument("--diff", action="store_true",
                       help="write a unified diff from the recorded native baseline to the selected candidate")
+    mode.add_argument("--check-current", action="store_true",
+                      help="check ordered local rule files against the recorded baseline and selected candidate")
     mode.add_argument("--output-dir", type=Path, metavar="NEW",
                       help="new directory for rules-1.yml, rules-2.yml, etc.")
     parser.add_argument("--against", metavar="RULE", type=Path, action="append",
-                        help="with --diff, use these local native rule files as the baseline, in the order given "
-                             "(repeat once per file)")
+                        help="local native rule files for --diff or --check-current (repeat in replay order)")
+    parser.add_argument("--expect", choices=("either", "baseline", "candidate"),
+                        help="with --check-current, require an exact match to this version (default: either)")
     parser.add_argument("--candidate", metavar="NAME",
                         help="exact passing candidate name (optional for a sole candidate)")
     parser.add_argument("--format", choices=("markdown", "json"),
-                        help="report format for --explain (default: markdown)")
+                        help="report format for --explain or --check-current (default: markdown)")
     parser.add_argument("--also-passed", type=Path, metavar="EARLIER.zip", action="append",
                         help="with --explain, review the same rule files across evidence archives. "
                              "Repeat in review order, with ARCHIVE shown last")
@@ -113,11 +121,15 @@ def export_candidate_main(argv):
                         help="also export the recorded review.md and review.json with --output-dir")
     args = parser.parse_args(argv)
     if args.list and args.candidate is not None:
-        parser.error("--candidate requires --output-dir, --explain or --diff")
-    if args.against is not None and not args.diff:
-        parser.error("--against requires --diff")
-    if args.format is not None and not args.explain:
-        parser.error("--format requires --explain")
+        parser.error("--candidate requires --output-dir, --explain, --diff or --check-current")
+    if args.against is not None and not (args.diff or args.check_current):
+        parser.error("--against requires --diff or --check-current")
+    if args.check_current and not args.against:
+        parser.error("--check-current requires at least one --against RULE")
+    if args.expect is not None and not args.check_current:
+        parser.error("--expect requires --check-current")
+    if args.format is not None and not (args.explain or args.check_current):
+        parser.error("--format requires --explain or --check-current")
     if args.also_passed and not args.explain:
         parser.error("--also-passed requires --explain")
     if args.include_evidence and args.output_dir is None:
@@ -131,6 +143,14 @@ def export_candidate_main(argv):
             from candidate_diff import candidate_rule_diff
 
             sys.stdout.buffer.write(candidate_rule_diff(args.archive, args.candidate, args.against))
+        elif args.check_current:
+            from candidate_state import check_current_rules
+            from candidate_state_report import render_current_check
+
+            report = check_current_rules(args.archive, args.candidate, args.against, args.expect or "either")
+            document = review_json_bytes(report) if args.format == "json" else render_current_check(report).encode("utf-8")
+            sys.stdout.buffer.write(document)
+            return 0 if report["passed"] else 1
         else:
             export_candidate(args.archive, args.candidate, args.output_dir, include_evidence=args.include_evidence)
     except (OSError, ValueError) as exc:
