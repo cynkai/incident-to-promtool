@@ -71,11 +71,24 @@ def run_holdout_demo(workspace, promtool, destination):
         return 2
     summary = holdout_summary(training, holdout)
     if destination is not None:
+        winner_reports = {"winner-review.md": "markdown", "winner-review.json": "json"}
+        for filename, report_format in winner_reports.items():
+            report = workspace / filename
+            with report.open("wb") as output:
+                result = run_demo_cli(workspace, [
+                    "export-candidate", "holdout-passing.zip", "--explain", "--also-passed", "training-passing.zip",
+                    "--format", report_format,
+                ], stdout=output)
+            if result.returncode != 0:
+                return 2  # export-candidate already printed its diagnostic.
+            if not report.stat().st_size:
+                raise ValueError(f"the combined winner review produced an empty {filename}")
         export_example(workspace, destination, (
-            *sources, *fixtures, *summaries, *stage_files("training"), *stage_files("holdout"),
+            *sources, *fixtures, *summaries, *stage_files("training"), *stage_files("holdout"), *winner_reports,
         ))
         print(f"Saved the three incidents and both stages' reports and passing rules in {destination}.", file=sys.stderr)
-        summary += "\n\n`training-passing.zip` and `holdout-passing.zip` contain the reviews from their respective stages."
+        summary += ("\n\n`winner-review.md` and `winner-review.json` identify the winning rule by SHA-256 "
+                    "and show which checks it passed in each stage.")
     else:
         summary += "\n\nUse `--output-dir NEW` to keep the incident inputs, reports and both passing-rule archives."
     print(summary)

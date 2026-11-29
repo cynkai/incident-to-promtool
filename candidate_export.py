@@ -1,12 +1,13 @@
 """Inspect the evidence and native rule files from a passing candidate."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from candidate_archive import open_candidate_archive
+from candidate_archive import open_candidate_archive, select_candidate
 from incident_to_promtool_demo.export_example import export_example
 
 
@@ -33,28 +34,25 @@ def list_candidates(archive):
         print(f"  {candidate['name']!r} ({count} rule file{'s' if count != 1 else ''})")
 
 
-def select_candidate(candidates, name):
-    if not candidates:
-        raise ValueError("the archive contains no passing candidates to export")
-    if name is None:
-        if len(candidates) == 1:
-            return candidates[0]
-        raise ValueError("multiple candidates passed. Use --list to see their names, "
-                         "then select one with --candidate NAME.")
-    for candidate in candidates:
-        if candidate["name"] == name:
-            return candidate
-    raise ValueError(f"no passing candidate named {name!r}. Use --list to see the recorded names.")
+def explain_candidate(archive, name, report_format, previous_archives=()):
+    if previous_archives:
+        from candidate_review import build_candidate_review
+        from candidate_review_report import render_candidate_review
 
-
-def explain_candidate(archive, name, report_format):
-    with open_candidate_archive(archive) as source:
-        source.require_evidence()
-        candidate = select_candidate(source.manifest["candidates"], name)
-        # Exhaust the rule reader so every selected rule hash is verified before publishing its report.
-        for _ in source.read_rules(candidate):
-            pass
-        document = source.read_evidence(candidate, report_format)
+        review = build_candidate_review(archive, name, previous_archives)
+        if report_format == "json":
+            # Preserve POSIX paths with undecodable filename bytes as JSON escapes.
+            document = (json.dumps(review, ensure_ascii=False, indent=2) + "\n").encode("utf-8", "backslashreplace")
+        else:
+            document = render_candidate_review(review).encode("utf-8")
+    else:
+        with open_candidate_archive(archive) as source:
+            source.require_evidence()
+            candidate = select_candidate(source.manifest["candidates"], name)
+            # Verify every selected rule hash before publishing its report.
+            for _ in source.read_rules(candidate):
+                pass
+            document = source.read_evidence(candidate, report_format)
     sys.stdout.buffer.write(document)
 
 
@@ -101,6 +99,9 @@ def export_candidate_main(argv):
                         help="exact passing candidate name (optional for a sole candidate)")
     parser.add_argument("--format", choices=("markdown", "json"),
                         help="report format for --explain (default: markdown)")
+    parser.add_argument("--also-passed", type=Path, metavar="EARLIER.zip", action="append",
+                        help="with --explain, review the same rule files across evidence archives. "
+                             "Repeat in review order, with ARCHIVE shown last")
     parser.add_argument("--include-evidence", action="store_true",
                         help="also export the recorded review.md and review.json with --output-dir")
     args = parser.parse_args(argv)
@@ -108,13 +109,15 @@ def export_candidate_main(argv):
         parser.error("--candidate requires --output-dir or --explain")
     if args.format is not None and not args.explain:
         parser.error("--format requires --explain")
+    if args.also_passed and not args.explain:
+        parser.error("--also-passed requires --explain")
     if args.include_evidence and args.output_dir is None:
         parser.error("--include-evidence requires --output-dir")
     try:
         if args.list:
             list_candidates(args.archive)
         elif args.explain:
-            explain_candidate(args.archive, args.candidate, args.format or "markdown")
+            explain_candidate(args.archive, args.candidate, args.format or "markdown", args.also_passed)
         else:
             export_candidate(args.archive, args.candidate, args.output_dir, include_evidence=args.include_evidence)
     except (OSError, ValueError) as exc:

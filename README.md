@@ -2,7 +2,7 @@
 
 Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
 
-Would an alert tuned on two past incidents page you during a brief spike? Two of nine settings passed both synthetic payment queue backlogs. On a third incident held out of tuning, the rule with no firing delay was firing at both 1m and 2m, when the alert should have been quiet. The rule with a one-minute delay stayed quiet at all three checkpoints. [Read the held-out comparison](demo/recovery/holdout-review.md) · [Run the example](#test-passing-rules-on-a-new-incident)
+Would an alert tuned on two past incidents page you during a brief spike? Two of nine settings passed both synthetic payment queue backlogs. On a third incident held out of tuning, the rule with no firing delay was firing at both 1m and 2m, when the alert should have been quiet. The rule with a one-minute delay stayed quiet at all three checkpoints. [Review the winning rule across all three incidents](demo/recovery/winner-review.md) · [Compare the two finalists](demo/recovery/holdout-review.md) · [Run the example](#test-passing-rules-on-a-new-incident)
 
 ## Quickstart
 
@@ -102,6 +102,14 @@ incident-to-promtool compare-candidates spike.test.yml --capture-summary spike.c
 ```
 
 Use the same command with your own fixtures and current baseline. It reads the tested rule bytes directly from the ZIP and evaluates the baseline once. To narrow the comparison, repeat `--select-candidate 'NAME'` for the names you want. [Archive replay options](#통과한-후보를-새-장애에서-재검사)
+
+To review the winner before adopting the rule, open `winner-review.md`. It shows the same rule passing **6/6 backlog checkpoints** with firing and recovery limits, then **3/3 quiet checkpoints** on the spike. A reviewer with just the two evidence ZIPs and the CLI can reproduce it offline.
+
+```sh
+incident-to-promtool export-candidate holdout-passing.zip --explain --also-passed training-passing.zip
+```
+
+Add `--format json` for the full comparison from each run. The CLI verifies the selected candidate's rule files in order and checks both archived reports against their SHA-256 digests. It also flags fixture bytes reused across stages and reports when a fixture digest was unavailable. To inspect the tested YAML, run `incident-to-promtool export-candidate holdout-passing.zip --output-dir selected-rules`. [See the generated review](demo/recovery/winner-review.md)
 
 To run it in a fork, select `holdout` in **Payment replay demo → Run workflow**. Download `payment-queue-holdout` for both comparisons, the incident inputs and the winning rule. [Open the replay workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
@@ -366,6 +374,16 @@ incident-to-promtool export-candidate spike-passing.zip --explain
 ```
 
 `--select-candidate`를 생략하면 모든 후보를 보관 순서로 검사합니다. `--export-passing`은 이번 검사에서 통과한 후보만 새 ZIP에 저장합니다. 위 `spike-passing.zip`의 보고서는 급증 사례의 체크포인트 3개를 다루며, 앞선 두 장애의 측정값은 `training-passing.zip`에서 볼 수 있습니다.
+
+#### 같은 룰이 여러 장애에서 통과한 근거 확인
+
+룰을 채택하기 전, 보고서가 든 두 ZIP(v2)만으로 각 실행의 체크포인트와 타이밍 조건을 한 번에 읽을 수 있습니다. 위 예제의 두 ZIP이 있는 디렉터리에서 실행하세요.
+
+```sh
+incident-to-promtool export-candidate spike-passing.zip --explain --also-passed training-passing.zip
+```
+
+마지막 ZIP에 후보가 여럿이면 `--candidate 'NAME'`으로 고르세요. `--also-passed`를 반복하면 입력한 순서대로 앞선 실행을 표시하고 마지막에 기본 인수로 준 ZIP을 표시합니다. 모든 ZIP에서 같은 이름의 후보와 룰 파일의 내용·순서가 일치해야 합니다. 동일한 fixture 바이트가 여러 실행에 쓰였으면 보고서에 중복이 표시됩니다. fixture 해시가 없어 중복 여부를 판단할 수 없는 경우도 구분합니다. `--format json`에는 실행별 원본 비교 결과가 들어갑니다. [결제 큐 예제 보고서](demo/recovery/winner-review.md)
 
 ### 알람 발화 타임라인
 
