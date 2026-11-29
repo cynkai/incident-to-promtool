@@ -2,10 +2,11 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: bash scripts/demo.sh [--timing | --coverage [--output-dir DIR]]\n'
+    printf 'Usage: bash scripts/demo.sh [--timing | --coverage | --recovery] [--output-dir DIR]\n'
     printf 'Use --timing to compare two versions of the payment alert against a firing deadline.\n'
     printf 'Use --coverage to replay two captures and see the effect of one missing scrape.\n'
-    printf 'Use --output-dir with --coverage to keep the replay inputs and reports in a new directory.\n'
+    printf 'Use --recovery to compare when two payment queue alerts clear after the backlog drains.\n'
+    printf 'Use --output-dir with --coverage or --recovery to keep the replay inputs and reports in a new directory.\n'
 }
 
 if [[ $# -eq 1 && ( $1 == -h || $1 == --help ) ]]; then
@@ -16,7 +17,7 @@ mode=checkpoints
 output_dir=
 while (( $# )); do
     case "$1" in
-        --timing|--coverage)
+        --timing|--coverage|--recovery)
             [[ $mode == checkpoints ]] || { usage >&2; exit 2; }
             mode=${1#--}
             ;;
@@ -29,7 +30,7 @@ while (( $# )); do
     esac
     shift
 done
-if [[ -n $output_dir && $mode != coverage ]]; then
+if [[ -n $output_dir && $mode != coverage && $mode != recovery ]]; then
     usage >&2
     exit 2
 fi
@@ -77,6 +78,14 @@ fi
     export TMPDIR="$PWD"
     if [[ $mode == coverage ]]; then
         "$python" "$repo/scripts/demo-coverage.py" "$promtool" "$output_dir"
+        exit
+    fi
+    if [[ $mode == recovery ]]; then
+        recovery=("$python" "$repo/incident_to_promtool.py" demo --recovery --promtool "$promtool")
+        if [[ -n $output_dir ]]; then
+            recovery+=(--output-dir "$output_dir")
+        fi
+        "${recovery[@]}"
         exit
     fi
     incident="$repo/demo/demo.json"

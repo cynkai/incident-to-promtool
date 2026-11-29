@@ -48,6 +48,55 @@ class InstalledDemoTests(unittest.TestCase):
         self.assertEqual(list(self.cwd.iterdir()), [])
 
     @unittest.skipUnless(PROMTOOL, "promtool unavailable; set PROMTOOL to its path")
+    def test_recovery_demo_summarizes_both_candidates_and_exports_a_replayable_case(self):
+        result = self.cli("demo", "--recovery")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith("## Payment queue recovery demo"), result.stdout)
+        self.assertIn("| immediate | 3/3 | 120s | 180s | Passed |", result.stdout.splitlines())
+        self.assertIn("| held | 3/3 | 120s | 300s | Late |", result.stdout.splitlines())
+        self.assertNotIn("## Prometheus alert rule candidates", result.stdout)
+        self.assertEqual(list(self.cwd.iterdir()), [])
+
+        saved = self.cli("demo", "--recovery", "--output-dir", "queue replay")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(saved.stdout, result.stdout)
+        moved = self.work / "relocated queue replay"
+        (self.cwd / "queue replay").rename(moved)
+        self.assertEqual({path.name for path in moved.iterdir()}, {
+            "incident.json", "incident.matrix.json", "baseline.rules.yml", "keep-firing.rules.yml",
+            "queue.test.yml", "capture.json", "review.md", "review.json", "review.xml",
+        })
+        regenerated = self.cli("incident.json", "--matrix", "incident.matrix.json", "--output", "rebuilt.yml", cwd=moved)
+        self.assertEqual(regenerated.returncode, 0, regenerated.stderr)
+        self.assertEqual((moved / "rebuilt.yml").read_bytes(), (moved / "queue.test.yml").read_bytes())
+        replay = self.cli(
+            "compare-candidates", "queue.test.yml", "--capture-summary", "capture.json", "--before", "baseline.rules.yml",
+            "--candidate", "immediate", "baseline.rules.yml", "--candidate", "held", "keep-firing.rules.yml",
+            "--timeline-alertname", "PaymentQueueBacklog", "--timeline-end", "6m", "--timeline-fire-by", "2m",
+            "--timeline-resolve-by", "4m", "--json-report", "replayed.json", "--junit-report", "replayed.xml", cwd=moved,
+        )
+        self.assertEqual(replay.returncode, 1, replay.stderr)
+        self.assertEqual(replay.stdout, (moved / "review.md").read_text(encoding="utf-8"))
+        for extension in ("json", "xml"):
+            self.assertEqual((moved / f"review.{extension}").read_bytes(), (moved / f"replayed.{extension}").read_bytes())
+        junit = ElementTree.parse(moved / "review.xml").getroot()
+        failure, = junit.findall(".//failure")
+        evidence = json.loads(failure.text)
+        self.assertTrue(evidence["deadline_gate"]["passed"])
+        self.assertFalse(evidence["resolution_gate"]["passed"])
+
+    def test_recovery_and_explicit_candidate_hold_are_mutually_exclusive(self):
+        for options in (("--recovery", "--candidate-for", "2m"), ("--candidate-for", "6m", "--recovery")):
+            with self.subTest(options=options):
+                result = self.cli("demo", *options, "--output-dir", "conflicting demo")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                diagnostic = result.stderr.strip().splitlines()[-1]
+                self.assertIn("--candidate-for", diagnostic)
+                self.assertIn("--recovery", diagnostic)
+                self.assertEqual(list(self.cwd.iterdir()), [])
+
+    @unittest.skipUnless(PROMTOOL, "promtool unavailable; set PROMTOOL to its path")
     def test_exported_incidents_reproduce_gate_and_native_reports_after_relocation(self):
         for duration, status, first_firing in (
             ("2m", 0, 330_000), ("6m", 1, 570_000), ("3m30s", 0, 420_000),
@@ -109,6 +158,7 @@ class InstalledDemoTests(unittest.TestCase):
             ("duration", ["--candidate-for", "not-a-duration", "--promtool", broken], r"(duration|candidate-for)"),
             ("missing", ["--promtool", self.bin / "absent-promtool"], r"promtool"),
             ("engine", ["--promtool", broken], r"simulated native replay failure"),
+            ("recovery engine", ["--recovery", "--promtool", broken], r"simulated native replay failure"),
         ):
             with self.subTest(error=name):
                 result = self.cli("demo", "--output-dir", "exported example", *arguments)
@@ -123,11 +173,14 @@ class InstalledDemoTests(unittest.TestCase):
         target.mkdir()
         sentinel = target / "review.json"
         sentinel.write_bytes(b"keep this report\n")
-        result = self.cli("demo", "--output-dir", target)
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertRegex(result.stderr.lower(), r"(exist|overwrite)")
-        self.assertEqual(list(target.iterdir()), [sentinel])
-        self.assertEqual(sentinel.read_bytes(), b"keep this report\n")
+        for mode in ((), ("--recovery",)):
+            with self.subTest(mode=mode):
+                result = self.cli("demo", *mode, "--output-dir", target)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertRegex(result.stderr.lower(), r"(exist|overwrite)")
+                self.assertEqual(list(target.iterdir()), [sentinel])
+                self.assertEqual(sentinel.read_bytes(), b"keep this report\n")
 
 
 if __name__ == "__main__":

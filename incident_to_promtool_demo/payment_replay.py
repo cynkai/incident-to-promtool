@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import incident_to_promtool as cli
 
-from . import sample_files
+from . import capture_demo_fixture, run_demo_cli, sample_files
 from .export_example import export_example
 
 
@@ -31,23 +31,15 @@ def run_payment_replay(workspace, hold, promtool):
                 raise ValueError("the bundled candidate rule must contain exactly one 'for: 2m' field")
         (workspace / name).write_bytes(document)
 
-    command = [sys.executable, str(Path(cli.__file__).resolve())]
-    # The child and promtool run from a different directory than the caller.
-    scratch = str(workspace.resolve())
-    environment = dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch)
-    with (workspace / "capture.json").open("wb") as summary:
-        subprocess.run(
-            [*command, "demo.json", "--matrix", "incident.matrix.json", "--output", "payment.test.yml",
-             "--summary-format", "json"],
-            cwd=workspace, stdout=summary, env=environment, check=True,
-        )
+    capture_demo_fixture(workspace, "demo.json", "payment.test.yml")
     with (workspace / "review.md").open("wb") as markdown:
-        comparison = subprocess.run(
-            [*command, "compare", "payment.test.yml", "--before", "before.rules.yml", "--after", "after.rules.yml",
+        comparison = run_demo_cli(
+            workspace,
+            ["compare", "payment.test.yml", "--before", "before.rules.yml", "--after", "after.rules.yml",
              "--capture-summary", "capture.json", "--timeline-alertname", "PaymentErrorsHigh",
              "--timeline-end", "10m", "--timeline-fire-by", "7m", "--promtool", promtool,
              "--json-report", "review.json", "--junit-report", "review.xml"],
-            cwd=workspace, stdout=markdown, env=environment,
+            stdout=markdown,
         )
     if comparison.returncode not in (0, 1):
         raise ValueError("promtool could not complete the comparison. Use a working Prometheus promtool 3.9 or later.")
@@ -59,16 +51,21 @@ def run_payment_replay(workspace, hold, promtool):
 def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
-        description="Replay a captured payment error spike and check whether the candidate alert fires by 7m.",
+        description="Replay a captured payment error spike and check whether the candidate alert fires by 7m, "
+                    "or use --recovery to compare when two payment queue alerts clear.",
     )
-    parser.add_argument("--candidate-for", metavar="DURATION", default="2m",
-                        help="how long the candidate alert condition must hold before firing (default: 2m)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--candidate-for", metavar="DURATION",
+                      help="how long the candidate alert condition must hold before firing (default: 2m)")
+    mode.add_argument("--recovery", action="store_true",
+                      help="demonstrate the 4m recovery deadline and succeed when only the held alert clears late")
     parser.add_argument("--output-dir", type=Path, metavar="NEW", help="save the replay inputs and reports in a new directory")
     parser.add_argument("--promtool", metavar="PATH", default=os.environ.get("PROMTOOL") or "promtool",
                         help="promtool executable or path (default: PROMTOOL or promtool on PATH)")
     args = parser.parse_args(argv)
+    candidate_for = args.candidate_for if args.candidate_for is not None else "2m"
     try:
-        hold_ms = cli.duration_ms(args.candidate_for)
+        hold_ms = cli.duration_ms(candidate_for)
         if hold_ms > cli.MAX_PROMTOOL_DURATION_MS:
             raise ValueError("duration exceeds the maximum supported by promtool")
     except ValueError as exc:
@@ -83,14 +80,18 @@ def demo_main(argv):
     try:
         with TemporaryDirectory(prefix="incident-payment-") as temporary:
             workspace = Path(temporary)
+            if args.recovery:
+                from .recovery import run_recovery_demo
+
+                return run_recovery_demo(workspace, promtool, args.output_dir)
             status = run_payment_replay(workspace, cli.as_duration(hold_ms), promtool)
             if args.output_dir is not None:
                 export_example(workspace, args.output_dir, CASE_FILES)
-            print(f"PaymentErrorsHigh baseline hold 6m, candidate hold {args.candidate_for}, firing deadline 7m.",
+            print(f"PaymentErrorsHigh baseline hold 6m, candidate hold {candidate_for}, firing deadline 7m.",
                   file=sys.stderr)
             if args.output_dir is not None:
                 print(f"Saved inputs and reviews (review.md, review.json, review.xml) in {args.output_dir}.", file=sys.stderr)
             sys.stdout.buffer.write((workspace / "review.md").read_bytes())
             return status
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         parser.exit(2, f"error: {exc}\n")

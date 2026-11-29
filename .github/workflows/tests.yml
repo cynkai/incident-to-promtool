@@ -55,6 +55,35 @@ jobs:
           bash "$demo" --unknown > /dev/null 2>&1 || status=$?
           [[ "$status" -eq 2 ]]
           [[ $(ls -A) == "$TMPDIR" && -z $(ls -A -- "$TMPDIR") ]]
+      - name: Replay the payment queue recovery deadline
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          quickstart=$(mktemp -d "$RUNNER_TEMP/recovery-quickstart.XXXXXXXX")
+          cd "$quickstart"
+          PROMTOOL="$RUNNER_TEMP/promtool" bash "$GITHUB_WORKSPACE/scripts/demo.sh" --recovery \
+            --output-dir "queue replay" > recovery.md
+          grep -Fx '| immediate | 3/3 | 120s | 180s | Passed |' recovery.md
+          grep -Fx '| held | 3/3 | 120s | 300s | Late |' recovery.md
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          evidence = Path("queue replay")
+          report = json.loads((evidence / "review.json").read_bytes())
+          junit = ElementTree.parse(evidence / "review.xml").getroot()
+          assert (junit.get("tests"), junit.get("failures"), junit.get("errors")) == ("8", "1", "0")
+          failure, = junit.findall(".//failure")
+          held, = (row for row in report["candidates"] if not row["passed"])
+          assert held["name"] == "held" and failure.get("type") == "timing"
+          details = json.loads(failure.text)
+          assert details["deadline_gate"]["passed"] is True
+          assert details["resolution_gate"] == held["comparison"]["timeline"]["resolution_gate"]
+          PY
+          if [[ $VERSION == 3.11.0 ]]; then
+            cat recovery.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Run and reproduce the coverage quickstart outside the checkout
         run: |
           demo="$GITHUB_WORKSPACE/scripts/demo.sh"
@@ -169,6 +198,9 @@ jobs:
             export PATH="$RUNNER_TEMP:$PATH"
             "$cli" demo > "$smoke/default.md"
             test -z "$(ls -A)"
+            "$cli" demo --recovery --output-dir "queue recovery" > "$smoke/recovery.md"
+            grep -Fx '| held | 3/3 | 120s | 300s | Late |' "$smoke/recovery.md"
+            test -s "queue recovery/review.xml"
             "$cli" demo --output-dir fixed > /dev/null
             status=0
             "$cli" demo --candidate-for 6m --promtool "$RUNNER_TEMP/promtool" --output-dir delayed > /dev/null || status=$?
@@ -900,6 +932,7 @@ jobs:
           timeline-alertname: PaymentErrorsHigh
           timeline-end: 10m
           timeline-max-delay: 1m
+          timeline-resolve-by: 10m
       - name: Check the bundle regression against the committed baseline
         env:
           OUTCOME: ${{ steps.bundled-refs.outcome }}
@@ -943,11 +976,18 @@ jobs:
           assert group["before_first_firing_offset_ms"] == 330_000
           assert group["after_first_firing_offset_ms"] == 570_000
 
+          recovery = timeline["resolution_gate"]
+          final, = recovery["groups"]
+          assert recovery["resolve_by_ms"] == 600_000 and recovery["passed"] is False
+          assert final["status"] == "still_firing" and final["after_last_firing_offset_ms"] == 600_000
+          assert final["after_resolved_offset_ms"] is None
+
           junit = ElementTree.parse(os.environ["JUNIT_REPORT_PATH"]).getroot()
           assert junit.attrib["tests"] == "3" and junit.attrib["failures"] == "2"
           assert len(junit.findall("testsuite/testcase/failure")) == 2
           failure = junit.find("testsuite[@name='Alert firing delay']/testcase/failure")
-          assert failure is not None and failure.attrib["type"] == "max-delay"
+          assert failure is not None and failure.attrib["type"] == "timing"
+          assert json.loads(failure.text)["resolution_gate"] == recovery
           PY
       - name: Reproduce the failed bundle and working fixture comparisons in another checkout
         env:

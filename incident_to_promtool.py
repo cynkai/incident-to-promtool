@@ -1954,6 +1954,8 @@ def add_timeline_junit_case(suite, timeline):
         limits.append(f"max delay {as_duration(delay['max_delay_ms'])}")
     if deadline := timeline.get("deadline_gate"):
         limits.append(f"fire by {as_duration(deadline['fire_by_ms'])}")
+    if resolution := timeline.get("resolution_gate"):
+        limits.append(f"resolve by {as_duration(resolution['resolve_by_ms'])}")
     title = f"{timeline['alertname']} ({', '.join(limits)})"
     case = ElementTree.SubElement(suite, "testcase", {
         "classname": XML_INVALID.sub("\ufffd", timeline["fixture_path"]),
@@ -1961,9 +1963,12 @@ def add_timeline_junit_case(suite, timeline):
     })
     if timeline_passed(timeline):
         return
-    if delay and deadline:
+    if len(limits) > 1:
         message, kind = "Alert timing gate failed", "timing"
-        details = {"gate": delay, "deadline_gate": deadline, "passed": False}
+        details = {key: timeline[key] for key in ("gate", "deadline_gate", "resolution_gate") if key in timeline}
+        details["passed"] = False
+    elif resolution:
+        message, kind, details = "Alert resolution deadline gate failed", "resolve-by", resolution
     elif deadline:
         message, kind, details = "Alert firing deadline gate failed", "fire-by", deadline
     else:
@@ -2272,6 +2277,31 @@ def timeline_deadline_result(group, candidate, fire_by):
     return {"group": group, "status": status, "after_first_firing_offset_ms": first_after}
 
 
+def last_firing_and_resolution(offsets, evaluation, end):
+    if not offsets:
+        return None, None
+    last = offsets[-1]
+    return last, last + evaluation if last < end else None
+
+
+def timeline_resolution_result(group, baseline, candidate, evaluation, end, resolve_by):
+    before_last, before_resolved = last_firing_and_resolution(baseline, evaluation, end)
+    after_last, after_resolved = last_firing_and_resolution(candidate, evaluation, end)
+    if after_last is None:
+        status = "missing_after"
+    elif after_resolved is None:
+        status = "still_firing"
+    elif after_resolved > resolve_by:
+        status = "late"
+    else:
+        status = "passed"
+    return {
+        "group": group, "status": status,
+        "before_last_firing_offset_ms": before_last, "before_resolved_offset_ms": before_resolved,
+        "after_last_firing_offset_ms": after_last, "after_resolved_offset_ms": after_resolved,
+    }
+
+
 @dataclass(frozen=True)
 class TimelineReplay:
     fixture: ReplayFixture
@@ -2285,13 +2315,16 @@ class TimelineReplay:
     max_delay: int | None
     fire_by: int | None
     deadline_groups: set[int]
+    resolve_by: int | None = None
 
 
-def prepare_timeline(fixture, alertname, start, end, max_delay, *, fire_by=None, tick_budget=None):
+def prepare_timeline(fixture, alertname, start, end, max_delay, *, fire_by=None, resolve_by=None, tick_budget=None):
     deadline_groups = set()
-    if fire_by is not None:
-        if fire_by > end:
-            raise ValueError("the fire-by deadline must be at or before the timeline end")
+    if fire_by is not None and fire_by > end:
+        raise ValueError("the fire-by deadline must be at or before the timeline end")
+    if resolve_by is not None and resolve_by > end:
+        raise ValueError("the resolve-by deadline must be at or before the timeline end")
+    if fire_by is not None or resolve_by is not None:
         deadline_groups = {
             number for number, group in enumerate(fixture.data["tests"], start=1)
             if any(
@@ -2301,14 +2334,15 @@ def prepare_timeline(fixture, alertname, start, end, max_delay, *, fire_by=None,
             )
         }
         if not deadline_groups:
-            raise ValueError(f"{fixture.path}: fire-by requires at least one positive checkpoint for alert {alertname!r}")
+            option = "fire-by" if fire_by is not None else "resolve-by"
+            raise ValueError(f"{fixture.path}: {option} requires at least one positive checkpoint for alert {alertname!r}")
     probes, group_numbers, evaluation, evaluation_ticks = timeline_probes(
-        fixture, alertname, start, end, probe_from_zero=max_delay is not None or fire_by is not None,
+        fixture, alertname, start, end, probe_from_zero=max_delay is not None or bool(deadline_groups),
         tick_budget=tick_budget,
     )
     return TimelineReplay(
         fixture, probes, group_numbers, evaluation, evaluation_ticks, alertname, start, end, max_delay,
-        fire_by, deadline_groups,
+        fire_by, deadline_groups, resolve_by,
     )
 
 
@@ -2318,6 +2352,7 @@ def build_timeline_report(timeline, before, after):
     groups = []
     gate_groups = []
     deadline_results = []
+    resolution_results = []
     for number, before_offsets, after_offsets in zip(
         group_numbers, firing_offsets(before, len(group_numbers)), firing_offsets(after, len(group_numbers)), strict=True,
     ):
@@ -2330,7 +2365,12 @@ def build_timeline_report(timeline, before, after):
         if max_delay is not None:
             gate_groups.append(timeline_delay_result(number, before_offsets, after_offsets, max_delay))
         if number in timeline.deadline_groups:
-            deadline_results.append(timeline_deadline_result(number, after_offsets, timeline.fire_by))
+            if timeline.fire_by is not None:
+                deadline_results.append(timeline_deadline_result(number, after_offsets, timeline.fire_by))
+            if timeline.resolve_by is not None:
+                resolution_results.append(timeline_resolution_result(
+                    number, before_offsets, after_offsets, evaluation, timeline.end, timeline.resolve_by,
+                ))
     report = {
         "schema_version": 1,
         "fixture_path": str(timeline.fixture.path),
@@ -2357,12 +2397,21 @@ def build_timeline_report(timeline, before, after):
             "checked_groups": len(deadline_results),
             "groups": deadline_results,
         }
+    if timeline.resolve_by is not None:
+        report["resolution_gate"] = {
+            "mode": "resolve-by",
+            "resolve_by_ms": timeline.resolve_by,
+            "passed": all(group["status"] == "passed" for group in resolution_results),
+            "checked_groups": len(resolution_results),
+            "groups": resolution_results,
+        }
+    if timeline.fire_by is not None or timeline.resolve_by is not None:
         report["passed"] = timeline_passed(report)
     return report
 
 
 def timeline_passed(report):
-    return all(report[key]["passed"] for key in ("gate", "deadline_gate") if key in report)
+    return all(report[key]["passed"] for key in ("gate", "deadline_gate", "resolution_gate") if key in report)
 
 
 def add_timeline_provenance(report, fixture, revisions, rule_paths, fixture_commit, *, bundle=None):
@@ -2439,6 +2488,31 @@ def print_deadline_gate(gate, end):
         print(f"| {group['group']} | {offset} | {statuses[group['status']]} |")
 
 
+def resolution_result(group):
+    if group["status"] == "missing_after":
+        return "No candidate firing observed"
+    if group["status"] == "still_firing":
+        return "Still firing at end"
+    resolved = as_duration(group["after_resolved_offset_ms"])
+    verdict = "Passed" if group["status"] == "passed" else "Late"
+    return f"Resolved at {resolved} ({verdict})"
+
+
+def print_resolution_gate(gate, end):
+    limit = as_duration(gate["resolve_by_ms"])
+    verdict = "Passed" if gate["passed"] else "Failed"
+    print(f"\nTiming gate `resolve-by {limit}` **{verdict}**. Measured from 0s through {end}.\n")
+    print("Final resolution is the first quiet evaluation after the last observed firing.\n")
+    print("| Group | Baseline last firing | Baseline final resolution | Candidate last firing | Candidate final resolution |")
+    print("| ---: | --- | --- | --- | --- |")
+    for group in gate["groups"]:
+        baseline_last = format_observed_offset(group["before_last_firing_offset_ms"])
+        baseline_resolution = format_observed_offset(group["before_resolved_offset_ms"])
+        candidate_last = format_observed_offset(group["after_last_firing_offset_ms"])
+        print(f"| {group['group']} | {baseline_last} | {baseline_resolution} | {candidate_last} "
+              f"| {resolution_result(group)} |")
+
+
 def print_timeline_report(report, *, heading="##"):
     print(f"{heading} Prometheus alert firing timeline\n")
     print(f"{markdown_code(report['alertname'])} in {markdown_code(report['fixture_path'])}.\n")
@@ -2482,6 +2556,8 @@ def print_timeline_report(report, *, heading="##"):
         print_timeline_gate(report["gate"], end)
     if "deadline_gate" in report:
         print_deadline_gate(report["deadline_gate"], end)
+    if "resolution_gate" in report:
+        print_resolution_gate(report["resolution_gate"], end)
 
 
 def print_timeline_policy(policy):
@@ -2514,6 +2590,8 @@ def timeline_main(argv):
     parser.add_argument("--end", required=True, metavar="DURATION", help="last offset to observe (inclusive)")
     parser.add_argument("--max-delay", metavar="DURATION", help="gate the first proposed firing against the baseline from 0s")
     parser.add_argument("--fire-by", metavar="DURATION", help="latest allowed first proposed firing from the test group start")
+    parser.add_argument("--resolve-by", metavar="DURATION",
+                        help="require the proposed alert to fire, then clear by this offset and stay clear through the end")
     parser.add_argument("--promtool", default="promtool", help="promtool executable or path")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="report format (default: markdown)")
     args = parser.parse_args(argv)
@@ -2527,7 +2605,8 @@ def timeline_main(argv):
         start, end = duration_ms(args.start), duration_ms(args.end)
         max_delay = duration_ms(args.max_delay) if args.max_delay is not None else None
         fire_by = duration_ms(args.fire_by) if args.fire_by is not None else None
-        timeline = prepare_timeline(fixture, args.alertname, start, end, max_delay, fire_by=fire_by)
+        resolve_by = duration_ms(args.resolve_by) if args.resolve_by is not None else None
+        timeline = prepare_timeline(fixture, args.alertname, start, end, max_delay, fire_by=fire_by, resolve_by=resolve_by)
         before_rules = comparison_rule_bytes(sources.before, args.rule_format)
         after_rules = comparison_rule_bytes(sources.after, args.rule_format)
         promtool = require_promtool(args.promtool)
@@ -2547,11 +2626,13 @@ def timeline_main(argv):
 
 
 def add_comparison_timeline_options(parser, source, *, path_type):
-    parser.add_argument("--timeline-policy", type=Path, help="JSON file with one or more first-firing timing checks")
-    parser.add_argument("--timeline-alertname", help="alert to check for first-firing timing")
-    parser.add_argument("--timeline-end", metavar="DURATION", help="last offset to observe for the first-firing check")
+    parser.add_argument("--timeline-policy", type=Path, help="JSON file with one or more alert firing or recovery checks")
+    parser.add_argument("--timeline-alertname", help="alert to check for firing or recovery")
+    parser.add_argument("--timeline-end", metavar="DURATION", help="last offset to observe for timing checks")
     parser.add_argument("--timeline-max-delay", metavar="DURATION", help="maximum allowed first-firing delay")
     parser.add_argument("--timeline-fire-by", metavar="DURATION", help="latest allowed first proposed firing from the test group start")
+    parser.add_argument("--timeline-resolve-by", metavar="DURATION",
+                        help="require the proposed alert to fire, then clear by this offset and stay clear through the end")
     parser.add_argument(
         f"--timeline-{source}", type=path_type,
         help=f"one of the listed {source}s (required for timing with multiple {source}s)",
@@ -2559,14 +2640,15 @@ def add_comparison_timeline_options(parser, source, *, path_type):
 
 
 def comparison_timeline_index(parser, args, paths, selection, source):
-    limits = (args.timeline_max_delay, args.timeline_fire_by)
+    limits = (args.timeline_max_delay, args.timeline_fire_by, args.timeline_resolve_by)
     options = (args.timeline_alertname, args.timeline_end, *limits)
     if args.timeline_policy is not None and (any(option is not None for option in options) or selection is not None):
         parser.error("--timeline-policy cannot be combined with individual timeline options")
     if all(option is None for option in options) and selection is None:
         return None
     if args.timeline_alertname is None or args.timeline_end is None or all(limit is None for limit in limits):
-        parser.error("--timeline-alertname and --timeline-end are required together with --timeline-max-delay or --timeline-fire-by")
+        parser.error("--timeline-alertname and --timeline-end are required together with "
+                     "--timeline-max-delay or --timeline-fire-by or --timeline-resolve-by")
     if not args.timeline_alertname.strip():
         parser.error("--timeline-alertname must not be empty")
     if selection is None:
@@ -2654,7 +2736,7 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
     checks, origin = load_checks_policy(path, repo, commit, "timeline policy", source=policy_source)
     positions = {source: index for index, source in enumerate(paths)}
     required = {"alertname", "end"}
-    limits = {"max_delay", "fire_by"}
+    limits = {"max_delay", "fire_by", "resolve_by"}
     allowed = required | limits | {"source"}
     seen = set()
     timelines = []
@@ -2662,7 +2744,7 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
     for number, check in enumerate(checks, start=1):
         try:
             if not isinstance(check, dict) or not required <= check.keys() or not limits.intersection(check):
-                raise ValueError("requires alertname, end, and at least one of max_delay or fire_by")
+                raise ValueError("requires alertname, end, and at least one of max_delay or fire_by or resolve_by")
             if check.keys() - allowed:
                 raise ValueError("contains unknown fields")
             alertname = check["alertname"]
@@ -2686,8 +2768,11 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
             end = duration_ms(check["end"])
             max_delay = duration_ms(check["max_delay"]) if "max_delay" in check else None
             fire_by = duration_ms(check["fire_by"]) if "fire_by" in check else None
-            timeline = prepare_timeline(fixtures[index], alertname, 0, end, max_delay,
-                                        fire_by=fire_by, tick_budget=remaining_ticks)
+            resolve_by = duration_ms(check["resolve_by"]) if "resolve_by" in check else None
+            timeline = prepare_timeline(
+                fixtures[index], alertname, 0, end, max_delay,
+                fire_by=fire_by, resolve_by=resolve_by, tick_budget=remaining_ticks,
+            )
         except ValueError as exc:
             raise ValueError(f"{path}: check {number}: {exc}") from exc
         seen.add(identity)
@@ -2703,8 +2788,10 @@ def prepare_comparison_timelines(args, fixtures, index, paths, *, repo=None, com
         return (), None
     max_delay = duration_ms(args.timeline_max_delay) if args.timeline_max_delay is not None else None
     fire_by = duration_ms(args.timeline_fire_by) if args.timeline_fire_by is not None else None
+    resolve_by = duration_ms(args.timeline_resolve_by) if args.timeline_resolve_by is not None else None
     timeline = prepare_timeline(
-        fixtures[index], args.timeline_alertname, 0, duration_ms(args.timeline_end), max_delay, fire_by=fire_by,
+        fixtures[index], args.timeline_alertname, 0, duration_ms(args.timeline_end), max_delay,
+        fire_by=fire_by, resolve_by=resolve_by,
     )
     return ((index, timeline),), None
 
@@ -3391,7 +3478,7 @@ def main():
     if sys.argv[1:2] == ["export-rules"]:
         return export_rules_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
-        description=__doc__, epilog="Try demo --help to replay the bundled payment incident. "
+        description=__doc__, epilog="Try demo --help for the bundled payment error and queue recovery examples. "
         "See bundle --help for portable captures, verify-bundle --help for archive checks, "
         "verify-inputs --help to check local replay inputs, pack-inputs --help to archive them, "
         "plan-capture --help for metric selectors, "

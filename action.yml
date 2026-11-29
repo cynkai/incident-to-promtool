@@ -50,7 +50,7 @@ inputs:
     description: Show up to ten GitHub error annotations for failed checkpoint, timing, and sample coverage checks.
     default: 'true'
   timeline-alertname:
-    description: Alert name for the optional first-firing timing gate. Provide with timeline-end and at least one of timeline-max-delay or timeline-fire-by.
+    description: Alert name for the timing gate. Provide with timeline-end and at least one of timeline-max-delay, timeline-fire-by or timeline-resolve-by.
     required: false
   timeline-end:
     description: Last inclusive evaluation offset for the timing gate, such as 10m.
@@ -61,6 +61,9 @@ inputs:
   timeline-fire-by:
     description: Latest allowed evaluation offset for the proposed rule's first firing, such as 5m.
     required: false
+  timeline-resolve-by:
+    description: Latest allowed evaluation offset for the proposed alert to resolve and stay clear through timeline-end, such as 8m.
+    required: false
   timeline-fixture:
     description: Choose the timing gate fixture by its exact fixture path. Required for the timing gate when comparing multiple fixtures.
     required: false
@@ -68,7 +71,7 @@ inputs:
     description: Choose the timing gate bundle by its exact ZIP path. Required for the timing gate when comparing multiple bundles.
     required: false
   timeline-policy:
-    description: Path to a JSON policy for multiple first-firing timing checks. Provide it as the only timing input.
+    description: Path to a JSON policy for multiple alert firing and resolution checks. Provide it as the only timing input.
     required: false
   repo-path:
     description: Checkout directory, relative to the workflow workspace if not absolute.
@@ -134,6 +137,7 @@ runs:
         INCIDENT_TIMELINE_END: ${{ inputs.timeline-end }}
         INCIDENT_TIMELINE_MAX_DELAY: ${{ inputs.timeline-max-delay }}
         INCIDENT_TIMELINE_FIRE_BY: ${{ inputs.timeline-fire-by }}
+        INCIDENT_TIMELINE_RESOLVE_BY: ${{ inputs.timeline-resolve-by }}
         INCIDENT_TIMELINE_FIXTURE: ${{ inputs.timeline-fixture }}
         INCIDENT_TIMELINE_BUNDLE: ${{ inputs.timeline-bundle }}
         INCIDENT_TIMELINE_POLICY: ${{ inputs.timeline-policy }}

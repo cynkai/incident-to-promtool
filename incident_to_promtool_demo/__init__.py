@@ -1,7 +1,12 @@
-"""Bundled payment incident for an offline first replay."""
+"""Bundled payment incidents for offline replay."""
 
 from importlib.resources import files
+import os
 from pathlib import Path
+import subprocess
+import sys
+
+import incident_to_promtool as cli
 
 
 def sample_files():
@@ -10,3 +15,18 @@ def sample_files():
     if packaged.is_dir():
         return packaged
     return Path(__file__).resolve().parents[1] / "demo"
+
+
+def run_demo_cli(workspace, arguments, *, stdout, check=False):
+    # The child and promtool run from a different directory than the caller.
+    scratch = str(workspace.resolve())
+    return subprocess.run(
+        [sys.executable, str(Path(cli.__file__).resolve()), *arguments], cwd=workspace,
+        env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch), stdout=stdout, check=check,
+    )
+
+
+def capture_demo_fixture(workspace, config, fixture):
+    with (workspace / "capture.json").open("wb") as summary:
+        run_demo_cli(workspace, [config, "--matrix", "incident.matrix.json", "--output", fixture,
+                                 "--summary-format", "json"], stdout=summary, check=True)

@@ -1,6 +1,6 @@
 # Incident to Promtool
 
-Find out whether a proposed Prometheus alert rule would have paged in time during a past incident. Replay the captured samples with `promtool`, compare when each rule first fires, and run the same check on pull requests.
+Find out whether a proposed Prometheus alert rule would have fired in time during a past incident and cleared after recovery. Replay the captured samples with `promtool`, compare rule timings, and run the same checks on pull requests.
 
 [View the payment replay on GitHub](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
@@ -8,7 +8,7 @@ Find out whether a proposed Prometheus alert rule would have paged in time durin
 
 ### Install the CLI from GitHub
 
-With Python 3.10+, Git, and `promtool` 3.9+ on your `PATH`, run these commands from any directory. The installation includes a synthetic payment incident and its alert rules, so the demo runs offline.
+With Python 3.10+, Git, and `promtool` 3.9+ on your `PATH`, run these commands from any directory. The installation includes the synthetic incident data and alert rules, so the demos run offline.
 
 ```sh
 python3 -m venv .venv
@@ -45,6 +45,8 @@ The command runs the baseline once, reports both candidates, and exits **1** bec
 
 To try a hold time in a fork, open **Actions → Payment replay demo → Run workflow** and set `candidate_for`. Select `compare_with_default` to see it beside the default 2m rule in the job summary. The `payment-replay` artifact contains the incident and single-candidate report. The optional `payment-candidates` artifact contains the reference rule and side-by-side results.
 
+To check when an alert clears, run `incident-to-promtool demo --recovery`. Two queue alerts fire on time and pass every checkpoint. One clears at **3m**, while the other stays active past a **4m** deadline. Add `--output-dir queue-replay` to keep the samples, rules, and reports. [Recovery example](#경보-해제-기한)
+
 ### Run the demos from a clone
 
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
@@ -57,11 +59,13 @@ bash scripts/demo.sh
 
 Run `bash scripts/demo.sh --timing` for the same offline payment replay with a seven-minute firing deadline. [Payment timing demo](#발화-기한-예제)
 
+Run `bash scripts/demo.sh --recovery` for the payment queue recovery example. It succeeds when it reproduces the expected difference between the two rules. [Alert recovery example](#경보-해제-기한)
+
 Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule passes all four alert checkpoints. In `sparse.zip`, the samples at 00:00:30 and 00:01:30 UTC on 2025-01-01 are 60 seconds apart, exceeding the 45-second limit. The demo succeeds when it reproduces that failure. Add `--output-dir ./coverage-example` to keep the inputs and reports for offline replay. [Bundle coverage demo](#번들-표본-검사-예제)
 
 ### Check a rule change in CI
 
-Use `timeline` to compare an alert's first firing across Git revisions. The GitHub Action can enforce delay limits and firing deadlines from a committed timing policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
+Use `timeline` to compare an alert across Git revisions. The GitHub Action can enforce first-firing delay limits, firing deadlines, and recovery deadlines from a committed policy alongside checkpoint checks. [GitHub Action timing policy](#발화-지연-정책)
 
 When a rule change fails replay, GitHub Checks shows the alert and the failed checkpoint, timing limit or sample coverage check. The report includes a replay command pinned to the same Git commits. If CI generated the fixture, set `archive-working-inputs: 'true'` and save `replay.sh` and `working-inputs.zip` together. From a clone with the recorded commits, run `sh /path/to/replay.sh` to reproduce the check with the original samples. [Pull request checks](#github-actions에서-pr-검사) · [Save CI-generated fixtures](#ci에서-생성한-입력까지-보관하기)
 
@@ -240,7 +244,7 @@ python3 incident_to_promtool.py timeline demo/generated/after.test.yml \
 
 종료 코드는 게이트 없이 보고를 완료했거나 게이트를 통과했을 때 `0`, 게이트 실패 `1`, 입력 또는 실행 오류 `2`입니다.
 
-`compare`와 `compare-bundle`에서 체크포인트와 최초 발화를 함께 검사하려면 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`나 `--timeline-fire-by`를 지정합니다. 두 조건을 함께 적용할 수도 있습니다. 입력이 여러 개면 `compare`는 `--timeline-fixture`, `compare-bundle`은 `--timeline-bundle`로 대상을 지정합니다. 여러 발화 검사는 `--timeline-policy`로 구성할 수 있습니다. [발화 지연 정책](#발화-지연-정책)
+`compare`, `compare-candidates`, `compare-bundle`에서 체크포인트와 시간 조건을 함께 검사하려면 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-fire-by`, `--timeline-resolve-by` 중 필요한 조건을 지정합니다. 입력이 여러 개면 테스트 파일은 `--timeline-fixture`, 번들은 `--timeline-bundle`로 선택합니다. 여러 검사는 `--timeline-policy`로 구성할 수 있습니다. [발화 지연 정책](#발화-지연-정책)
 
 #### 최초 발화 기한
 
@@ -257,6 +261,32 @@ python3 incident_to_promtool.py timeline demo/generated/after.test.yml \
 두 룰의 최초 발화 시점이 `570s`로 같으므로 상대 지연 검사는 통과합니다. 수정 룰은 `7m` 기한을 넘겨 기한 검사가 실패하며, 명령은 `1`로 종료합니다.
 
 `--format json`에서 `gate`는 `--max-delay` 판정입니다. `--fire-by`를 지정하면 `deadline_gate`에 `mode`(`fire-by`), `fire_by_ms`, `passed`, `checked_groups`, `groups`를 추가합니다. 각 그룹에는 `after_first_firing_offset_ms`와 `passed`, `late`, `missing_after` 중 하나인 `status`가 들어갑니다. `--fire-by`를 지정한 리포트의 최상위 `passed`는 발화 조건 전체의 판정입니다.
+
+#### 경보 해제 기한
+
+결제 큐 예제는 0분에 정상, 2분에 발화, 6분에 정상인지를 검사합니다. 큐 깊이는 3분에 임계값 아래로 내려갑니다. 두 후보 모두 체크포인트와 2분 발화 기한을 지킵니다. 4분 해제 기한을 함께 검사하면 차이가 보입니다.
+
+| 후보 룰 | 체크포인트 | 최초 발화 | 최종 해제 | 4분 해제 기한 |
+| --- | ---: | ---: | ---: | --- |
+| 기본 룰 | 3/3 | 2분 | 3분 | 통과 |
+| `keep_firing_for: 2m` | 3/3 | 2분 | 5분 | 실패 |
+
+설치한 CLI에서 `incident-to-promtool demo --recovery`를 실행하거나, 저장소 루트에서 `bash scripts/demo.sh --recovery`를 실행하세요. `--output-dir queue-replay`를 추가하면 새 디렉터리에 입력과 Markdown·JSON·JUnit 보고서가 저장됩니다. 데모는 표의 차이가 재현되면 성공합니다. 아래 비교 명령을 직접 실행하면 두 번째 후보가 해제 기한을 넘겨 종료 코드 `1`이 반환됩니다. [예제 시계열과 룰](demo/recovery)
+
+```sh
+python3 incident_to_promtool.py demo/recovery/incident.json \
+  --matrix demo/recovery/incident.matrix.json --output queue.test.yml
+python3 incident_to_promtool.py compare-candidates queue.test.yml \
+  --before demo/recovery/baseline.rules.yml \
+  --candidate immediate demo/recovery/baseline.rules.yml \
+  --candidate held demo/recovery/keep-firing.rules.yml \
+  --timeline-alertname PaymentQueueBacklog --timeline-end 6m \
+  --timeline-fire-by 2m --timeline-resolve-by 4m
+```
+
+`timeline --resolve-by`는 발화를 기대하는 체크포인트가 있는 그룹마다 마지막 발화 다음의 조용한 평가 시점을 최종 해제로 기록합니다. 후보가 기한까지 해제되고 `--end`까지 다시 발화하지 않으면 통과합니다. 기한은 그룹 시작 기준이며 평가 사이에 둘 수 있습니다. 기한과 정확히 같은 시점에 해제돼도 통과합니다. 해제 후 재발화하면 마지막 발화를 기준으로 다시 계산합니다. `--start`로 표시 범위를 줄여도 판정에는 0부터의 기록을 사용합니다. 해제를 확인할 수 있도록 정상화 이후의 표본까지 캡처하세요.
+
+JSON의 `resolution_gate.groups`에는 그룹별 기준 룰과 후보 룰의 마지막 발화 및 해제 시점이 밀리초로 들어갑니다. `status`는 기한 내 해제(`passed`), 기한 이후 해제(`late`), 마지막 평가에서 발화 중(`still_firing`), 발화 미관측(`missing_after`)을 구분합니다. 후자의 세 상태는 실패입니다. 발화를 기대하는 그룹이 하나도 없거나 기한이 `--end`를 넘으면 입력 오류(`2`)입니다.
 
 #### Git 커밋의 룰로 타임라인 재생
 
@@ -469,9 +499,9 @@ CI가 생성한 `replay.sh`와 복사 가능한 재실행 명령에도 파일별
 
 #### PR에서 최초 발화 지연 검사
 
-`timeline-alertname`, `timeline-end`와 함께 `timeline-max-delay` 또는 `timeline-fire-by`를 설정합니다. 두 조건을 함께 지정할 수도 있습니다. `fixture` 또는 `fixtures`에서는 `timeline-fixture`, `bundle` 또는 `bundles`에서는 `timeline-bundle`로 대상을 선택합니다. 입력이 하나면 그 파일을 기본으로 선택합니다. 여러 개면 해당 선택 옵션이 필요합니다. 선택할 때는 입력에 적은 경로를 그대로 사용합니다.
+`timeline-alertname`, `timeline-end`와 함께 최초 발화 지연(`timeline-max-delay`), 발화 기한(`timeline-fire-by`), 해제 기한(`timeline-resolve-by`) 중 하나 이상을 설정합니다. `fixture` 또는 `fixtures`에서는 `timeline-fixture`, `bundle` 또는 `bundles`에서는 `timeline-bundle`로 대상을 선택합니다. 입력이 하나면 그 파일을 기본으로 선택합니다. 여러 개면 해당 선택 옵션이 필요합니다. 선택할 때는 입력에 적은 경로를 그대로 사용합니다.
 
-체크포인트 검사에서 읽은 테스트와 룰을 사용해 `0s`부터 `timeline-end`까지의 최초 발화를 봅니다. `timeline-end`는 선택한 테스트의 평가 간격에 맞춥니다. 선택한 체크포인트 게이트(`strict` 또는 `regressions`)와 지정한 발화 조건을 모두 통과하면 단계가 성공합니다.
+체크포인트 검사에서 읽은 테스트와 룰을 사용해 `0s`부터 `timeline-end`까지 발화 상태를 관측합니다. `timeline-end`는 선택한 테스트의 평가 간격에 맞춥니다. 선택한 체크포인트 게이트(`strict` 또는 `regressions`)와 지정한 시간 조건을 모두 통과하면 단계가 성공합니다.
 
 ```yaml
 with:
@@ -493,7 +523,7 @@ Markdown은 체크포인트 결과와 발화 타임라인을 함께 보여줍니
 
 #### 발화 지연 정책
 
-여러 알람이나 장애를 함께 검사할 때는 CLI의 `compare` 또는 `compare-bundle`에 `--timeline-policy PATH`를 지정합니다. GitHub Action 입력은 `timeline-policy`입니다. 정책 방식과 위의 단일 지연 검사 옵션 중 하나를 선택합니다.
+여러 알람이나 장애를 함께 검사할 때는 CLI의 `compare`, `compare-candidates`, `compare-bundle`에 `--timeline-policy PATH`를 지정합니다. GitHub Action 입력은 `timeline-policy`입니다. 정책 방식과 위의 개별 시간 조건 옵션 중 하나를 선택합니다.
 
 아래 `tests/fixtures/payment-timing.json`은 두 결제 장애의 테스트 파일에서 같은 `PaymentErrorsHigh` 알람을 검사합니다.
 
@@ -507,7 +537,7 @@ Markdown은 체크포인트 결과와 발화 타임라인을 함께 보여줍니
 }
 ```
 
-입력이 하나면 `source`를 생략할 수 있습니다. 여러 개면 각 검사에 명령이나 액션에 지정한 테스트 또는 ZIP 경로를 그대로 적습니다. 같은 `source`와 `alertname` 조합은 한 번만 지정합니다. 각 검사에는 `max_delay`와 `fire_by` 중 하나 이상을 지정합니다. `end`는 해당 테스트의 평가 시점에 맞추고 `fire_by`는 `end` 이하로 지정합니다. `max_delay`에는 `0s`도 사용할 수 있습니다. 전체 정책은 룰 버전마다 최대 10,000개의 평가 시점을 사용할 수 있습니다.
+입력이 하나면 `source`를 생략할 수 있습니다. 여러 개면 각 검사에 명령이나 액션에 지정한 테스트 또는 ZIP 경로를 그대로 적습니다. 같은 `source`와 `alertname` 조합은 한 번만 지정합니다. 각 검사에는 `max_delay`, `fire_by`, `resolve_by` 중 하나 이상을 지정합니다. `end`는 해당 테스트의 평가 시점에 맞추고 발화·해제 기한은 `end` 이하로 지정합니다. `max_delay`에는 `0s`도 사용할 수 있습니다. 전체 정책은 룰 버전마다 최대 10,000개의 평가 시점을 사용할 수 있습니다.
 
 `compare`에서 `--fixture-ref`를 사용하면 그 커밋에서 정책을 읽습니다. Git의 `compare-bundle`은 `--bundle-ref`에서, Action의 번들 비교는 `before-ref`에서 정책을 읽습니다. 이때 정책과 `source` 경로는 저장소 루트 기준입니다. 나머지 경우에는 로컬 파일 경로를 사용합니다.
 
@@ -921,7 +951,7 @@ python3 incident_to_promtool.py compare-bundle tests/fixtures/payment-baseline.z
 
 ##### 번들의 최초 발화 지연 검사
 
-`compare-bundle`에서 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay` 또는 `--timeline-fire-by`를 지정하면, 체크포인트 검사를 위해 읽고 검증한 테스트와 룰로 최초 발화도 검사합니다. ZIP에 보관한 기준 룰과 외부 기준 룰 모두 사용할 수 있습니다.
+`compare-bundle`에서 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-fire-by`, `--timeline-resolve-by` 중 하나 이상을 지정하면 체크포인트 검사에서 검증한 테스트와 룰로 각 시간 조건을 검사합니다. ZIP에 보관한 기준 룰과 외부 기준 룰 모두 사용할 수 있습니다.
 
 ```sh
 python3 incident_to_promtool.py compare-bundle demo/generated/payment-baseline.zip \

@@ -4,7 +4,7 @@ from collections import defaultdict
 from xml.etree import ElementTree
 
 from incident_to_promtool import (
-    XML_INVALID, as_duration, comparison_junit_suites, markdown_code, serialize_junit, timeline_passed,
+    XML_INVALID, as_duration, comparison_junit_suites, markdown_code, resolution_result, serialize_junit, timeline_passed,
 )
 
 
@@ -44,12 +44,29 @@ def print_blocking_checkpoints(candidates):
         ])
 
 
-def print_first_firings(candidates):
-    print("\n### First observed firing\n")
+def baseline_resolution(group):
+    resolved = group["before_resolved_offset_ms"]
+    if resolved is not None:
+        return as_duration(resolved)
+    return "Still firing at end" if group["before_last_firing_offset_ms"] is not None else "No firing observed"
+
+
+def print_timing_observations(candidates):
+    has_resolution = any(
+        "resolution_gate" in check for candidate in candidates for check in timeline_checks(candidate["comparison"])
+    )
+    title = "First observed firing and final resolution" if has_resolution else "First observed firing"
+    print(f"\n### {title}\n")
     print("Times are offsets from each test group's start.\n")
-    print("| Candidate | Incident fixture | Alert | Group | Observation window | Baseline first firing "
-          "| Candidate first firing | Timing checks |")
-    print("| --- | --- | --- | ---: | --- | --- | --- | --- |")
+    headers = ["Candidate", "Incident fixture", "Alert", "Group", "Observation window",
+               "Baseline first firing", "Candidate first firing"]
+    if has_resolution:
+        headers.append("Baseline final resolution")
+    headers.append("Timing checks")
+    table_row(headers)
+    separators = ["---"] * len(headers)
+    separators[3] = "---:"
+    table_row(separators)
     labels = {
         "passed": "Passed", "late": "Late", "delayed": "Delay exceeded",
         "missing_after": "No candidate firing", "no_baseline": "No baseline firing",
@@ -57,6 +74,7 @@ def print_first_firings(candidates):
     for candidate in candidates:
         for check in timeline_checks(candidate["comparison"]):
             results = defaultdict(list)
+            baseline_resolutions = {}
             for key, limit_key, label in (
                 ("gate", "max_delay_ms", "Max delay"), ("deadline_gate", "fire_by_ms", "Fire by"),
             ):
@@ -64,10 +82,17 @@ def print_first_firings(candidates):
                     limit = as_duration(gate[limit_key])
                     for group in gate["groups"]:
                         results[group["group"]].append(f"{label} {limit} ({labels[group['status']]})")
+            if resolution := check.get("resolution_gate"):
+                limit = as_duration(resolution["resolve_by_ms"])
+                for group in resolution["groups"]:
+                    baseline_resolutions[group["group"]] = baseline_resolution(group)
+                    results[group["group"]].append(f"Resolve by {limit} — {resolution_result(group)}")
             window = f"{as_duration(check['start_offset_ms'])}–{as_duration(check['end_offset_ms'])}"
             for group in check["groups"]:
                 offsets = (group[side]["first_firing_offset_ms"] for side in ("before", "after"))
                 observed = [as_duration(offset) if offset is not None else "Not observed" for offset in offsets]
+                if has_resolution:
+                    observed.append(baseline_resolutions.get(group["group"], "Not checked"))
                 table_row([
                     markdown_code(candidate["name"]), markdown_code(check["fixture_path"]), markdown_code(check["alertname"]),
                     group["group"], window, *observed, "<br>".join(results[group["group"]]) or "Not checked",
@@ -103,7 +128,7 @@ def print_candidate_report(report):
         table_row([*cells, verdict(candidate["passed"])])
     print_blocking_checkpoints(candidates)
     if has_timing:
-        print_first_firings(candidates)
+        print_timing_observations(candidates)
 
 
 def candidate_junit_report(fixtures, report):

@@ -10,7 +10,7 @@ import sys
 SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent)]
 from incident_to_promtool import as_duration, coverage_failures, markdown_code, markdown_text, timeline_passed
-from replay_annotations import emit_replay_annotations
+from replay_annotations import emit_replay_annotations, resolution_failure
 from replay_command import write_replay_script
 from step_summary import REPORT_OUTPUTS, append_step_summary, excerpt, fit_summary
 
@@ -56,8 +56,10 @@ def failure_examples(report):
                 limits.append(f"maximum delay {as_duration(delay['max_delay_ms'])}")
             if (deadline := check.get("deadline_gate")) and not deadline["passed"]:
                 limits.append(f"fire by {as_duration(deadline['fire_by_ms'])}")
-            yield (f"\nTiming failure in {identifier(check['fixture_path'])} for {identifier(check['alertname'])} "
-                   f"({', '.join(limits)}).")
+            detail = f" ({', '.join(limits)})." if limits else "."
+            if (resolution := check.get("resolution_gate")) and not resolution["passed"]:
+                detail += " " + resolution_failure(resolution, as_duration(check["end_offset_ms"]))
+            yield f"\nTiming failure in {identifier(check['fixture_path'])} for {identifier(check['alertname'])}{detail}"
             break
     for check in report.get("bundle_coverage", {}).get("checks", ()):
         if reasons := coverage_failures(check["coverage"]):

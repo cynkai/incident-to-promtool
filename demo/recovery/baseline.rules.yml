@@ -1,0 +1,7 @@
+groups:
+  - name: payment-queue
+    interval: 1m
+    rules:
+      - alert: PaymentQueueBacklog
+        expr: worker_queue_depth{queue="payments"} > 100
+        for: 1m

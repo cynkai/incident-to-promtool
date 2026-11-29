@@ -59,6 +59,25 @@ def deadline_failure(gate, end):
     return detail + f"candidate first fired at {as_duration(group['after_first_firing_offset_ms'])}."
 
 
+def resolution_failure(gate, end):
+    group = next(row for row in gate["groups"] if row["status"] != "passed")
+    limit = as_duration(gate["resolve_by_ms"])
+    if group["status"] == "missing_after":
+        candidate = f"no candidate firing observed through {end}"
+    elif group["status"] == "still_firing":
+        candidate = f"candidate still firing at the final evaluation ({as_duration(group['after_last_firing_offset_ms'])})"
+    else:
+        last = as_duration(group["after_last_firing_offset_ms"])
+        candidate = f"candidate last fired at {last} and resolved at {as_duration(group['after_resolved_offset_ms'])}"
+    if group["before_resolved_offset_ms"] is not None:
+        baseline = f"Baseline resolved at {as_duration(group['before_resolved_offset_ms'])}"
+    elif group["before_last_firing_offset_ms"] is not None:
+        baseline = f"Baseline still firing at {as_duration(group['before_last_firing_offset_ms'])}"
+    else:
+        baseline = f"No baseline firing observed through {end}"
+    return f"Resolve by {limit}. In group {group['group']}, {candidate}. {baseline}."
+
+
 def timing_findings(report):
     checks = (report["timeline"],) if "timeline" in report else report.get("timeline_policy", {}).get("checks", ())
     for check in checks:
@@ -70,6 +89,8 @@ def timing_findings(report):
             reasons.append(delay_failure(delay, end))
         if (deadline := check.get("deadline_gate")) and not deadline["passed"]:
             reasons.append(deadline_failure(deadline, end))
+        if (resolution := check.get("resolution_gate")) and not resolution["passed"]:
+            reasons.append(resolution_failure(resolution, end))
         bundle = check.get("bundle")
         path = bundle["path"] if bundle else check["fixture_path"]
         yield "Alert timing failed", path, " ".join(reasons)
