@@ -104,3 +104,17 @@ class CandidateArchiveTests(unittest.TestCase):
                 self.assertFalse(self.report.exists())
                 self.assertFalse(self.junit.exists())
                 self.assertEqual(list(self.checkout.iterdir()), [])
+
+    def test_rule_archive_and_fixture_archive_can_be_replayed_together(self):
+        saved = self.output / "passing.zip"
+        cli(self.checkout, *self.command, "--promtool", PROMTOOL, "--export-passing", saved, status=1)
+        replay = self.output / "replayed.json"
+        cli(self.checkout, "compare-candidates", *SHARED, "--from-passing", saved,
+            "--fixture-inputs-archive", self.archive, "--fixture-inputs-manifest", self.manifest,
+            "--json-report", replay, "--promtool", PROMTOOL)
+        report = json.loads(replay.read_bytes())
+        candidate, = report["candidates"]
+        self.assertEqual(candidate["name"], "fast")
+        self.assertEqual(candidate["comparison"], self.expected["fast"])
+        self.assertEqual(report["fixture_inputs_sha256"], self.expected["fast"]["fixture_inputs_sha256"])
+        self.assertEqual(list(self.checkout.iterdir()), [])

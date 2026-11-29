@@ -1,5 +1,5 @@
 name: Payment replay demo
-run-name: ${{ inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline') || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario) || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
+run-name: ${{ inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)' || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline') || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario) || format('Payment replay with candidate hold {0}', inputs.candidate_for) }}
 
 on:
   workflow_dispatch:
@@ -14,6 +14,7 @@ on:
           - recovery
           - flapping
           - sweep
+          - holdout
       candidate_for:
         description: 'Firing scenario only. How long the condition must hold. Try 2m or 6m.'
         required: true
@@ -118,7 +119,7 @@ jobs:
 
   queue:
     name: Replay payment queue ${{ inputs.scenario }}
-    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep' }}
+    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep' || inputs.scenario == 'holdout' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -129,7 +130,7 @@ jobs:
         run: bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
 
       - name: Compare the queue alert rules
-        if: ${{ inputs.scenario != 'sweep' }}
+        if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' }}
         env:
           SCENARIO: ${{ inputs.scenario }}
         run: |
@@ -137,10 +138,38 @@ jobs:
             --output-dir "$RUNNER_TEMP/queue-replay" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install the YAML parser for varying alert rules
-        if: ${{ inputs.scenario == 'sweep' }}
+        if: ${{ inputs.scenario == 'sweep' || inputs.scenario == 'holdout' }}
         run: |
           python3 -m venv "$RUNNER_TEMP/queue-sweep-venv"
           "$RUNNER_TEMP/queue-sweep-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
+
+      - name: Train on two backlogs and verify the winner on a held-out spike
+        if: ${{ inputs.scenario == 'holdout' }}
+        shell: bash
+        run: |
+          cli=("$RUNNER_TEMP/queue-sweep-venv/bin/python" "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          "${cli[@]}" demo --holdout --output-dir "$RUNNER_TEMP/queue-replay" \
+            --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
+          cd "$RUNNER_TEMP/queue-replay"
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          training = json.loads(Path("training.json").read_bytes())["candidates"]
+          holdout = json.loads(Path("holdout.json").read_bytes())["candidates"]
+          finalists = [row["name"] for row in training if row["passed"]]
+          if len(training) != 9 or len(finalists) != 2 or [row["name"] for row in holdout] != finalists:
+              raise SystemExit("Expected nine training candidates and both passing rules in the holdout.")
+          if sum(row["passed"] for row in holdout) != 1:
+              raise SystemExit("Expected one rule to pass the held-out spike.")
+          PY
+          "${cli[@]}" export-candidate holdout-passing.zip --output-dir selected-rules --include-evidence
+          "${cli[@]}" compare spike.test.yml --capture-summary spike.capture.json --before baseline.rules.yml \
+            --after selected-rules/rules-1.yml --gate strict --promtool "$RUNNER_TEMP/promtool" \
+            --json-report selected-review.json > selected-review.md
+          cmp selected-rules/review.md selected-review.md
+          cmp selected-rules/review.json selected-review.json
+          echo 'An independent replay of the exported rule on the spike matched its archived Markdown and JSON byte for byte.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Sweep queue alert durations
         if: ${{ inputs.scenario == 'sweep' }}

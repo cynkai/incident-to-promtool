@@ -210,6 +210,7 @@ def print_candidate_report(report):
     mode = candidates[0]["comparison"]["gate"]["mode"]
     paths = ", ".join(map(markdown_code, report["baseline_rule_files"]))
     sweep = report.get("sweep")
+    archive = report.get("candidate_archive")
     if sweep:
         print_sweep_summary(sweep, candidates)
         joint = "fields" in sweep
@@ -217,10 +218,19 @@ def print_candidate_report(report):
         label = "Tested combination" if joint else "Tested value"
     else:
         print("## Prometheus alert rule candidates\n")
+        if archive:
+            count = archive["candidate_count"]
+            print(f"Replayed {len(candidates)} of {count} previously passing "
+                  f"candidate{'s' if count != 1 else ''} from {markdown_code(archive['path'])}. "
+                  f"The original checkpoint gate was {markdown_code(archive['gate'])}.\n")
+            if original_sweep := archive.get("sweep"):
+                fields = " and ".join(map(markdown_code, original_sweep["fields"]))
+                print(f"The original sweep varied {fields} for alert {markdown_code(original_sweep['alertname'])}.\n")
         overall = "Overall result"
         label = "Candidate"
     print(f"Baseline rules {paths} matched {baseline['matched']}/{baseline['total']} checkpoints.\n")
-    print(f"Checkpoint gate {markdown_code(mode)}. {overall} **{verdict(report['passed'])}**.\n")
+    gate_label = "Current checkpoint gate" if archive else "Checkpoint gate"
+    print(f"{gate_label} {markdown_code(mode)}. {overall} **{verdict(report['passed'])}**.\n")
     headers = [label, "Checkpoints matched", "Newly failed", "Fixed", "Checkpoint gate"]
     has_timing = any(timeline_checks(row["comparison"]) for row in candidates)
     if has_timing:

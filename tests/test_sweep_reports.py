@@ -20,17 +20,21 @@ class SweepReportTests(unittest.TestCase):
                       for value in VALUES]
         return self.render_report(sweep, candidates)
 
-    def render_report(self, sweep, candidates):
+    def render_report(self, sweep, candidates, *, candidate_archive=None):
         fixture = SimpleNamespace(path="incident.yml", checkpoints=1, checkpoint_keys=({(ALERT, 0)},),
                                   sha256=None, capture_summary=None)
         for candidate in candidates:
-            candidate["rule_files"] = ["queue.yml"]
+            candidate.setdefault("rule_files", ["queue.yml"])
             failures = {} if candidate["passed"] else {(1, ALERT, 0): "mismatch"}
             candidate["comparison"] = build_comparison_report([fixture], [{}], [failures], None, "strict", None)
         report = {
             "schema_version": 1, "baseline_rule_files": ["queue.yml"], "passed": all(c["passed"] for c in candidates),
-            "sweep": sweep, "candidates": candidates,
+            "candidates": candidates,
         }
+        if sweep is not None:
+            report["sweep"] = sweep
+        if candidate_archive is not None:
+            report["candidate_archive"] = candidate_archive
         output = StringIO()
         with redirect_stdout(output):
             print_candidate_report(report)
@@ -61,6 +65,30 @@ class SweepReportTests(unittest.TestCase):
         self.assertIn("| Tested value |", markdown)
         self.assertNotIn("keep_firing_for", unescape(markdown))
         self.assertIn(f"{ALERT}, for=2m", junit.find("testsuite/testcase").get("classname"))
+
+    def test_archived_sweep_reports_fresh_verdicts_in_replay_order_for_a_sparse_selection(self):
+        path = "saved <grid>\n|choices.zip"
+        archive = {"path": path, "gate": "regressions", "candidate_count": 5,
+                   "sweep": {"alertname": ALERT, "fields": ["for", "keep_firing_for"]}}
+        names = ["for=1m, keep_firing_for=0s", "for=0s, keep_firing_for=2m"]
+        member = f"rules/{'a' * 64}.yml"
+        candidates = [{"name": name, "passed": index == 1, "rule_files": [member]} for index, name in enumerate(names)]
+        raw, junit = self.render_report(None, candidates, candidate_archive=archive)
+        markdown = unescape(raw)
+        self.assertNotIn("<grid>", raw)
+        self.assertNotIn(ALERT, raw)
+        self.assertIn(f"Replayed 2 of 5 previously passing candidates from <code>{path}</code>.", markdown)
+        self.assertIn("original checkpoint gate was <code>regressions</code>", markdown)
+        self.assertIn(f"original sweep varied <code>for</code> and <code>keep_firing_for</code> for alert "
+                      f"<code>{ALERT}</code>", markdown)
+        self.assertIn("Current checkpoint gate <code>strict</code>. Overall result **Failed**", markdown)
+        self.assertNotIn("Prometheus alert parameter sweep", markdown)
+        self.assertLess(markdown.index(f"<code>{names[0]}</code>"), markdown.index(f"<code>{names[1]}</code>"))
+        self.assertIn("### First blocking checkpoint per candidate", markdown)
+        self.assertEqual((junit.get("tests"), junit.get("failures")), ("2", "1"))
+        for suite, name in zip(junit.findall("testsuite"), names, strict=True):
+            self.assertIn(name, suite.get("name"))
+            self.assertIn(name, suite.find("testcase").get("classname"))
 
     def test_max_delay_with_no_baseline_is_a_check_wide_blocker(self):
         fixture = SimpleNamespace(path="incident.yml")

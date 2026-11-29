@@ -1,6 +1,7 @@
 """Store the exact native rule files from successful candidate comparisons."""
 
 from contextlib import contextmanager, ExitStack
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -149,6 +150,22 @@ class CandidateArchive:
         self._archive = archive
         self._candidates = candidates
         self._description = description
+
+    def select_candidates(self, names=None):
+        """Select exact names in recorded order without opening archived rules or evidence."""
+        if not self._candidates:
+            raise ValueError("the archive contains no passing candidates to replay")
+        requested = set()
+        if isinstance(names, str):
+            names = (names,)
+        for name in names or ():
+            if not isinstance(name, str) or name not in self._candidates:
+                raise ValueError(f"no passing candidate named {name!r}. "
+                                 "Use export-candidate ARCHIVE --list to see the recorded names.")
+            if name in requested:
+                raise ValueError(f"duplicate --select-candidate {name!r}. Specify each recorded name once.")
+            requested.add(name)
+        return [deepcopy(row) for name, row in self._candidates.items() if not requested or name in requested]
 
     def _select(self, candidate):
         name = candidate.get("name") if isinstance(candidate, dict) else candidate

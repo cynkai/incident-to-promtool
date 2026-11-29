@@ -1,0 +1,140 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from xml.etree import ElementTree
+
+from incident_to_promtool_demo.holdout import holdout_summary
+
+
+CLI = Path(__file__).resolve().parents[1] / "incident_to_promtool.py"
+PROMTOOL = shutil.which(os.environ.get("PROMTOOL", "promtool"))
+HAS_SWEEP = bool(PROMTOOL and importlib.util.find_spec("yaml"))
+IMMEDIATE = "for=0s, keep_firing_for=1m"
+DELAYED = "for=1m, keep_firing_for=1m"
+
+
+class HoldoutDemoTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.scratch = self.root / "relative temp"
+        self.scratch.mkdir()
+
+    def cli(self, *args, cwd=None, promtool=None):
+        cwd = cwd or self.root
+        env = dict(os.environ, PATH="", PROMTOOL=str(promtool or PROMTOOL or "absent"),
+                   TMPDIR=os.path.relpath(self.scratch, cwd))
+        return subprocess.run([sys.executable, CLI, *args], cwd=cwd, env=env, capture_output=True, timeout=40)
+
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required for the training sweep")
+    def test_training_survivors_get_fresh_evidence_from_only_the_holdout_fixture(self):
+        demo = self.cli("demo", "--holdout", "--output-dir", "complete review")
+        self.assertEqual(demo.returncode, 0, demo.stderr)
+        self.assertIn("9 settings tested → 2 passed both training incidents → 1 passed the held-out spike",
+                      demo.stdout.decode())
+        self.assertIn(b"Unexpected firing at 1m, 2m", demo.stdout)
+        saved = self.root / "complete review"
+        self.assertEqual({p.name for p in saved.iterdir()}, {
+            "flapping.incident.json", "flapping.matrix.json", "incident.json", "incident.matrix.json",
+            "spike.incident.json", "spike.matrix.json", "baseline.rules.yml", "sweep.policy.json", "queue.test.yml",
+            "capture.json", "recovery.test.yml", "recovery.capture.json", "spike.test.yml", "spike.capture.json",
+            "training.md", "training.json", "training.xml", "training-passing.zip",
+            "holdout.md", "holdout.json", "holdout.xml", "holdout-passing.zip",
+        })
+        training = json.loads((saved / "training.json").read_bytes())
+        trained = [row for row in training["candidates"] if row["passed"]]
+        self.assertEqual([row["name"] for row in trained], [IMMEDIATE, DELAYED])
+        holdout = json.loads((saved / "holdout.json").read_bytes())
+        self.assertEqual([row["name"] for row in holdout["candidates"] if row["passed"]], [DELAYED])
+        self.assertEqual(holdout["candidate_archive"]["candidate_count"], 2)
+        for stage, expected in (("training", (72, 16)), ("holdout", (6, 2))):
+            cases = ElementTree.parse(saved / f"{stage}.xml").findall(".//testcase")
+            self.assertEqual((len(cases), sum(case.find("failure") is not None for case in cases)), expected)
+
+        archive = "training-passing.zip"
+        explained = self.cli("export-candidate", archive, "--candidate", DELAYED, "--explain", "--format", "json",
+                             cwd=saved)
+        self.assertEqual(explained.returncode, 0, explained.stderr)
+        self.assertEqual(json.loads(explained.stdout), trained[1]["comparison"])
+        self.assertEqual([f["path"] for f in trained[1]["comparison"]["fixtures"]], ["queue.test.yml", "recovery.test.yml"])
+
+        reports = ("holdout.md", "holdout.json", "holdout.xml", "holdout-passing.zip")
+        expected_reports = {name: (saved / name).read_bytes() for name in reports}
+        moved = self.root / "new spike review"
+        moved.mkdir()
+        for name in (archive, "baseline.rules.yml", "spike.test.yml", "spike.capture.json"):
+            (saved / name).rename(moved / name)
+        shutil.rmtree(saved)
+        replay = self.cli(
+            "compare-candidates", "spike.test.yml", "--capture-summary", "spike.capture.json",
+            "--before", "baseline.rules.yml", "--from-passing", archive, "--promtool", PROMTOOL,
+            "--export-passing", "holdout-passing.zip", "--include-evidence",
+            "--json-report", "holdout.json", "--junit-report", "holdout.xml", cwd=moved,
+        )
+        self.assertEqual(replay.returncode, 1, replay.stderr)
+        self.assertEqual(replay.stdout, expected_reports.pop("holdout.md"))
+        for name, content in expected_reports.items():
+            self.assertEqual((moved / name).read_bytes(), content)
+        explained = self.cli("export-candidate", "holdout-passing.zip", "--explain", "--format", "json", cwd=moved)
+        self.assertEqual(explained.returncode, 0, explained.stderr)
+        evidence = json.loads(explained.stdout)
+        self.assertEqual(evidence, holdout["candidates"][1]["comparison"])
+        self.assertEqual([f["path"] for f in evidence["fixtures"]], ["spike.test.yml"])
+        self.assertEqual(evidence["summary"]["after"], {"matched": 3, "total": 3})
+        self.assertNotIn("timeline_policy", evidence)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_fixed_demo_rejects_extra_modes_and_parameters_before_engine_lookup(self):
+        for options in (["--candidate-for=2m"], ["--recovery"], ["--flapping"], ["--sweep"],
+                        ["--for=1m"], ["--keep-firing-for=1m"], ["--save-passing"], ["--include-evidence"]):
+            with self.subTest(options=options):
+                demo = self.cli("demo", "--holdout", *options, "--output-dir", "unpublished",
+                                "--promtool", "absent-promtool")
+                self.assertEqual(demo.returncode, 2)
+                self.assertFalse(demo.stdout)
+                self.assertNotIn(b"promtool executable not found", demo.stderr)
+                self.assertFalse((self.root / "unpublished").exists())
+
+    def test_summary_uses_observed_counts_and_firing_offsets(self):
+        candidates = []
+        for name, offsets in (("quiet", []), ("once", [17_000]), ("three times", [181_000, 60_000, 120_000])):
+            changes = [{"offset_ms": offset, "after_diagnostic": "unexpected firing"} for offset in offsets]
+            changes.append({"offset_ms": 0, "after_diagnostic": None})
+            candidates.append({"name": name, "passed": not offsets, "comparison": {
+                "summary": {"after": {"matched": 4 - len(offsets), "total": 4}}, "fixtures": [{"changes": changes}],
+            }})
+        training = {"candidates": [{"passed": True}] * 3 + [{"passed": False}]}
+        summary = holdout_summary(training, {"candidates": candidates})
+        self.assertIn("4 settings tested → 3 passed both training incidents → 1 passed", summary)
+        self.assertIn("`quiet` | 4/4 | Stayed quiet at every checkpoint.", summary)
+        self.assertIn("`once` | 3/4 | Unexpected firing at 17s.", summary)
+        self.assertIn("`three times` | 1/4 | Unexpected firing at 1m, 2m, 181s.", summary)
+
+    @unittest.skipUnless(HAS_SWEEP, "promtool and PyYAML are required to complete the training stage")
+    def test_engine_error_in_second_stage_does_not_export_a_partial_demo(self):
+        engine = self.root / "fail on spike"
+        engine.write_text(
+            f"#!{sys.executable}\nimport os, sys\nfrom pathlib import Path\n"
+            "if len(sys.argv[4:]) == 1:\n"
+            "    sys.exit('holdout engine failure')\n"
+            f"os.execv({str(PROMTOOL)!r}, [{str(PROMTOOL)!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        engine.chmod(0o755)
+        demo = self.cli("demo", "--holdout", "--output-dir", "unpublished", promtool=engine)
+        self.assertEqual(demo.returncode, 2)
+        self.assertIn(b"holdout engine failure", demo.stderr)
+        self.assertFalse(demo.stdout)
+        self.assertFalse((self.root / "unpublished").exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

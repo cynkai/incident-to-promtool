@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from candidate_archive import PassingRulesWriter, open_candidate_archive, open_passing_rules
@@ -12,6 +13,39 @@ from incident_to_promtool import write_reports
 
 
 class PassingRuleArchiveTests(unittest.TestCase):
+    def test_replay_selection_uses_exact_names_and_manifest_order_without_reading_payloads(self):
+        names = ["region/a", "Region/A", "../한글 "]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "passing.zip"
+            for with_evidence in (False, True):
+                with self.subTest(with_evidence=with_evidence):
+                    evidence = {"markdown": b"# review", "json": b"{}"} if with_evidence else None
+                    with ZipFile(path, "w") as archive:
+                        writer = PassingRulesWriter(archive, include_evidence=with_evidence)
+                        for name in names:
+                            writer.add(name, [f"# {name}\n".encode()], evidence=evidence)
+                        writer.finish("strict")
+                    with open_candidate_archive(path) as archive:
+                        with patch.object(ZipFile, "open", side_effect=AssertionError("selection opened a member")):
+                            self.assertEqual(archive.select_candidates(), archive.manifest["candidates"])
+                            selected = archive.select_candidates([names[2], names[0]])
+                            self.assertEqual([row["name"] for row in selected], [names[0], names[2]])
+                            with self.assertRaisesRegex(ValueError, "duplicate --select-candidate"):
+                                archive.select_candidates([names[0], names[0]])
+                            with self.assertRaisesRegex(ValueError, "--list"):
+                                archive.select_candidates([names[0], names[2].rstrip()])
+                        selected[0]["rules"].clear()
+                        self.assertEqual(list(archive.read_rules(selected[0])), [b"# region/a\n"])
+                        self.assertEqual(archive.select_candidates([names[0]]), archive.manifest["candidates"][:1])
+
+    def test_replay_selection_rejects_empty_archives(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "empty.zip"
+            with ZipFile(path, "w") as archive:
+                PassingRulesWriter(archive).finish("regressions")
+            with open_candidate_archive(path) as archive, self.assertRaisesRegex(ValueError, "no passing candidates"):
+                archive.select_candidates()
+
     def test_evidence_archive_preserves_exact_bytes_and_shares_identical_members(self):
         # Different candidates can produce identical diagnostics or even the same rule bytes.
         rule = b"groups: []\n"

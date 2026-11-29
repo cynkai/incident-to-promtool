@@ -17,9 +17,7 @@ REPORTS = ("review.md", "review.json", "review.xml")
 PASSING_RULES = "passing-rules.zip"
 
 
-def run_sweep_demo(workspace, promtool, destination, firing_durations, retention_durations, *,
-                   save_passing=False, include_evidence=False):
-    traces = (*QUEUE_TRACES, SPIKE_TRACE) if firing_durations else QUEUE_TRACES
+def prepare_queue_traces(workspace, traces):
     samples = sample_files().joinpath("recovery")
     sources = ["baseline.rules.yml", "sweep.policy.json"]
     for config, matrix, _, _ in traces:
@@ -33,6 +31,13 @@ def run_sweep_demo(workspace, promtool, destination, firing_durations, retention
         capture_demo_fixture(workspace, config, fixture, matrix=matrix, summary=summary)
         fixtures.append(fixture)
         summaries.append(summary)
+    return sources, fixtures, summaries
+
+
+def run_sweep_demo(workspace, promtool, destination, firing_durations, retention_durations, *,
+                   save_passing=False, include_evidence=False):
+    traces = (*QUEUE_TRACES, SPIKE_TRACE) if firing_durations else QUEUE_TRACES
+    sources, fixtures, summaries = prepare_queue_traces(workspace, traces)
     if not firing_durations and not retention_durations:
         retention_durations = ("0s", "1m", "2m", "4m")
     outputs = list(REPORTS)
