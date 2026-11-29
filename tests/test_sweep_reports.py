@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import unittest
 from xml.etree import ElementTree
 
-from candidate_reports import candidate_junit_report, print_candidate_report
-from incident_to_promtool import build_comparison_report, duration_ms
+from candidate_reports import candidate_junit_report, first_timing_blocker, print_candidate_report
+from incident_to_promtool import TimelineReplay, build_comparison_report, build_timeline_report, duration_ms
 
 
 ALERT = "Queue<east> & west"
@@ -61,6 +61,22 @@ class SweepReportTests(unittest.TestCase):
         self.assertIn("| Tested value |", markdown)
         self.assertNotIn("keep_firing_for", unescape(markdown))
         self.assertIn(f"{ALERT}, for=2m", junit.find("testsuite/testcase").get("classname"))
+
+    def test_max_delay_with_no_baseline_is_a_check_wide_blocker(self):
+        fixture = SimpleNamespace(path="incident.yml")
+        replay = TimelineReplay(fixture, None, [1, 2], 30_000, 4, ALERT, 0, 90_000, 0, None, set())
+        check = build_timeline_report(replay, {}, {(1, ALERT, 60_000): "firing"})
+        blocker = first_timing_blocker({"timeline": check})
+        self.assertEqual(blocker[2:], ("—", "Max delay 0s", "No baseline firing through 90s in any selected group"))
+
+    def test_max_delay_skips_groups_without_baseline_when_another_group_is_late(self):
+        fixture = SimpleNamespace(path="incident.yml")
+        replay = TimelineReplay(fixture, None, [1, 2], 30_000, 4, ALERT, 0, 90_000, 0, None, set())
+        before = {(2, ALERT, 30_000): "firing"}
+        after = {(2, ALERT, 60_000): "firing"}
+        check = build_timeline_report(replay, before, after)
+        blocker = first_timing_blocker({"timeline": check})
+        self.assertEqual(blocker[2:], (2, "Max delay 0s", "First firing shifted 30s later"))
 
     def test_grid_preserves_axis_order_and_identifies_each_pair(self):
         pairs = [("1m", "30s"), ("1m", "0s"), ("0s", "30s"), ("0s", "0s")]

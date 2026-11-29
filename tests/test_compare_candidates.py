@@ -22,6 +22,7 @@ LATE = "Z slow & measured"
 EARLY = "M early"
 BOUNDARY = "A <on deadline>"
 BLOCKING = "### First blocking checkpoint per candidate"
+TIMING_BLOCKING = "### First blocking timing check per candidate"
 
 
 @unittest.skipUnless(PROMTOOL, "promtool unavailable; set PROMTOOL to its path")
@@ -98,6 +99,10 @@ class CompareCandidatesIntegrationTests(unittest.TestCase):
         self.assertEqual([line for line in section.splitlines() if line.startswith("| <code>")], [
             f"| <code>{EARLY}</code> | <code>{FIRST}</code> | 1 | <code>{ALERT}</code> | 90s | Newly failed |",
         ])
+        timing = markdown.partition(TIMING_BLOCKING)[2].partition("\n### ")[0]
+        self.assertEqual([line for line in timing.splitlines() if line.startswith("| <code>")], [
+            f"| <code>{LATE}</code> | <code>{FIRST}</code> | <code>{ALERT}</code> | 1 | Fire by 420s | First fired at 450s |",
+        ])
         report = json.loads(self.machine.read_bytes())
         self.assertEqual(report["schema_version"], 1)
         self.assertFalse(report["passed"])
@@ -146,6 +151,7 @@ class CompareCandidatesIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertNotIn(BLOCKING, result.stdout)
+        self.assertNotIn(TIMING_BLOCKING, result.stdout)
         report = json.loads(self.machine.read_bytes())
         self.assertTrue(report["passed"])
         for row, offset in zip(report["candidates"], (330_000, 420_000), strict=True):
