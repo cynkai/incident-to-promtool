@@ -6,12 +6,78 @@ from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZipFile
 
-from candidate_archive import PassingRulesWriter, open_passing_rules
+from candidate_archive import PassingRulesWriter, open_candidate_archive, open_passing_rules
 from fixture_archive import stored_file
 from incident_to_promtool import write_reports
 
 
 class PassingRuleArchiveTests(unittest.TestCase):
+    def test_evidence_archive_preserves_exact_bytes_and_shares_identical_members(self):
+        # Different candidates can produce identical diagnostics or even the same rule bytes.
+        rule = b"groups: []\n"
+        docs = {"markdown": "경보 — 2m\r\n".encode(), "json": b'{"schema_version":1}\n'}
+        other = {**docs, "markdown": b"Different timing\n"}
+        pairs = [("one", docs), ("two", docs), ("three", other)]
+        with TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in ("first.zip", "second.zip")]
+            for path in paths:
+                with ZipFile(path, "w") as archive:
+                    writer = PassingRulesWriter(archive, include_evidence=True)
+                    for name, evidence in pairs:
+                        writer.add(name, [rule], evidence=evidence)
+                    writer.finish("strict")
+            self.assertEqual(paths[0].read_bytes(), paths[1].read_bytes())
+            with ZipFile(paths[0]) as archive:
+                self.assertEqual(len(archive.namelist()), 5)  # one rule, three reports and the manifest
+            with open_candidate_archive(paths[0]) as archive:
+                self.assertEqual(archive.manifest["schema_version"], 2)
+                for row, (name, evidence) in zip(archive.manifest["candidates"], pairs, strict=True):
+                    self.assertEqual(row["name"], name)
+                    self.assertEqual(list(archive.read_rules(row)), [rule])
+                    for fmt, content in evidence.items():
+                        self.assertEqual(row["evidence"][fmt], hashlib.sha256(content).hexdigest())
+                        self.assertEqual(archive.read_evidence(row, fmt), content)
+
+    def test_empty_evidence_archives_are_valid_and_candidates_require_both_reports(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "passing.zip"
+            with ZipFile(path, "w") as archive:
+                writer = PassingRulesWriter(archive, include_evidence=True)
+                writer.finish("strict")
+            with open_candidate_archive(path) as archive:
+                self.assertEqual((archive.manifest["schema_version"], archive.manifest["candidates"]), (2, []))
+            for evidence in (None, {}, {"json": b"{}"}, {"json": b"{}", "markdown": b"\xff"}):
+                with self.subTest(evidence=evidence), ZipFile(path, "w") as archive:
+                    writer = PassingRulesWriter(archive, include_evidence=True)
+                    with self.assertRaises(ValueError):
+                        writer.add("incomplete", [b"groups: []"], evidence=evidence)
+
+    def test_missing_evidence_member_and_cross_version_manifest_mismatch_are_rejected(self):
+        with TemporaryDirectory() as directory:
+            original = Path(directory) / "complete.zip"
+            malformed = Path(directory) / "malformed.zip"
+            with ZipFile(original, "w") as archive:
+                writer = PassingRulesWriter(archive, include_evidence=True)
+                writer.add("fast", [b"groups: []"], evidence={"markdown": b"Passed", "json": b"{}"})
+                writer.finish("strict")
+            with ZipFile(original) as source:
+                entries = {name: source.read(name) for name in source.namelist()}
+            for fault in ("missing-report", "v1-with-evidence", "v2-without-evidence"):
+                with self.subTest(fault=fault), ZipFile(malformed, "w") as archive:
+                    files = dict(entries)
+                    manifest = json.loads(files["manifest.json"])
+                    if fault == "missing-report":
+                        files.pop(next(name for name in files if name.endswith(".md")))
+                    elif fault == "v1-with-evidence":
+                        manifest["schema_version"] = 1
+                    else:
+                        del manifest["candidates"][0]["evidence"]
+                    files["manifest.json"] = json.dumps(manifest).encode()
+                    for name, content in files.items():
+                        archive.writestr(stored_file(name), content)
+                with self.subTest(fault=fault), self.assertRaises(ValueError), open_candidate_archive(malformed):
+                    pass
+
     def test_occupied_archive_at_publication_rolls_back_both_reports(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

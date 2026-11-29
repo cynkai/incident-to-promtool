@@ -2077,6 +2077,17 @@ def comparison_passed(report):
     )
 
 
+def print_comparison_markdown(report):
+    print_markdown_report(report)
+    if "bundle_coverage" in report:
+        print_bundle_coverage_report(report["bundle_coverage"])
+    if "timeline_policy" in report:
+        print_timeline_policy(report["timeline_policy"])
+    elif "timeline" in report:
+        print()
+        print_timeline_report(report["timeline"])
+
+
 def compare(
     fixtures, baseline_rule_sets, after, executable, revisions, gate, json_report, fixture_commit,
     *, bundles=(), junit_report=None, rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
@@ -2097,14 +2108,7 @@ def compare(
     if json_report is not None or junit_report is not None:
         junit_document = build_junit_report(fixtures, report) if junit_report is not None else None
         write_reports(report, json_report, junit_report, junit_document)
-    print_markdown_report(report)
-    if "bundle_coverage" in report:
-        print_bundle_coverage_report(report["bundle_coverage"])
-    if "timeline_policy" in report:
-        print_timeline_policy(report["timeline_policy"])
-    elif "timeline" in report:
-        print()
-        print_timeline_report(report["timeline"])
+    print_comparison_markdown(report)
     return int(not comparison_passed(report))
 
 
@@ -3584,7 +3588,7 @@ def main():
         "snapshot --help for sample capture, "
         "inspect --help for sample coverage, timeline --help for firing times, "
         "compare --help and compare-bundle --help for rule comparisons, compare-candidates --help for multiple rulesets "
-        "or combinations of for and keep_firing_for, export-candidate --help to retrieve passing rules, "
+        "or combinations of for and keep_firing_for, export-candidate --help to retrieve passing rules and their reports, "
         "and export-rules --help for Kubernetes manifests."
     )
     parser.add_argument("config", type=Path, help="incident window and expected alert states (JSON)")

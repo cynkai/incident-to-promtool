@@ -77,6 +77,12 @@ def sweep_candidates(variants):
         yield name, rules, parameters
 
 
+def comparison_evidence(comparison):
+    with redirect_stdout(StringIO(newline=os.linesep)) as markdown:
+        core.print_comparison_markdown(comparison)
+    return {"markdown": markdown.getvalue().encode("utf-8"), "json": core.json_document(comparison)}
+
+
 def evaluate_candidates(args, timing_index, passing_writer=None):
     candidates = group_candidates(args.candidate or ())
     fixtures, timelines, policy, inventory = core.load_comparison_inputs(args, timing_index)
@@ -106,7 +112,7 @@ def evaluate_candidates(args, timing_index, passing_writer=None):
             raise ValueError(f"candidate {name!r}: {exc}") from exc
         passed = core.comparison_passed(comparison)
         if passed and passing_writer is not None:
-            passing_writer.add(name, rules)
+            passing_writer.add(name, rules, evidence=comparison_evidence(comparison) if args.include_evidence else None)
         paths = args.before if args.vary_alert is not None else candidates[name]
         results.append({
             "name": name, "rule_files": [str(path) for path in paths],
@@ -143,7 +149,7 @@ def staged_candidate_results(args, timing_index):
         return
     with core.staged_output_file(destination, "wb") as output:
         with output, ZipFile(output, "w") as archive:
-            writer = PassingRulesWriter(archive)
+            writer = PassingRulesWriter(archive, include_evidence=args.include_evidence)
             fixtures, report = evaluate_candidates(args, timing_index, writer)
             sweep = report.get("sweep")
             if sweep is not None:
@@ -180,7 +186,12 @@ def candidates_main(argv):
     core.add_comparison_report_options(parser)
     parser.add_argument("--export-passing", type=Path, metavar="FILE.zip",
                         help="write a new ZIP containing the evaluated native rule files for each passing candidate")
+    parser.add_argument("--include-evidence", action="store_true",
+                        help="add each passing candidate's comparison Markdown and JSON to --export-passing, "
+                             "including fixture paths, diagnostics and timing results. Raw samples are excluded.")
     args = parser.parse_args(argv)
+    if args.include_evidence and args.export_passing is None:
+        parser.error("--include-evidence requires --export-passing FILE.zip")
     has_values = args.pending_for is not None or args.keep_firing_for is not None
     if has_values != (args.vary_alert is not None):
         parser.error("use --vary-alert with --for, --keep-firing-for or both. These options cannot be combined with --candidate.")
