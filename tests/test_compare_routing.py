@@ -48,7 +48,7 @@ class CompareRoutingTests(unittest.TestCase):
     def source(self, path):
         return {"path": path, "sha256": sha256((self.root / path).read_bytes()).hexdigest()}
 
-    def run_cli(self, *webhooks, gate=None, fmt="json", amtool=AMTOOL, status=0):
+    def run_cli(self, *webhooks, gate=None, fmt="json", amtool=AMTOOL, status=0, changed_only=False):
         cmd = [sys.executable, CLI, "compare-routing", *webhooks, "--before", self.before, "--after", self.after]
         if gate is not None:
             cmd.extend(["--fail-on", gate])
@@ -56,6 +56,8 @@ class CompareRoutingTests(unittest.TestCase):
             cmd.extend(["--format", fmt])
         if amtool is not None:
             cmd.extend(["--amtool", amtool])
+        if changed_only:
+            cmd.append("--changed-only")
         result = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, status, f"{result.stdout}\n{result.stderr}")
         if status == 2:
@@ -119,6 +121,32 @@ class CompareRoutingTests(unittest.TestCase):
         markdown = unescape(self.run_cli(self.first, fmt=None, status=1).stdout)
         for value in ("oncall", "triage", self.first):
             self.assertIn(value, markdown)
+
+    @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
+    def test_changed_markdown_keeps_capture_provenance_counts_and_alert_indexes(self):
+        self.config(self.before, {"payments": ["oncall"]})
+        self.config(self.after, {"payments": ["oncall", "audit"]})
+        self.webhook(self.first, [{"alertname": "UnchangedOne"}, {"alertname": "Changed", "team": "payments"}])
+        self.webhook(self.second, [{"alertname": "UnchangedTwo"}])
+        for gate, status in (("any-change", 1), ("removal", 0)):
+            with self.subTest(gate=gate):
+                result = self.run_cli(self.first, self.second, gate=gate, fmt=None, status=status, changed_only=True)
+                report = unescape(result.stdout)
+                for text in ("1 of 3 alerts changed receivers", "1/2 alerts changed receivers",
+                             "0/1 alerts changed receivers", '| 2 | <code>{"alertname": "Changed"'):
+                    self.assertIn(text, report)
+                for path in (self.first, self.second):
+                    self.assertIn(path, report)
+                    self.assertIn(self.source(path)["sha256"], report)
+                self.assertNotIn("UnchangedOne", report)
+                self.assertNotIn("UnchangedTwo", report)
+        unchanged = self.run_cli(self.second, fmt=None, changed_only=True)
+        self.assertIn("0 of 1 alert changed receivers", unchanged.stdout)
+        self.assertNotIn("| Alert | Labels |", unchanged.stdout)
+
+    def test_changed_only_requires_markdown(self):
+        result = self.run_cli(self.first, changed_only=True, status=2)
+        self.assertIn("--changed-only requires Markdown output", result.stderr)
 
     @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
     def test_byte_identical_invalid_configs_still_need_native_validation(self):
