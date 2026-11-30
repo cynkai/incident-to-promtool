@@ -38,6 +38,84 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/test-venv"
           "$RUNNER_TEMP/test-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
+      - name: Prepare a consumer repository with a routing change
+        if: matrix.version == '3.11.0'
+        run: |
+          repo="$RUNNER_TEMP/routing-pr"
+          git init --quiet "$repo"
+          cd "$repo"
+          git config user.name 'Integration Test'
+          git config user.email 'test@example.invalid'
+          cp "$GITHUB_WORKSPACE/demo/payment-routing.yml" alertmanager.yml
+          cp "$GITHUB_WORKSPACE/demo/alertmanager.webhook.json" page.json
+          git add -- alertmanager.yml page.json
+          git commit --quiet -m 'Save the original payment page and routes'
+          sed '/^ *continue: true$/d' "$GITHUB_WORKSPACE/demo/payment-routing-audit.yml" > alertmanager.yml
+          sed -i 's/"severity": "page"/"severity": "warning"/' page.json
+          git commit --quiet -am 'Add an audit route and change the captured severity'
+          cp "$GITHUB_WORKSPACE/demo/payment-routing-audit.yml" alertmanager.yml
+          git commit --quiet -am 'Continue to the on-call receiver'
+      - name: Detect a lost receiver using the base commit's webhook
+        if: matrix.version == '3.11.0'
+        id: lost-oncall
+        continue-on-error: true
+        uses: ./compare-routing
+        with:
+          repo: ${{ runner.temp }}/routing-pr
+          before: alertmanager.yml
+          before-ref: HEAD~2
+          after: alertmanager.yml
+          after-ref: HEAD~1
+          webhooks: page.json
+          webhook-ref: HEAD~2
+          fail-on: removal
+      - name: Accept the configuration that retains the on-call receiver
+        if: matrix.version == '3.11.0'
+        id: kept-oncall
+        uses: ./compare-routing
+        with:
+          repo: ${{ runner.temp }}/routing-pr
+          before: alertmanager.yml
+          before-ref: HEAD~2
+          after: alertmanager.yml
+          after-ref: HEAD
+          webhooks: page.json
+          webhook-ref: HEAD~2
+          fail-on: removal
+          amtool: ${{ runner.temp }}/amtool
+      - name: Verify routing action results and source revisions
+        if: matrix.version == '3.11.0'
+        env:
+          LOST: ${{ toJSON(steps.lost-oncall.outputs) }}
+          LOST_OUTCOME: ${{ steps.lost-oncall.outcome }}
+          KEPT: ${{ toJSON(steps.kept-oncall.outputs) }}
+        run: |
+          test "$LOST_OUTCOME" = failure
+          cd "$RUNNER_TEMP/routing-pr"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          def commit(ref):
+              return subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
+
+          assert json.loads(Path("page.json").read_bytes())["alerts"][0]["labels"]["severity"] == "warning"
+          base = commit("HEAD~2")
+          for env, ref, passed in (("LOST", "HEAD~1", False), ("KEPT", "HEAD", True)):
+              outputs = json.loads(os.environ[env])
+              removed = [] if passed else ["payments-oncall"]
+              assert outputs["passed"] == str(passed).lower()
+              assert (outputs["alerts"], outputs["changed"], outputs["removed-from"]) == ("1", "1", str(len(removed)))
+              report = json.loads(Path(outputs["report-path"]).read_bytes())
+              assert report["passed"] is passed and report["fail_on"] == "removal"
+              assert report["before"]["commit"] == base and report["after"]["commit"] == commit(ref)
+              webhook, = report["webhooks"]
+              alert, = webhook["alerts"]
+              assert webhook["commit"] == base and alert["labels"]["severity"] == "page"
+              assert alert["added_receivers"] == ["payments-audit"] and alert["removed_receivers"] == removed
+          PY
       - name: Run tests
         env:
           AMTOOL: ${{ runner.temp }}/amtool

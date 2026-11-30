@@ -1,42 +1,20 @@
 """Run the current-rules check and publish completed JSON reports to GitHub Actions."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile
 
 
 ACTION_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ACTION_ROOT))
+sys.path.insert(0, str(ACTION_ROOT / "scripts"))
+from action_python import check_python
 from candidate_state_report import STATE_DESCRIPTIONS, render_current_check
-
-
-@contextmanager
-def check_python(yaml_required_by):
-    if not yaml_required_by:
-        yield [sys.executable, "-E", "-S"]
-        return
-
-    # An active venv or system installation can supply PyYAML without network access.
-    probe = "import sys, yaml; sys.exit(yaml.__version__.split('.')[0] != '6')"
-    if subprocess.run([sys.executable, "-I", "-c", probe], stderr=subprocess.DEVNULL).returncode == 0:
-        yield [sys.executable, "-E", "-s"]
-        return
-
-    with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], prefix="current-rules-venv-") as directory:
-        python = Path(directory) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        try:
-            subprocess.run([sys.executable, "-I", "-m", "venv", directory], check=True)
-            subprocess.run([python, "-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-deps",
-                            "PyYAML==6.0.3"], check=True)
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise ValueError(f"{yaml_required_by} require PyYAML 6. Could not install PyYAML==6.0.3 in a temporary "
-                             "environment. For offline runs, install it in the action's python3 environment.") from error
-        yield [str(python), "-E", "-s"]
 
 
 def publish_summary(report):

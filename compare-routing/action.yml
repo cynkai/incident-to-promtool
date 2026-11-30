@@ -1,0 +1,68 @@
+name: Compare Alertmanager routes
+description: Replay saved webhooks against two Alertmanager configurations and report which receivers each alert gains or loses.
+inputs:
+  before:
+    description: Path to the baseline Alertmanager configuration.
+    required: true
+  after:
+    description: Path to the proposed Alertmanager configuration.
+    required: true
+  webhooks:
+    description: Paths to captured Alertmanager webhook JSON files, one per line in replay order.
+    required: true
+  before-ref:
+    description: Local Git revision containing the baseline configuration. Its path is relative to the repository root.
+    required: false
+  after-ref:
+    description: Local Git revision containing the proposed configuration. Its path is relative to the repository root.
+    required: false
+  webhook-ref:
+    description: Local Git revision containing all webhook inputs. Their paths are relative to the repository root.
+    required: false
+  repo:
+    description: Repository used to resolve Git revisions. Working-tree paths are relative to the action's working directory.
+    default: '.'
+  fail-on:
+    description: Use any-change to fail on any receiver set change or removal to fail when a previously matched receiver disappears.
+    default: any-change
+  amtool:
+    description: Existing amtool executable to use in place of the pinned download.
+    required: false
+  amtool-version:
+    description: Official amtool release to download on Linux x86-64 when amtool is omitted. Supported versions are 0.28.1 and 0.35.1.
+    default: '0.35.1'
+outputs:
+  passed:
+    description: Whether the completed comparison passed its gate, as true or false.
+    value: ${{ steps.compare.outputs.passed }}
+  alerts:
+    description: Number of alert instances checked across the supplied webhooks.
+    value: ${{ steps.compare.outputs.alerts }}
+  changed:
+    description: Number of alerts with a changed receiver set.
+    value: ${{ steps.compare.outputs.changed }}
+  removed-from:
+    description: Number of alerts that lost at least one previously matched receiver.
+    value: ${{ steps.compare.outputs.removed-from }}
+  report-path:
+    description: Absolute runner path to the full compare-routing JSON report on a completed pass or failure.
+    value: ${{ steps.compare.outputs.report-path }}
+runs:
+  using: composite
+  steps:
+    - name: Compare alert receivers
+      id: compare
+      shell: bash
+      env:
+        INCIDENT_ACTION_PATH: ${{ github.action_path }}
+        INCIDENT_BEFORE: ${{ inputs.before }}
+        INCIDENT_AFTER: ${{ inputs.after }}
+        INCIDENT_WEBHOOKS: ${{ inputs.webhooks }}
+        INCIDENT_BEFORE_REF: ${{ inputs.before-ref }}
+        INCIDENT_AFTER_REF: ${{ inputs.after-ref }}
+        INCIDENT_WEBHOOK_REF: ${{ inputs.webhook-ref }}
+        INCIDENT_REPO: ${{ inputs.repo }}
+        INCIDENT_FAIL_ON: ${{ inputs.fail-on }}
+        INCIDENT_AMTOOL: ${{ inputs.amtool }}
+        INCIDENT_AMTOOL_VERSION: ${{ inputs.amtool-version }}
+      run: python3 -I "$INCIDENT_ACTION_PATH/run.py"

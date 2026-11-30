@@ -1,0 +1,148 @@
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTION = ROOT / "compare-routing"
+AMTOOL = shutil.which(os.environ.get("AMTOOL", "amtool"))
+BASH = shutil.which("bash")
+
+
+@unittest.skipUnless(BASH and importlib.util.find_spec("yaml"), "needs Bash and PyYAML")
+class CompareRoutingActionTests(unittest.TestCase):
+    def setUp(self):
+        import yaml
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.checkout = self.root / "consumer checkout"
+        self.runner = self.root / "runner temp"
+        self.checkout.mkdir()
+        self.runner.mkdir()
+        self.outputs = self.root / "step outputs"
+        self.summary = self.root / "step summary"
+        self.metadata = yaml.safe_load((ACTION / "action.yml").read_bytes())
+        self.page = "--payment page.json"
+        self.warning = "historical warning.json"
+        self.before = "--baseline routes.yml"
+        self.after = "routes with audit.yml"
+        for name, sample in ((self.before, "payment-routing.yml"), (self.after, "payment-routing-audit.yml")):
+            shutil.copyfile(ROOT / "demo" / sample, self.checkout / name)
+        page = (ROOT / "demo/alertmanager.webhook.json").read_bytes()
+        (self.checkout / self.page).write_bytes(page)
+        warning = json.loads(page)
+        warning["alerts"][0]["labels"]["severity"] = "warning"
+        (self.checkout / self.warning).write_text(json.dumps(warning), encoding="utf-8")
+
+    def run_action(self, inputs, expected_exit):
+        # Exercise the same env bindings and shell command as a consumer of the composite action.
+        step, = self.metadata["runs"]["steps"]
+        bindings = {"${{ github.action_path }}": str(ACTION)}
+        for key, spec in self.metadata["inputs"].items():
+            bindings["${{ inputs." + key + " }}"] = inputs.get(key, spec.get("default", ""))
+        env = {**os.environ, **{key: bindings[value] for key, value in step["env"].items()},
+               "RUNNER_TEMP": str(self.runner), "GITHUB_WORKSPACE": str(self.checkout),
+               "GITHUB_STEP_SUMMARY": str(self.summary), "GITHUB_OUTPUT": str(self.outputs),
+               "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+               "PIP_NO_INDEX": "1", "PIP_CONFIG_FILE": os.devnull, "PIP_FIND_LINKS": ""}
+        self.outputs.write_text("", encoding="utf-8")
+        result = subprocess.run([BASH, "-eu", "-o", "pipefail", "-c", step["run"]], cwd=self.checkout,
+                                env=env, capture_output=True, text=True, timeout=45)
+        self.assertEqual(result.returncode, expected_exit, result.stderr or result.stdout)
+        return dict(line.split("=", 1) for line in self.outputs.read_text().splitlines())
+
+    def inputs(self, **options):
+        return {"before": self.before, "after": self.after, "amtool": AMTOOL or sys.executable,
+                "webhooks": f"{self.page}\r\n\r\n{self.warning}\r\n", **options}
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_both_gate_outcomes_keep_full_reports_and_forward_literal_multiline_paths(self):
+        (self.checkout / "alertmanager_routing.py").write_text(
+            "raise RuntimeError('loaded module from consumer checkout')\n", encoding="utf-8",
+        )
+        reports = set()
+        for options, status, removed in (
+            ({}, 1, 0),
+            ({"fail-on": "removal"}, 0, 0),
+            ({"before": self.after, "after": self.before, "fail-on": "removal"}, 1, 1),
+        ):
+            with self.subTest(options=options):
+                self.summary.write_text("Earlier job summary\n", encoding="utf-8")
+                outputs = self.run_action(self.inputs(**options), status)
+                report_path = Path(outputs.pop("report-path"))
+                self.assertEqual(report_path.parent, self.runner)
+                self.assertNotIn(report_path, reports)
+                reports.add(report_path)
+                self.assertEqual(outputs, {"passed": str(status == 0).lower(), "alerts": "2",
+                                           "changed": "1", "removed-from": str(removed)})
+                report = json.loads(report_path.read_bytes())
+                self.assertIs(report["passed"], status == 0)
+                self.assertEqual(report["fail_on"], options.get("fail-on", "any-change"))
+                first, second = report["webhooks"]
+                self.assertEqual((first["path"], second["path"]), (self.page, self.warning))
+                self.assertEqual(first["alerts"][0]["removed_receivers"], ["payments-audit"] if removed else [])
+                self.assertEqual(second["alerts"][0]["after_receivers"], ["payments-triage"])
+                summary = self.summary.read_text()
+                self.assertTrue(summary.startswith("Earlier job summary\n"))
+                self.assertIn("payments-audit", summary)
+                self.assertIn("payments-triage", summary)
+        self.assertEqual(set(self.runner.iterdir()), reports)
+        step_id = self.metadata["runs"]["steps"][0]["id"]
+        for name, output in self.metadata["outputs"].items():
+            self.assertEqual(output["value"], "${{ steps." + step_id + ".outputs." + name + " }}")
+        self.assertEqual(set(self.metadata["outputs"]), {"passed", "alerts", "changed", "removed-from", "report-path"})
+
+    @unittest.skipUnless(AMTOOL and shutil.which("git"), "needs amtool and git")
+    def test_separate_repo_and_pinned_captures_ignore_dirty_worktree(self):
+        repo = self.checkout / "configuration repo"
+        repo.mkdir()
+        config = "routes.yml"
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                            "-c", "commit.gpgsign=false", *args], cwd=repo, text=True).strip()
+
+        git("init", "--quiet")
+        for path, target in ((self.before, config), (self.page, self.page), (self.warning, self.warning)):
+            shutil.copyfile(self.checkout / path, repo / target)
+        git("add", "--", config, self.page, self.warning)
+        git("commit", "-qm", "Baseline and historical captures")
+        base = git("rev-parse", "HEAD")
+        shutil.copyfile(self.checkout / self.after, repo / config)
+        (repo / self.page).write_text("new capture pending", encoding="utf-8")
+        git("commit", "-qam", "Add audit routing")
+        head = git("rev-parse", "HEAD")
+        (repo / config).unlink()
+        outputs = self.run_action(self.inputs(**{
+            "repo": repo.name, "before": config, "after": config, "before-ref": base,
+            "after-ref": head, "webhook-ref": base, "fail-on": "removal",
+        }), 0)
+        report = json.loads(Path(outputs["report-path"]).read_bytes())
+        self.assertEqual((report["before"]["commit"], report["after"]["commit"]), (base, head))
+        for capture in report["webhooks"]:
+            digest = hashlib.sha256((self.checkout / capture["path"]).read_bytes()).hexdigest()
+            self.assertEqual((capture["commit"], capture["sha256"]), (base, digest))
+        self.assertEqual(report["webhooks"][0]["alerts"][0]["added_receivers"], ["payments-audit"])
+        self.assertFalse((repo / config).exists())
+
+    def test_setup_and_input_errors_publish_no_verdict_or_report(self):
+        self.summary.write_text("Earlier job summary\n", encoding="utf-8")
+        (self.checkout / "bad webhook").write_text('{"truncatedAlerts":1,"alerts":[]}', encoding="utf-8")
+        (self.checkout / "broken routes.yml").write_text("route: [", encoding="utf-8")
+        for invalid in ({"before": ""}, {"after": ""}, {"webhooks": " \r\n"}, {"fail-on": "invalid"},
+                        {"after": "broken routes.yml"},
+                        {"webhooks": self.page + "\nbad webhook"}, {"amtool": str(self.root / "missing binary")},
+                        {"amtool": "", "amtool-version": "unsupported-offline-test-version"}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.run_action(self.inputs(**invalid), 2), {})
+                self.assertEqual(self.summary.read_text(), "Earlier job summary\n")
+                self.assertEqual(list(self.runner.iterdir()), [])
