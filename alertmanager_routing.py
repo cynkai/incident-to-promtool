@@ -237,7 +237,7 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
             "before": before_info, "after": after_info, "summary": summary, "webhooks": results}
 
 
-def comparison_markdown(report):
+def comparison_markdown(report, *, changed_only=False):
     def source_label(source):
         label = code(source["path"])
         return label + " at " + code(source["commit"]) if "commit" in source else label
@@ -253,11 +253,19 @@ def comparison_markdown(report):
     for side in ("before", "after"):
         source = report[side]
         lines.append(f"| {side.title()} | {source_label(source)} | {code(source['sha256'])} |")
+    if changed_only:
+        lines.extend(["", "Showing changed alert rows. The gate and totals cover every captured alert."])
     for source in report["webhooks"]:
-        lines.extend(["", f"### {source_label(source)}", "", f"SHA-256 {code(source['sha256'])}", "",
-                      "| Alert | Labels | Before | After | Added | Removed | Gate |",
+        lines.extend(["", f"### {source_label(source)}", "", f"SHA-256 {code(source['sha256'])}"])
+        alerts = source["alerts"]
+        if changed_only:
+            alerts = [row for row in alerts if row["changed"]]
+            lines.extend(["", f"{len(alerts)}/{len(source['alerts'])} alerts changed receivers."])
+            if not alerts:
+                continue
+        lines.extend(["", "| Alert | Labels | Before | After | Added | Removed | Gate |",
                       "| --- | --- | --- | --- | --- | --- | --- |"])
-        for row in source["alerts"]:
+        for row in alerts:
             cells = [str(row["index"]), code(literal(row["labels"]))]
             cells.extend(receiver_names(row[field]) for field in
                          ("before_receivers", "after_receivers", "added_receivers", "removed_receivers"))
@@ -280,6 +288,7 @@ def compare_routing_main(argv) -> int:
     parser.add_argument("--after", required=True, metavar="FILE", help="proposed Alertmanager config")
     parser.add_argument("--fail-on", choices=["any-change", "removal"], default="any-change",
                         help="fail on any changed receiver set or only when a receiver is removed (default: any-change)")
+    parser.add_argument("--changed-only", action="store_true", help="show only changed alert rows in the Markdown report")
     parser.add_argument("--before-ref", metavar="REF", help="read --before from this local Git revision")
     parser.add_argument("--after-ref", metavar="REF", help="read --after from this local Git revision")
     parser.add_argument("--webhook-ref", metavar="REF", help="read all webhook inputs from this local Git revision")
@@ -287,6 +296,8 @@ def compare_routing_main(argv) -> int:
                         help="repository for Git inputs, whose paths are relative to its root (default: current directory)")
     add_routing_options(parser)
     args = parser.parse_args(argv)
+    if args.changed_only and args.format != "markdown":
+        parser.error("--changed-only requires Markdown output")
     try:
         report = compare_routing(args.webhooks, args.before, args.after, args.fail_on, args.amtool,
                                  repo=args.repo, before_ref=args.before_ref, after_ref=args.after_ref, webhook_ref=args.webhook_ref)
@@ -297,7 +308,7 @@ def compare_routing_main(argv) -> int:
         # POSIX paths may contain surrogate-escaped bytes. Preserve them as JSON escapes.
         print(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8", "backslashreplace").decode("utf-8"))
     else:
-        print(comparison_markdown(report))
+        print(comparison_markdown(report, changed_only=args.changed_only))
     return 0 if report["passed"] else 1
 
 
