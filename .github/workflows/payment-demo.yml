@@ -500,6 +500,58 @@ jobs:
           python3 scripts/demo-kubernetes-rule-names.py kubernetes-review \
             --promtool "$RUNNER_TEMP/promtool" --amtool "$RUNNER_TEMP/amtool"
 
+      - name: Detect the audit route that drops the payment on-call receiver
+        id: audit_stop
+        continue-on-error: true
+        uses: ./compare-routing
+        with:
+          before: kubernetes-review/named-rules/routing/alertmanager.yml
+          after: kubernetes-review/named-rules/routing/audit-stop.yml
+          webhooks: |
+            kubernetes-review/named-rules/routing/reviewed.webhook.json
+            kubernetes-review/named-rules/routing/edited.webhook.json
+          fail-on: removal
+          amtool: ${{ runner.temp }}/amtool
+
+      - name: Check the audit route that keeps the payment on-call receiver
+        id: audit_continue
+        uses: ./compare-routing
+        with:
+          before: kubernetes-review/named-rules/routing/alertmanager.yml
+          after: kubernetes-review/named-rules/routing/audit-continue.yml
+          webhooks: |
+            kubernetes-review/named-rules/routing/reviewed.webhook.json
+            kubernetes-review/named-rules/routing/edited.webhook.json
+          fail-on: removal
+          amtool: ${{ runner.temp }}/amtool
+
+      - name: Verify and save the routing Action reports
+        env:
+          STOP_OUTCOME: ${{ steps.audit_stop.outcome }}
+          STOP_OUTPUTS: ${{ toJSON(steps.audit_stop.outputs) }}
+          CONTINUE_OUTCOME: ${{ steps.audit_continue.outcome }}
+          CONTINUE_OUTPUTS: ${{ toJSON(steps.audit_continue.outputs) }}
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+
+          routing = Path("kubernetes-review/named-rules/routing")
+          for variant, outcome, passed, removed in (("stop", "failure", "false", "1"), ("continue", "success", "true", "0")):
+              outputs = json.loads(os.environ[f"{variant.upper()}_OUTPUTS"])
+              if (os.environ[f"{variant.upper()}_OUTCOME"], outputs["passed"], outputs["alerts"],
+                  outputs["changed"], outputs["removed-from"]) != (outcome, passed, "2", "1", removed):
+                  raise SystemExit(f"Unexpected routing Action outputs for audit-{variant}.")
+              reference = json.loads((routing / f"audit-{variant}.json").read_bytes())
+              for source in (reference["before"], reference["after"], *reference["webhooks"]):
+                  source["path"] = str(routing / source["path"])
+              path = Path(outputs["report-path"])
+              if json.loads(path.read_bytes()) != reference:
+                  raise SystemExit(f"The routing Action report differs from the CLI for audit-{variant}.")
+              shutil.copyfile(path, routing / f"action-{variant}.json")
+
       - name: Identify the missing rule by name
         id: names
         continue-on-error: true
@@ -580,20 +632,6 @@ jobs:
             cat "$results/routing/reviewed-route.md"
             echo '## Edited alert routing at 7m'
             cat "$results/routing/edited-route.md"
-            echo '## Adding an audit receiver'
-            echo
-            echo 'The removal gate checks that the page keeps its on-call receiver. The any-change gate also flags the added audit receiver.'
-            echo
-            echo '<details><summary>Audit route stops after its first match</summary>'
-            echo
-            cat "$results/routing/audit-stop.md"
-            echo
-            echo '</details>'
-            echo '<details open><summary>Audit route continues to the on-call route</summary>'
-            echo
-            cat "$results/routing/audit-continue.md"
-            echo
-            echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
           cd "$results"
           "${cli[@]}" export-candidate passing-rules.zip --diff --rule-format kubernetes --against without-payment.yml > restore.patch

@@ -26,7 +26,7 @@ The ten-minute replay checks that `PaymentErrorsHigh` is quiet at **1m30s** and 
 
 Deploying this alert with Helm or Kustomize? Check that the rendered `PrometheusRule` still has the rule that fired at 5m30s. [Verify a rendered PrometheusRule](#verify-a-rendered-prometheusrule) · [See the edits that made it miss the deadline](#explain-a-change-to-an-alert)
 
-Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. A new audit route can also drop the on-call receiver while the rule stays the same. [See the receiver diff](demo/kubernetes/payment-routing-comparison.md) · [Compare routes on a pull request](#compare-alertmanager-routes-before-merging)
+Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. A new audit route can also drop the on-call receiver while the rule stays the same. [See the receiver diff](demo/kubernetes/payment-routing-comparison.md) · [Add the routing check to a pull request](#run-the-receiver-check-on-pull-requests)
 
 Try two hold times one second apart. The rule evaluates every 30 seconds. With `3m30s` it fires exactly at **7m**. With `3m31s` it first fires at **7m30s**, and the command exits **1**.
 
@@ -251,21 +251,7 @@ The payment demo compares two alerts. The original configuration routes the page
 
 By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. Both modes exit **0** when the check passes and **2** when an input or the routing engine fails. The comparison covers the individual alerts in the supplied webhooks. A receiver rename counts as a removal and an addition.
 
-For pull requests, read the same config path from the base and head commits and keep the incident labels pinned to the base. In a `pull_request` job with the CLI and `amtool` installed, this step uses a checkout with `fetch-depth: 0`. Replace the config and webhook paths with yours.
-
-```yaml
-- name: Check for lost alert receivers
-  env:
-    BASE: ${{ github.event.pull_request.base.sha }}
-    HEAD: ${{ github.event.pull_request.head.sha }}
-  run: |
-    incident-to-promtool compare-routing incidents/page.json incidents/warning.json \
-      --before alertmanager.yml --before-ref "$BASE" \
-      --after alertmanager.yml --after-ref "$HEAD" \
-      --webhook-ref "$BASE" --fail-on removal >> "$GITHUB_STEP_SUMMARY"
-```
-
-Each ref is optional. Paths paired with a ref are relative to the Git repository root. Other paths are read from the current directory, so you can also compare a committed baseline against a local edit. Use `--repo DIR` for a different repository. Add `--format json` for exact SHA-256 digests, resolved commit IDs for Git inputs, and the receivers added and removed for each alert.
+To read a config or capture from Git, add `--before-ref REF`, `--after-ref REF` or `--webhook-ref REF`. Paths paired with a ref are relative to the repository root. Other paths are read from the current directory, so you can compare a committed baseline against a local edit. Use `--repo DIR` for a different repository. Add `--format json` for the input SHA-256 digests, resolved commits and receiver changes for each alert.
 
 To reproduce the table, open `named-rules/routing/` in the **Payment replay demo** Kubernetes artifact and run the following commands. The first exits **1** and the second exits **0**. [Open the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
@@ -275,6 +261,47 @@ incident-to-promtool compare-routing reviewed.webhook.json edited.webhook.json \
 incident-to-promtool compare-routing reviewed.webhook.json edited.webhook.json \
   --before alertmanager.yml --after audit-continue.yml --fail-on removal
 ```
+
+### Run the receiver check on pull requests
+
+Add this workflow to the repository that owns your Alertmanager config. Replace `alertmanager.yml` and the two webhook paths with your own. It compares the PR's base and head configs using captures from the base commit. If a proposed route drops a previously matched receiver, the check fails and the job summary identifies the affected alerts. [Example receiver diff](demo/kubernetes/payment-routing-comparison.md)
+
+```yaml
+name: Check alert receivers
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  routing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: cynkai/incident-to-promtool/compare-routing@main
+        id: routes
+        with:
+          before: alertmanager.yml
+          before-ref: ${{ github.event.pull_request.base.sha }}
+          after: alertmanager.yml
+          after-ref: ${{ github.event.pull_request.head.sha }}
+          webhooks: |
+            incidents/page.json
+            incidents/warning.json
+          webhook-ref: ${{ github.event.pull_request.base.sha }}
+          fail-on: removal
+      - name: Save receiver report
+        if: ${{ !cancelled() && steps.routes.outputs.report-path != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receiver-report
+          path: ${{ steps.routes.outputs.report-path }}
+```
+
+The default `fail-on: any-change` also flags additions. Completed comparisons expose `passed`, `alerts`, `changed`, `removed-from` and `report-path`. The counts refer to individual alerts. For example, a single alert that loses two receivers increments `removed-from` by one. Large job summaries show up to 20 changed alerts with receiver losses first. The JSON includes every captured alert, its labels, and the receiver sets before and after the change. The upload step keeps that evidence for either verdict. [Action inputs and outputs](compare-routing/action.yml)
+
+On Linux x86-64 the action downloads a checksum-verified `amtool` 0.35.1 by default. Set `amtool-version: 0.28.1` to use the older supported release. The action uses Python 3.10+ and installs PyYAML 6 in a temporary environment if needed. For offline runs, install PyYAML 6 in the runner's `python3` environment and set the `amtool` input to the installed executable, for example `/usr/local/bin/amtool`.
 
 ### Verify a rendered PrometheusRule
 
@@ -1528,7 +1555,7 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 
 웹훅의 각 경보가 새 Alertmanager 설정에서 어느 수신자로 연결되는지는 `check-routing`으로 검사합니다. 예를 들어 결제 경보의 `severity`를 `page`에서 `warning`으로 바꾸면 최초 발화는 여전히 5분 30초지만, 예제 설정에서 수신자는 `payments-oncall`에서 `payments-triage`로 바뀝니다. [로컬에서 수신자 검사 실행](#check-which-alertmanager-receiver-matches)
 
-라우팅 설정 자체를 바꾸는 PR에서는 `compare-routing`으로 같은 웹훅을 두 커밋에 재생할 수 있습니다. `--fail-on removal`을 쓰면 감사용 수신자를 추가하는 변경은 통과하고, 기존 당직 수신자가 빠지는 변경은 실패합니다. [결제 예제와 PR 워크플로](#compare-alertmanager-routes-before-merging)
+라우팅 설정 자체를 바꾸는 PR에서는 `compare-routing` Action으로 같은 웹훅을 두 커밋에 재생할 수 있습니다. `fail-on: removal`을 쓰면 감사용 수신자를 추가하는 변경은 통과하고 기존 당직 수신자가 빠지면 실패합니다. 작업 요약에서 해당 경보를 확인하거나 JSON 보고서를 내려받을 수 있습니다. [결제 예제](#compare-alertmanager-routes-before-merging) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
 
 결제 예제는 조용한 시점을 수동으로 지정하고, 장애 시작 5분 시점의 발화 기대값은 합성 웹훅에서 읽습니다.
 
