@@ -1,4 +1,5 @@
 import hashlib
+from html import unescape
 import importlib.util
 import json
 import os
@@ -118,7 +119,42 @@ class CompareRoutingActionTests(unittest.TestCase):
         for name, output in self.metadata["outputs"].items():
             self.assertEqual(output["value"], "${{ steps." + step_id + ".outputs." + name + " }}")
         self.assertEqual(set(self.metadata["outputs"]),
-                         {"passed", "alerts", "changed", "removed-from", "protected-losses", "report-path", "junit-path"})
+                         {"passed", "alerts", "changed", "removed-from", "protected-losses", "integration-reductions",
+                          "integration-failures", "report-path", "junit-path"})
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_integration_gate_reports_an_unchanged_receiver_and_counts_an_overlapping_loss_once(self):
+        def config(name, template, hooks):
+            contents = (self.checkout / template).read_text()
+            oncall = "  - name: payments-oncall\n"
+            entries = "".join(f"      - url: https://private.example.invalid/{i}\n" for i in range(hooks))
+            (self.checkout / name).write_text(contents.replace(oncall, oncall + "    webhook_configs:\n" + entries))
+            return name
+
+        baseline = config("with fanout.yml", self.after, 2)
+        # Both templates keep oncall. One also retires the audit copy from the page.
+        for template, hooks, removed in ((self.after, 1, 0), (self.before, 1, 1), (self.after, 3, 0)):
+            with self.subTest(template=template, hooks=hooks):
+                proposed = config("proposed.yml", template, hooks)
+                reductions = int(hooks < 2)
+                self.summary.write_text("")
+                outputs = self.run_action(self.inputs(before=baseline, after=proposed, junit="true",
+                                                      **{"fail-on": "integration-removal"}), reductions)
+                data = Path(outputs.pop("report-path")).read_text()
+                xml = Path(outputs.pop("junit-path")).read_text()
+                self.assertEqual(outputs, {"alerts": "2", "changed": str(removed), "removed-from": str(removed),
+                                           "integration-failures": str(reductions), "integration-reductions": str(reductions),
+                                           "passed": str(not reductions).lower()})
+                page, warning = [capture["alerts"][0] for capture in json.loads(data)["webhooks"]]
+                self.assertEqual(page["integration_reductions"], [
+                    {"receiver": "payments-oncall", "integration": "webhook_configs", "before": 2, "after": 1}
+                ] if reductions else [])
+                self.assertEqual(warning["integration_reductions"], [])
+                self.assertEqual(len(ElementTree.fromstring(xml).findall(".//failure")), reductions)
+                for evidence in (unescape(self.summary.read_text()), data, xml):
+                    self.assertNotIn("private.example.invalid", evidence)
+                    if reductions:
+                        self.assertIn("webhook_configs", evidence)
 
     @unittest.skipUnless(AMTOOL, "needs amtool")
     def test_optional_junit_uses_the_single_replay_on_both_verdicts(self):

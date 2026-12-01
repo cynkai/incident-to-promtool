@@ -14,7 +14,7 @@ ACTION_DIR = Path(__file__).resolve().parent
 ACTION_ROOT = ACTION_DIR.parent
 sys.path[:0] = [str(ACTION_DIR), str(ACTION_ROOT), str(ACTION_ROOT / "scripts")]
 from action_python import check_python
-from alertmanager_routing import comparison_junit
+from alertmanager_routing import ROUTING_GATE_COUNTS, comparison_junit
 from routing_summary import publish_summary
 
 
@@ -43,8 +43,8 @@ def main():
         raise ValueError("include-webhook-ref requires webhook-dir and webhook-ref")
     selection = [f"--webhook-dir={directory}"] if directory else ["--", *webhooks]
     gate = os.environ.get("INCIDENT_FAIL_ON", "any-change")
-    if gate not in ("any-change", "removal", "protected-removal"):
-        raise ValueError("fail-on must be any-change, removal or protected-removal")
+    if gate not in ROUTING_GATE_COUNTS:
+        raise ValueError(f"fail-on must be one of {', '.join(ROUTING_GATE_COUNTS)}")
     junit = os.environ.get("INCIDENT_JUNIT", "false")
     if junit not in ("true", "false"):
         raise ValueError("junit must be true or false")
@@ -75,6 +75,8 @@ def main():
         counts = {key: summary[key] for key in ("alerts", "changed", "removed_from")}
         if gate == "protected-removal":
             counts["protected_losses"] = summary["protected_losses"]
+        if gate == "integration-removal":
+            counts.update((key, summary[key]) for key in ("integration_reductions", "integration_failures"))
         if any(type(value) is not int or value < 0 for value in counts.values()):
             raise ValueError("the comparison did not produce valid alert counts")
         # Reserve the public name only after input discovery and report validation.

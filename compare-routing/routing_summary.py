@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sys
 
-from alertmanager_routing import comparison_markdown, receiver_names
+from alertmanager_routing import comparison_markdown, integration_reduction_text, receiver_names
 from candidate_review_report import code
 from step_summary import excerpt
 
@@ -15,13 +15,14 @@ MAX_EXAMPLES = 20
 
 
 def changed_alerts(report):
-    # Retain capture order within each group: protected losses, other losses, additions.
-    highest_priority = 2 if report["fail_on"] == "protected-removal" else 1
+    # Detailed losses come first, followed by other receiver removals and additions.
+    highest_priority = 2 if report["fail_on"] in ("protected-removal", "integration-removal") else 1
     for priority in range(highest_priority, -1, -1):
         for webhook in report["webhooks"]:
             for alert in webhook["alerts"]:
-                rank = 2 if alert.get("removed_protected_receivers") else int(bool(alert["removed_receivers"]))
-                if alert["changed"] and rank == priority:
+                detailed_loss = alert.get("removed_protected_receivers") or alert.get("integration_reductions")
+                rank = 2 if detailed_loss else int(bool(alert["removed_receivers"]))
+                if rank == priority and (alert["changed"] or detailed_loss):
                     yield webhook, alert
 
 
@@ -32,9 +33,19 @@ def preview_receivers(names):
     return preview
 
 
+def preview_reduction(reductions):
+    first = reductions[0]
+    preview = code(integration_reduction_text({**first, "receiver": excerpt(first["receiver"], 40),
+                                               "integration": excerpt(first["integration"], 40)}))
+    if len(reductions) > 1:
+        preview += f" (+{len(reductions) - 1} more)"
+    return f"Fewer integrations on {preview}. "
+
+
 def compact_summary(report, verdict, budget):
     total = report["summary"]["alerts"]
     protected_losses = report["summary"].get("protected_losses")
+    integration_failures = report["summary"].get("integration_failures")
 
     def footer(shown):
         omitted = total - shown
@@ -52,6 +63,10 @@ def compact_summary(report, verdict, budget):
             loss_noun = "loss" if protected_losses == 1 else "losses"
             shortest_count = f"{outcome}. {protected_losses} protected {loss_noun}.\n".encode()
             alternatives.extend([counted + footer(0), counted, shortest_count])
+        if integration_failures is not None:
+            reduced = report["summary"]["integration_reductions"]
+            counted = f"{outcome}. {integration_failures}/{total} failed, {reduced} with fewer integrations.\n".encode()
+            alternatives.extend([counted + footer(0), counted, f"{outcome}. {integration_failures}/{total} failed.\n".encode()])
         alternatives.extend([f"{outcome}. See `report-path` for the full report.\n".encode(), f"{outcome}.\n".encode()])
         for short in alternatives:
             if len(short) <= budget:
@@ -65,18 +80,23 @@ def compact_summary(report, verdict, budget):
         revision = f" at {code(source['commit'][:12])}" if two_revisions else ""
         result = "Pass" if row["passed"] else "Fail"
         protected = row.get("removed_protected_receivers")
-        # If every protected example exceeded the budget, keep the verdict and count.
-        if protected_losses and not shown and not protected:
+        reductions = row.get("integration_reductions")
+        # Keep the failure count if none of its examples fit the remaining space.
+        if not shown and ((protected_losses and not protected) or (integration_failures and row["passed"])):
             break
-        protected_detail = f"Lost {preview_receivers(protected)} (protected). " if protected else ""
-        entry = (f"\n- **{result}** · {code(excerpt(path, 160))}{revision}, alert {row['index']}. {protected_detail}"
+        detail = f"Lost {preview_receivers(protected)} (protected). " if protected else ""
+        if reductions:
+            detail = preview_reduction(reductions)
+        entry = (f"\n- **{result}** · {code(excerpt(path, 160))}{revision}, alert {row['index']}. {detail}"
                  f"Removed {preview_receivers(row['removed_receivers'])}. "
                  f"Added {preview_receivers(row['added_receivers'])}.\n").encode()
         remaining = budget - len(body) - reserved
-        if protected and len(entry) > remaining:
-            name = receiver_names([excerpt(protected[0], 32)])
+        if (protected or reductions) and len(entry) > remaining:
+            if protected:
+                name = receiver_names([excerpt(protected[0], 32)])
+                detail = f"Lost {name} (protected)."
             entry = (f"\n- **Fail** · {code(excerpt(path, 40))}{revision}, alert {row['index']}. "
-                     f"Lost {name} (protected).\n").encode()
+                     f"{detail.rstrip()}\n").encode()
         if len(entry) <= remaining:
             body.extend(entry)
             shown += 1
@@ -91,6 +111,9 @@ def publish_summary(report, *, report_bytes=0):
                f"{counts['removed_from']} lost at least one receiver.")
     if "protected_losses" in counts:
         verdict += f" {counts['protected_losses']} lost at least one protected receiver."
+    if "integration_failures" in counts:
+        verdict += (f" {counts['integration_reductions']} saw fewer integrations on retained receivers. "
+                    f"{counts['integration_failures']} failed the gate.")
     print(verdict)
     destination = os.environ.get("GITHUB_STEP_SUMMARY")
     if not destination:

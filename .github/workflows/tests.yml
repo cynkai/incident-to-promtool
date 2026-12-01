@@ -314,6 +314,7 @@ jobs:
               ))
           PY
       - name: Build the wheel from the source distribution and smoke test the installed CLI
+        id: package
         if: matrix.version == '3.11.0'
         run: |
           smoke=$(mktemp -d "$RUNNER_TEMP/wheel-smoke.XXXXXXXX")
@@ -323,6 +324,8 @@ jobs:
           "$build_python" -m build --outdir "$smoke/dist"
           wheels=("$smoke"/dist/*.whl)
           [[ ${#wheels[@]} -eq 1 && -f ${wheels[0]} ]]
+          (cd "$smoke/dist" && sha256sum -- *.whl *.tar.gz > SHA256SUMS)
+          echo "dist=$smoke/dist" >> "$GITHUB_OUTPUT"
           python3 -m venv "$smoke/routing-venv"
           "$smoke/routing-venv/bin/python" -m pip install --disable-pip-version-check "${wheels[0]}[routing]"
           (
@@ -336,17 +339,19 @@ jobs:
               cd routing-demo
               cmp -- review.md ../routing-demo.md
               check_case() {
-                local name=$1 after=$2 expected=$3 status=0
+                local name=$1 before=$2 after=$3 expected=$4 status=0
+                shift 4
                 "$routing_cli" compare-routing page.webhook.json warning.webhook.json \
-                  --before baseline.yml --after "$after" --amtool "$RUNNER_TEMP/amtool" \
-                  --fail-on protected-removal --protect-receiver payments-oncall --format json \
+                  --before "$before" --after "$after" --amtool "$RUNNER_TEMP/amtool" "$@" --format json \
                   --junit-report "../$name.xml" > "../$name.json" || status=$?
                 test "$status" -eq "$expected"
                 cmp -- "$name.json" "../$name.json"
                 cmp -- "$name.junit.xml" "../$name.xml"
               }
-              check_case oncall-lost stop.yml 1
-              check_case audit-retired retire-audit.yml 0
+              protect=(--fail-on protected-removal --protect-receiver payments-oncall)
+              check_case oncall-lost baseline.yml stop.yml 1 "${protect[@]}"
+              check_case audit-retired baseline.yml retire-audit.yml 0 "${protect[@]}"
+              check_case webhook-lost with-webhook.yml retire-audit.yml 1 --fail-on integration-removal
             )
             webhook="$GITHUB_WORKSPACE/demo/alertmanager.webhook.json"
             original="$GITHUB_WORKSPACE/demo/payment-routing.yml"
@@ -828,6 +833,14 @@ jobs:
           rule-format: kubernetes
           expect: candidate
           compare-rule-names: candidate
+
+      - name: Save the tested Python packages
+        if: github.event_name == 'push' && matrix.version == '3.11.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-distributions
+          path: ${{ steps.package.outputs.dist }}
+          if-no-files-found: error
 
   composite-action:
     name: Composite Action smoke test

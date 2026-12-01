@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+from html import unescape
 import importlib.util
 from io import StringIO
 import os
@@ -81,6 +82,42 @@ class RoutingActionSummaryTests(unittest.TestCase):
         self.assertIn("12 alerts omitted. See `report-path`", text)
         self.assertEqual(data["webhooks"][0]["alerts"][-1]["removed_receivers"], removed)
         self.assertEqual(len(data["webhooks"][0]["alerts"]), 32)
+
+    def test_compact_summary_shows_integration_reduction_even_when_receiver_set_is_unchanged(self):
+        alerts = [row(index, added=["audit"]) for index in range(1, 26)]
+        alerts.extend([row(26, removed=["oncall"]), row(27)])
+        reductions = [{"receiver": "queue|<oncall>", "integration": key, "before": 2, "after": 1}
+                      for key in ("slack_configs", "webhook_configs")]
+        data = report(alerts)
+        for alert in alerts:
+            alert["integration_reductions"] = []
+        alerts[-1].update(passed=False, integration_reductions=reductions)
+        data["fail_on"] = "integration-removal"
+        data["summary"].update(integration_failures=2, integration_reductions=1)
+        for available in (68, 2048, summary.SUMMARY_BYTES):
+            with self.subTest(available=available):
+                previous = b"x" * (summary.SUMMARY_BYTES - available)
+                self.path.write_bytes(previous)
+                log = self.publish(data, summary.SUMMARY_BYTES + 1)
+                self.assertIn("1 saw fewer integrations on retained receivers", log)
+                self.assertIn("2 failed the gate", log)
+                document = self.path.read_bytes()
+                self.assertTrue(document.startswith(previous))
+                self.assertLessEqual(len(document), summary.SUMMARY_BYTES)
+                text = document[len(previous):].decode()
+                if available == 68:
+                    self.assertIn("2/27 failed, 1 with fewer integrations", text)
+                    continue
+                lines = [line for line in text.splitlines() if line.startswith("- ")]
+                self.assertLessEqual(len(lines), 20)
+                self.assertIn("**Fail**", lines[0])
+                self.assertIn("alert 27.", lines[0])
+                self.assertIn("queue&#124;&#60;oncall&#62;", lines[0])
+                self.assertIn("slack_configs", unescape(lines[0]))
+                self.assertIn("2 → 1", lines[0])
+                self.assertIn("(+1 more)", lines[0])
+                self.assertIn("alert 26.", lines[1])
+                self.assertIn("**Pass**", lines[2])
 
     def test_existing_summary_consumes_the_byte_budget(self):
         data = report([row(1, removed=["당직" * 300]), row(2)])

@@ -1,0 +1,12 @@
+route:
+  receiver: payments-triage
+  routes:
+    - receiver: payments-oncall
+      matchers:
+        - 'alertname="PaymentErrorsHigh"'
+        - 'severity="page"'
+receivers:
+  - name: payments-triage
+  - name: payments-oncall
+    webhook_configs:
+      - url: https://example.invalid/payments-oncall

@@ -1,5 +1,5 @@
 name: Compare Alertmanager routes
-description: Replay saved webhooks against two Alertmanager configurations and report which receivers each alert gains or loses.
+description: Replay saved webhooks against two Alertmanager configurations and check for lost receivers or notification integrations.
 inputs:
   before:
     description: Path to the baseline Alertmanager configuration.
@@ -29,7 +29,7 @@ inputs:
     description: Repository used to resolve Git revisions. Working-tree paths are relative to the action's working directory.
     default: '.'
   fail-on:
-    description: Fail on any receiver set change (any-change), any removed receiver (removal), or loss of a named receiver (protected-removal).
+    description: Choose any-change for receiver set changes, removal for receiver losses, protected-removal for named receiver losses, or integration-removal for receiver losses and reduced integrations on retained receivers.
     default: any-change
   protect-receivers:
     description: Exact receiver names to protect for fail-on protected-removal, one per line. Each must match at least one alert in the baseline.
@@ -59,6 +59,12 @@ outputs:
   protected-losses:
     description: Number of alerts that lost at least one protected receiver. Set only for completed protected-removal comparisons.
     value: ${{ steps.compare.outputs.protected-losses }}
+  integration-reductions:
+    description: Number of alerts for which a retained receiver has fewer integrations of at least one type. Set only for completed integration-removal comparisons.
+    value: ${{ steps.compare.outputs.integration-reductions }}
+  integration-failures:
+    description: Number of alerts that lost a receiver or saw an integration reduction on a retained receiver, counting each alert once. Set only for completed integration-removal comparisons.
+    value: ${{ steps.compare.outputs.integration-failures }}
   report-path:
     description: Absolute runner path to the full compare-routing JSON report on a completed pass or failure.
     value: ${{ steps.compare.outputs.report-path }}

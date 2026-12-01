@@ -77,7 +77,7 @@ def webhook_labels(path, contents=None):
     return rows
 
 
-def declared_receivers(config, path):
+def receiver_integrations(config, path, *, include_parser_detail=True):
     try:
         import yaml
     except ImportError as exc:
@@ -94,15 +94,25 @@ def declared_receivers(config, path):
         # Config lines can contain credentials. Report the parser position without the source excerpt.
         mark = getattr(exc, "problem_mark", None)
         position = f", line {mark.line + 1}, column {mark.column + 1}" if mark else ""
-        problem = getattr(exc, "problem", None) or type(exc).__name__
+        problem = getattr(exc, "problem", None) if include_parser_detail else None
+        problem = problem or type(exc).__name__
         raise ValueError(f"{path}{position}: invalid Alertmanager configuration YAML: {problem}") from exc
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"{path}: invalid Alertmanager configuration YAML ({type(exc).__name__})") from exc
     receivers = document.get("receivers") if isinstance(document, dict) else None
     if not isinstance(receivers, list) or not receivers:
         raise ValueError(f"{path}: expected a nonempty receivers list")
-    return {receiver_name(row.get("name") if isinstance(row, dict) else None,
-                          f"{path}: receiver {index} name") for index, row in enumerate(receivers, 1)}
+    integrations = {}
+    for index, row in enumerate(receivers, 1):
+        name = receiver_name(row.get("name") if isinstance(row, dict) else None, f"{path}: receiver {index} name")
+        # amtool validates the integration schemas. Retain only each list's type and count.
+        integrations[name] = {kind: len(entries) for kind, entries in row.items()
+                              if isinstance(kind, str) and kind.endswith("_configs") and isinstance(entries, list)}
+    return integrations
+
+
+def declared_receivers(config, path):
+    return set(receiver_integrations(config, path))
 
 
 def literal(value):
@@ -292,17 +302,28 @@ def committed_directory_webhooks(repo, commit, directory, include_commit):
     return captures, len(selection) - len(baseline)
 
 
-def config_snapshot(path, contents):
-    return contents, declared_receivers(contents, path)
+def reduced_integrations(before, after):
+    """Index reductions by receiver once for all alerts in the replay."""
+    reductions = {}
+    for receiver in before.keys() & after.keys():
+        changes = []
+        for kind, count in sorted(before[receiver].items()):
+            remaining = after[receiver].get(kind, 0)
+            if remaining < count:
+                changes.append({"receiver": receiver, "integration": kind, "before": count, "after": remaining})
+        reductions[receiver] = changes
+    return reductions
 
 
-ROUTING_GATE_COUNTS = {"any-change": "changed", "removal": "removed_from", "protected-removal": "protected_losses"}
+ROUTING_GATE_COUNTS = {"any-change": "changed", "removal": "removed_from", "protected-removal": "protected_losses",
+                       "integration-removal": "integration_failures"}
 
 
 def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", before_ref=None, after_ref=None,
                     webhook_ref=None, webhook_dir=None, include_webhook_ref=None, protected_receivers=()):
     if fail_on not in ROUTING_GATE_COUNTS:
-        raise ValueError("fail_on must be any-change, removal or protected-removal")
+        raise ValueError(f"fail_on must be one of {', '.join(ROUTING_GATE_COUNTS)}")
+    check_integrations = fail_on == "integration-removal"
     protected = {receiver_name(name, "--protect-receiver") for name in protected_receivers}
     if fail_on == "protected-removal" and not protected:
         raise ValueError("--fail-on protected-removal requires at least one --protect-receiver NAME")
@@ -318,9 +339,13 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
     refs = (before_ref, after_ref, webhook_ref, include_webhook_ref)
     commits = {ref: resolve_commit(repo, ref) for ref in dict.fromkeys(refs) if ref is not None}
     configs = [(before, commits.get(before_ref)), (after, commits.get(after_ref))]
+
+    def config_snapshot(path, contents):
+        return contents, receiver_integrations(contents, path, include_parser_detail=not check_integrations)
+
     before_source, after_source = routing_sources(configs, repo, "Alertmanager config", config_snapshot)
-    before_info, (before_config, before_names) = before_source
-    after_info, (after_config, after_names) = after_source
+    before_info, (before_config, before_integrations) = before_source
+    after_info, (after_config, after_integrations) = after_source
     commit = commits.get(webhook_ref)
     include_commit = commits.get(include_webhook_ref)
     if webhook_dir is None:
@@ -345,27 +370,32 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
         for index, labels in enumerate(alerts, 1):
             samples.setdefault(tuple(labels.items()), (labels, f"{source['path']}, alert {index}"))
 
-    def evaluate(info, config, declared):
-        receivers = evaluate_routes(info["path"], config, declared, samples.values(), amtool)
+    def evaluate(info, config, integrations):
+        receivers = evaluate_routes(info["path"], config, integrations.keys(), samples.values(), amtool,
+                                    include_tool_stderr=not check_integrations)
         return dict(zip(samples, receivers, strict=True))
 
-    previous = evaluate(before_info, before_config, before_names)
+    previous = evaluate(before_info, before_config, before_integrations)
     if protected:
         unobserved = protected.difference(name for matched in previous.values() for name in matched)
         if unobserved:
             names = ", ".join(literal(name) for name in sorted(unobserved))
             raise ValueError(f"no captured alert matched the following protected receivers in the baseline: {names}")
-    proposed = previous if before_config == after_config else evaluate(after_info, after_config, after_names)
+    proposed = previous if before_config == after_config else evaluate(after_info, after_config, after_integrations)
     summary = {"alerts": 0, "changed": 0, "removed_from": 0}
     if protected:
         summary["protected_losses"] = 0
+    if check_integrations:
+        reductions = reduced_integrations(before_integrations, after_integrations)
+        summary.update(integration_reductions=0, integration_failures=0)
     results = []
     for source, alerts in captures:
         rows = []
         for index, labels in enumerate(alerts, 1):
             key = tuple(labels.items())
             old, new = previous[key], proposed[key]
-            added, removed = sorted(set(new).difference(old)), sorted(set(old).difference(new))
+            old_names, new_names = set(old), set(new)
+            added, removed = sorted(new_names - old_names), sorted(old_names - new_names)
             changed = old != new
             row = {"index": index, "labels": labels, "before_receivers": old, "after_receivers": new,
                    "added_receivers": added, "removed_receivers": removed, "changed": changed}
@@ -374,6 +404,12 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
                 row["removed_protected_receivers"] = losses
                 row["passed"] = not losses
                 summary["protected_losses"] += bool(losses)
+            elif check_integrations:
+                losses = [loss for name in old if name in new_names for loss in reductions[name]]
+                row["integration_reductions"] = losses
+                row["passed"] = not (removed or losses)
+                summary["integration_reductions"] += bool(losses)
+                summary["integration_failures"] += not row["passed"]
             else:
                 row["passed"] = not (changed if fail_on == "any-change" else removed)
             rows.append(row)
@@ -395,6 +431,11 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
     return report
 
 
+def integration_reduction_text(reduction):
+    return (f"{literal(reduction['receiver'])} {reduction['integration']} "
+            f"{reduction['before']} → {reduction['after']}")
+
+
 def comparison_markdown(report, *, changed_only=False):
     def source_label(source):
         label = code(source["path"])
@@ -404,6 +445,7 @@ def comparison_markdown(report, *, changed_only=False):
     verdict = "Passed" if report["passed"] else "Failed"
     noun = "alert" if summary["alerts"] == 1 else "alerts"
     protected = report.get("protected_receivers")
+    check_integrations = report["fail_on"] == "integration-removal"
     lines = ["## Alertmanager routing comparison", "",
              f"**{verdict}** under the {code(report['fail_on'])} gate. "
              f"{summary['changed']} of {summary['alerts']} {noun} changed receivers. "
@@ -411,6 +453,9 @@ def comparison_markdown(report, *, changed_only=False):
     if protected:
         lines.extend(["", f"Protected receivers are {receiver_names(protected)}. "
                           f"{summary['protected_losses']} of {summary['alerts']} {noun} lost a protected receiver."])
+    if check_integrations:
+        lines.extend(["", f"{summary['integration_reductions']} of {summary['alerts']} {noun} matched a retained receiver "
+                          f"with fewer integrations of at least one type. {summary['integration_failures']} failed the gate."])
     lines.extend(["", "| Config | Source | SHA-256 |", "| --- | --- | --- |"])
     for side in ("before", "after"):
         source = report[side]
@@ -432,20 +477,28 @@ def comparison_markdown(report, *, changed_only=False):
                         "added_receivers": "Added", "removed_receivers": "Removed"}
     if protected:
         receiver_columns["removed_protected_receivers"] = "Protected receivers lost"
-    columns = ["Alert", "Labels", *receiver_columns.values(), "Gate"]
+    columns = ["Alert", "Labels", *receiver_columns.values()]
+    changes = "changed receivers"
+    if check_integrations:
+        columns.append("Integration count reductions")
+        changes += " or matched a retained receiver with fewer integrations of a given type"
+    columns.append("Gate")
     header = ["", "| " + " | ".join(columns) + " |", "|" + " --- |" * len(columns)]
     for source in report["webhooks"]:
         lines.extend(["", f"### {source_label(source)}", "", f"SHA-256 {code(source['sha256'])}"])
         alerts = source["alerts"]
         if changed_only:
-            alerts = [row for row in alerts if row["changed"]]
-            lines.extend(["", f"{len(alerts)}/{len(source['alerts'])} alerts changed receivers."])
+            alerts = [row for row in alerts if row["changed"] or not row["passed"]]
+            lines.extend(["", f"{len(alerts)}/{len(source['alerts'])} alerts {changes}."])
             if not alerts:
                 continue
         lines.extend(header)
         for row in alerts:
             cells = [str(row["index"]), code(literal(row["labels"]))]
             cells.extend(receiver_names(row[field]) for field in receiver_columns)
+            if check_integrations:
+                reductions = [code(integration_reduction_text(item)) for item in row["integration_reductions"]]
+                cells.append(", ".join(reductions) or "—")
             cells.append("Pass" if row["passed"] else "Fail")
             lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
@@ -490,7 +543,7 @@ def comparison_junit(report):
             if row["labels"].get("alertname"):
                 title += ": " + row["labels"]["alertname"]
             case = ElementTree.SubElement(suite, "testcase", classname=path, name=XML_INVALID.sub("\ufffd", title))
-            if not row["changed"]:
+            if not row["changed"] and row["passed"]:
                 continue
             if row["passed"]:
                 evidence = ElementTree.SubElement(case, "system-out")
@@ -499,6 +552,14 @@ def comparison_junit(report):
                     message = f"Lost protected receivers: {literal(row['removed_protected_receivers'])}"
                 elif gate == "removal":
                     message = f"Lost receivers: {literal(row['removed_receivers'])}"
+                elif gate == "integration-removal":
+                    reasons = []
+                    if row["removed_receivers"]:
+                        reasons.append(f"Lost receivers {literal(row['removed_receivers'])}")
+                    if row["integration_reductions"]:
+                        detail = ", ".join(integration_reduction_text(item) for item in row["integration_reductions"])
+                        reasons.append(f"Reduced integration counts for {detail}")
+                    message = ". ".join(reasons)
                 else:
                     message = f"Added {literal(row['added_receivers'])}, removed {literal(row['removed_receivers'])}"
                 evidence = ElementTree.SubElement(case, "failure", type=gate, message=XML_INVALID.sub("\ufffd", message))
@@ -521,7 +582,8 @@ def compare_routing_main(argv) -> int:
     parser.add_argument("--before", required=True, metavar="FILE", help="baseline Alertmanager config")
     parser.add_argument("--after", required=True, metavar="FILE", help="proposed Alertmanager config")
     parser.add_argument("--fail-on", choices=tuple(ROUTING_GATE_COUNTS), default="any-change",
-                        help="fail on any receiver change, any removal, or loss of a protected receiver (default: any-change)")
+                        help="fail on receiver changes, removals, protected losses, or removals and reduced "
+                             "integration counts on retained receivers (default: any-change)")
     parser.add_argument("--protect-receiver", action="append", default=[], metavar="NAME",
                         help="receiver to retain for every alert it matched in the baseline (repeat with --fail-on protected-removal)")
     parser.add_argument("--changed-only", action="store_true", help="show only changed alert rows in the Markdown report")
