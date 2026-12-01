@@ -1665,3 +1665,7 @@ python3 incident_to_promtool.py incident.json --prometheus-url http://localhost:
 ## 실제 변경에 적용하기
 
 최근에 고친 알람 하나로 시작하세요. 기존 룰에서는 기대 동작 검사가 실패하고 수정한 룰에서는 통과하는지 확인한 뒤, 생성된 테스트를 룰 변경 PR에 넣어보세요. CI에서는 `promtool test rules incident.test.yml`을 실행하면 됩니다. 테스트와 번들에는 캡처한 메트릭 값과 라벨, 알람 주석이 들어 있으므로 커밋 전에 저장소 접근 범위에 맞는 데이터인지 확인하세요. [Prometheus 룰 테스트 문서](https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/)
+
+## License
+
+Incident to Promtool is available under the [MIT License](LICENSE).
