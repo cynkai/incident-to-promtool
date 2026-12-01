@@ -99,7 +99,41 @@ class CompareRoutingActionTests(unittest.TestCase):
         step_id = self.metadata["runs"]["steps"][0]["id"]
         for name, output in self.metadata["outputs"].items():
             self.assertEqual(output["value"], "${{ steps." + step_id + ".outputs." + name + " }}")
-        self.assertEqual(set(self.metadata["outputs"]), {"passed", "alerts", "changed", "removed-from", "report-path"})
+        self.assertEqual(set(self.metadata["outputs"]),
+                         {"passed", "alerts", "changed", "removed-from", "protected-losses", "report-path"})
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_protected_gate_preserves_literal_multiline_names_and_completed_reports(self):
+        oncall = "--당직 팀  "
+        for filename in (self.before, self.after):
+            path = self.checkout / filename
+            config = path.read_text().replace("payments-oncall", json.dumps(oncall, ensure_ascii=False))
+            path.write_text(config, encoding="utf-8")
+        triage_only = self.checkout / "triage only.yml"
+        triage_only.write_text("route:\n  receiver: payments-triage\nreceivers:\n  - name: payments-triage\n")
+        for proposed, protected, lost in (
+            (self.before, [oncall, "payments-triage"], []),
+            (triage_only.name, [oncall, "payments-audit", "payments-triage"], [oncall, "payments-audit"]),
+        ):
+            with self.subTest(proposed=proposed):
+                self.summary.write_text("", encoding="utf-8")
+                names = "\r\n".join([*reversed(protected), "", oncall, ""])
+                options = {"before": self.after, "after": proposed, "fail-on": "protected-removal",
+                           "protect-receivers": names}
+                outputs = self.run_action(self.inputs(**options), int(bool(lost)))
+                path = Path(outputs.pop("report-path"))
+                self.assertEqual(path.parent, self.runner)
+                self.assertEqual(outputs, {"passed": str(not lost).lower(), "alerts": "2", "changed": "1",
+                                           "removed-from": "1", "protected-losses": str(int(bool(lost)))})
+                report = json.loads(path.read_bytes())
+                self.assertEqual(report["protected_receivers"], sorted(protected))
+                self.assertEqual(report["summary"]["protected_losses"], int(bool(lost)))
+                page, warning = [source["alerts"][0] for source in report["webhooks"]]
+                self.assertEqual(page["removed_protected_receivers"], lost)
+                self.assertEqual(warning["removed_protected_receivers"], [])
+                self.assertEqual(page["passed"], not lost)
+                self.assertTrue(warning["passed"])
+                self.assertIn(oncall, self.summary.read_text())
 
     @unittest.skipUnless(AMTOOL and shutil.which("git"), "needs amtool and git")
     def test_separate_repo_and_pinned_captures_ignore_dirty_worktree(self):
@@ -188,6 +222,9 @@ class CompareRoutingActionTests(unittest.TestCase):
         (self.checkout / "incomplete captures").mkdir()
         shutil.copyfile(self.checkout / "bad webhook", self.checkout / "incomplete captures/broken.json")
         for invalid in ({"before": ""}, {"after": ""}, {"webhooks": " \r\n"}, {"fail-on": "invalid"},
+                        {"protect-receivers": "payments-oncall"}, {"fail-on": "protected-removal"},
+                        {"fail-on": "protected-removal", "protect-receivers": "payments-triage\nnever-matched"},
+                        {"fail-on": "protected-removal", "protect-receivers": "payments-oncall\r\n   \r\n"},
                         {"webhook-dir": "valid captures"}, {"webhooks": "", "webhook-dir": "incomplete captures"},
                         {"webhooks": "", "webhook-dir": "missing directory"}, {"after": "broken routes.yml"},
                         {"webhooks": self.page + "\nbad webhook"}, {"amtool": str(self.root / "missing binary")},

@@ -26,7 +26,7 @@ The ten-minute replay checks that `PaymentErrorsHigh` is quiet at **1m30s** and 
 
 Deploying this alert with Helm or Kustomize? Check that the rendered `PrometheusRule` still has the rule that fired at 5m30s. [Verify a rendered PrometheusRule](#verify-a-rendered-prometheusrule) · [See the edits that made it miss the deadline](#explain-a-change-to-an-alert)
 
-Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. A new audit route can also drop the on-call receiver while the rule stays the same. [See the receiver diff](demo/kubernetes/payment-routing-comparison.md) · [Add the routing check to a pull request](#run-the-receiver-check-on-pull-requests)
+Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. You can also replay routing changes before a merge, for example to retire an audit receiver while keeping every payment page on call. [See the receiver diff](demo/kubernetes/payment-routing-comparison.md) · [Protect an on-call receiver](#protect-an-on-call-receiver)
 
 Try two hold times one second apart. The rule evaluates every 30 seconds. With `3m30s` it fires exactly at **7m**. With `3m31s` it first fires at **7m30s**, and the command exits **1**.
 
@@ -249,7 +249,7 @@ The payment demo compares two alerts. The original configuration routes the page
 | Stops at audit | `payments-audit` | `payments-oncall` | Unchanged | Fail |
 | Continues to the next route | `payments-audit` | None | Unchanged | Pass |
 
-By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. Both modes exit **0** when the check passes and **2** when an input or the routing engine fails. The comparison covers the individual alerts in the supplied webhooks. A receiver rename counts as a removal and an addition.
+By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. To require only specific receivers to keep their alerts, use `--fail-on protected-removal`. All three modes exit **0** when the check passes and **2** when an input or the routing engine fails. A receiver rename counts as a removal and an addition.
 
 To read a config or capture from Git, add `--before-ref REF`, `--after-ref REF` or `--webhook-ref REF`. Paths paired with a ref are relative to the repository root. Other paths are read from the current directory, so you can compare a committed baseline against a local edit. Use `--repo DIR` for a different repository. Add `--changed-only` to show just the changed alert rows in Markdown while keeping each capture’s SHA-256 and the original alert indexes. The gate and totals still cover every alert. Use `--format json` when you need every alert row, input digest and resolved commit in a machine-readable report.
 
@@ -264,9 +264,28 @@ incident-to-promtool compare-routing --webhook-dir captures \
 
 Point `--webhook-dir` at a directory dedicated to captured webhooks. It selects regular `.json` files recursively in bytewise path order, including names ending in `.JSON`, and skips symlinks and `.git` directories. An empty directory or a malformed capture exits **2** without a partial report. The JSON report records the directory path, file count and, with `--webhook-ref`, the resolved commit in `webhook_directory`. Each entry in `webhooks` includes its own path and SHA-256.
 
+### Protect an on-call receiver
+
+Suppose a payment page currently matches both `payments-oncall` and `payments-audit`. To check that the team can retire the audit copy and still receive the page, run this from a clone with the `routing` extra and `amtool` installed. The report shows the audit receiver was removed and the command exits **0**.
+
+```sh
+incident-to-promtool compare-routing demo/alertmanager.webhook.json \
+  --before demo/payment-routing-audit.yml --after demo/payment-routing.yml \
+  --fail-on protected-removal --protect-receiver payments-oncall
+```
+
+The Kubernetes demo also tries the opposite edit. Both edits remove one receiver from the same page.
+
+| Proposed change | Page receivers after the edit | Pages that lost a protected receiver | Exit |
+| --- | --- | ---: | ---: |
+| Retire the audit copy | `payments-oncall` | 0 | 0 |
+| Stop routing after the audit copy | `payments-audit` | 1 | 1 |
+
+Repeat `--protect-receiver` for each exact receiver name. Each name must match at least one alert in the baseline replay. If a name is misspelled or the captures never exercised its route, the command exits **2** and identifies the missing coverage. A protected receiver must keep each alert it previously matched, even if it still matches other alerts. The JSON lists all receiver changes and the protected names lost by each alert. [Run the payment demo](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+
 ### Run the receiver check on pull requests
 
-Add this workflow to the repository that owns your Alertmanager config. Replace `alertmanager.yml` and `incidents` with your config and capture directory. The check compares the PR's base and head configurations. It reads both the file list and the webhook contents from the base commit, so a capture deleted by the PR still exercises the proposed routes. If a route drops a previously matched receiver, the job summary identifies the affected alerts. [Example receiver diff](demo/kubernetes/payment-routing-comparison.md)
+Add this workflow to the repository that owns your Alertmanager config. Replace `alertmanager.yml`, `incidents` and `payments-oncall` with your config, capture directory and on-call receiver. The check compares the PR's base and head configurations. It reads both the file list and the webhook contents from the base commit, so a capture deleted by the PR still exercises the proposed routes. If a page loses its on-call receiver, the job summary identifies the affected alert. [Example receiver diff](demo/kubernetes/payment-routing-comparison.md)
 
 ```yaml
 name: Check alert receivers
@@ -281,7 +300,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.1.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.2.0
         id: routes
         with:
           before: alertmanager.yml
@@ -290,7 +309,9 @@ jobs:
           after-ref: ${{ github.event.pull_request.head.sha }}
           webhook-dir: incidents
           webhook-ref: ${{ github.event.pull_request.base.sha }}
-          fail-on: removal
+          fail-on: protected-removal
+          protect-receivers: |
+            payments-oncall
       - name: Save receiver report
         if: ${{ !cancelled() && steps.routes.outputs.report-path != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -299,11 +320,11 @@ jobs:
           path: ${{ steps.routes.outputs.report-path }}
 ```
 
-The example pins the Action to version `v0.1.0`. Use `@v0.1` to follow patch releases in the 0.1 series.
+The example pins the Action to version `v0.2.0`. Use `@v0.2` to follow patch releases in the 0.2 series.
 
 To replay selected captures in a specific order, replace `webhook-dir` with the multiline `webhooks` input and list one file per line. Omit `webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
-The default `fail-on: any-change` also flags additions. Completed comparisons expose `passed`, `alerts`, `changed`, `removed-from` and `report-path`. The counts refer to individual alerts. For example, a single alert that loses two receivers increments `removed-from` by one. Large job summaries show up to 20 changed alerts with receiver losses first. The JSON includes every captured alert, its labels, and the receiver sets before and after the change. The upload step keeps that evidence for either verdict. [Action inputs and outputs](compare-routing/action.yml)
+List one protected receiver per line. To cover every receiver, omit `protect-receivers` and use `fail-on: removal` for losses or the default `any-change` for additions and losses. Completed comparisons expose `passed`, `alerts`, `changed`, `removed-from` and `report-path`. In protected mode, `protected-losses` counts the alerts that lost at least one protected receiver. A page that loses two protected receivers counts once. Large job summaries show up to 20 changed alerts and put protected losses first. The upload step keeps the full JSON for either verdict. [Action inputs and outputs](compare-routing/action.yml)
 
 On Linux x86-64 the action downloads a checksum-verified `amtool` 0.35.1 by default. Set `amtool-version: 0.28.1` to use the older supported release. The action uses Python 3.10+ and installs PyYAML 6 in a temporary environment if needed. For offline runs, install PyYAML 6 in the runner's `python3` environment and set the `amtool` input to the installed executable, for example `/usr/local/bin/amtool`.
 
@@ -1559,7 +1580,7 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 
 웹훅의 각 경보가 새 Alertmanager 설정에서 어느 수신자로 연결되는지는 `check-routing`으로 검사합니다. 예를 들어 결제 경보의 `severity`를 `page`에서 `warning`으로 바꾸면 최초 발화는 여전히 5분 30초지만, 예제 설정에서 수신자는 `payments-oncall`에서 `payments-triage`로 바뀝니다. [로컬에서 수신자 검사 실행](#check-which-alertmanager-receiver-matches)
 
-라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `fail-on: removal`을 쓰면 감사용 수신자를 추가하는 변경은 통과하고 기존 당직 수신자가 빠지면 실패합니다. 작업 요약에서 해당 경보를 확인하거나 JSON 보고서를 내려받을 수 있습니다. [결제 예제](#compare-alertmanager-routes-before-merging) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
+라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `fail-on: protected-removal`과 `protect-receivers`로 결제 당직 수신자를 지정하면 감사용 수신자를 정리하는 변경은 통과하고, 기존 결제 호출에서 당직 수신자가 빠지면 실패합니다. 기준 캡처에서 당직 수신자를 한 번도 거치지 않았다면 도구가 해당 이름을 알려줍니다. [결제 예제](#protect-an-on-call-receiver) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
 
 결제 예제는 조용한 시점을 수동으로 지정하고, 장애 시작 5분 시점의 발화 기대값은 합성 웹훅에서 읽습니다.
 

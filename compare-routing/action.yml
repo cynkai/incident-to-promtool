@@ -26,8 +26,11 @@ inputs:
     description: Repository used to resolve Git revisions. Working-tree paths are relative to the action's working directory.
     default: '.'
   fail-on:
-    description: Use any-change to fail on any receiver set change or removal to fail when a previously matched receiver disappears.
+    description: Fail on any receiver set change (any-change), any removed receiver (removal), or loss of a named receiver (protected-removal).
     default: any-change
+  protect-receivers:
+    description: Exact receiver names to protect for fail-on protected-removal, one per line. Each must match at least one alert in the baseline.
+    required: false
   amtool:
     description: Existing amtool executable to use in place of the pinned download.
     required: false
@@ -47,6 +50,9 @@ outputs:
   removed-from:
     description: Number of alerts that lost at least one previously matched receiver.
     value: ${{ steps.compare.outputs.removed-from }}
+  protected-losses:
+    description: Number of alerts that lost at least one protected receiver. Set only for completed protected-removal comparisons.
+    value: ${{ steps.compare.outputs.protected-losses }}
   report-path:
     description: Absolute runner path to the full compare-routing JSON report on a completed pass or failure.
     value: ${{ steps.compare.outputs.report-path }}
@@ -67,6 +73,7 @@ runs:
         INCIDENT_WEBHOOK_REF: ${{ inputs.webhook-ref }}
         INCIDENT_REPO: ${{ inputs.repo }}
         INCIDENT_FAIL_ON: ${{ inputs.fail-on }}
+        INCIDENT_PROTECT_RECEIVERS: ${{ inputs.protect-receivers }}
         INCIDENT_AMTOOL: ${{ inputs.amtool }}
         INCIDENT_AMTOOL_VERSION: ${{ inputs.amtool-version }}
       run: python3 -I "$INCIDENT_ACTION_PATH/run.py"

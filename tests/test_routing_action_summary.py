@@ -95,3 +95,68 @@ class RoutingActionSummaryTests(unittest.TestCase):
         for budget in (size - 1, size):
             with self.subTest(single_alert_budget=budget):
                 self.assertLessEqual(len(summary.compact_summary(one, "Failed", budget)), budget)
+
+    def test_compact_summary_puts_late_protected_losses_before_allowed_removals(self):
+        oncall = "zz-당직"
+        alerts = [row(n, removed=["retired chat"]) for n in range(1, 26)]
+        alerts.append(row(26, removed=["a", "b", "c", oncall]))
+        data = report(alerts)
+        data.update(fail_on="protected-removal", protected_receivers=[oncall])
+        data["summary"]["protected_losses"] = 1
+        for alert in alerts:
+            protected = [oncall] if oncall in alert["removed_receivers"] else []
+            alert.update(removed_protected_receivers=protected, passed=not protected)
+
+        for available in (2048, summary.SUMMARY_BYTES):
+            with self.subTest(available=available):
+                previous = b"x" * (summary.SUMMARY_BYTES - available)
+                self.path.write_bytes(previous)
+                self.publish(data, summary.SUMMARY_BYTES + 1)
+                document = self.path.read_bytes()
+                self.assertTrue(document.startswith(previous))
+                self.assertLessEqual(len(document), summary.SUMMARY_BYTES)
+                text = document[len(previous):].decode()
+                self.assertIn("1 lost at least one protected receiver", text)
+                lines = [line for line in text.splitlines() if line.startswith("- ")]
+                self.assertIn(f"{len(alerts) - len(lines)} alerts omitted", text)
+                self.assertLessEqual(len(lines), 20)
+                self.assertIn("**Fail**", lines[0])
+                self.assertIn("alert 26.", lines[0])
+                self.assertIn(oncall, lines[0])
+                self.assertIn("alert 1.", lines[1])
+                self.assertIn("**Pass**", lines[1])
+
+    def test_tight_budget_shows_protected_failure_or_its_count_before_allowed_changes(self):
+        failing = row(2, removed=["pager"])
+        failing["removed_protected_receivers"] = ["pager"]
+        allowed = row(1, added=["chat"])
+        allowed["removed_protected_receivers"] = []
+        data = report([allowed, failing])
+        data.update(fail_on="protected-removal", protected_receivers=["pager"])
+        data["summary"]["protected_losses"] = 1
+        source = data["webhooks"][0]
+        data["webhooks"] = [dict(source, path="ok.json", alerts=[allowed]),
+                            dict(source, path="<" * 200 + ".json", alerts=[failing])]
+
+        for available in (32, 64, 430, 650):
+            with self.subTest(available=available):
+                previous = b"x" * (summary.SUMMARY_BYTES - available)
+                self.path.write_bytes(previous)
+                self.publish(data, summary.SUMMARY_BYTES + 1)
+                document = self.path.read_bytes()
+                self.assertTrue(document.startswith(previous))
+                self.assertLessEqual(len(document), summary.SUMMARY_BYTES)
+                text = document[len(previous):].decode()
+                self.assertIn("Failed", text)
+                if available == 32:
+                    self.assertIn("1 protected loss.", text)
+                if available == 64:
+                    self.assertIn("1 alert lost a protected receiver", text)
+                if available == 650:
+                    self.assertIn("**Fail**", text)
+                    self.assertIn("alert 2.", text)
+                    self.assertIn("pager", text)
+                    self.assertIn("…", text)
+                else:
+                    self.assertNotIn("- **Pass**", text)
+                    self.assertNotIn("ok.json", text)

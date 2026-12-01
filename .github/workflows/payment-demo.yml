@@ -540,6 +540,29 @@ jobs:
           fail-on: removal
           amtool: ${{ runner.temp }}/amtool
 
+      - name: Detect a lost on-call page while the audit receiver still matches
+        id: protected_oncall_lost
+        continue-on-error: true
+        uses: ./compare-routing
+        with:
+          before: kubernetes-review/named-rules/routing/audit-continue.yml
+          after: kubernetes-review/named-rules/routing/audit-stop.yml
+          webhook-dir: kubernetes-review/named-rules/routing/captures
+          fail-on: protected-removal
+          protect-receivers: payments-oncall
+          amtool: ${{ runner.temp }}/amtool
+
+      - name: Retire the audit receiver while preserving the payment on-call page
+        id: protected_audit_retired
+        uses: ./compare-routing
+        with:
+          before: kubernetes-review/named-rules/routing/audit-continue.yml
+          after: kubernetes-review/named-rules/routing/alertmanager.yml
+          webhook-dir: kubernetes-review/named-rules/routing/captures
+          fail-on: protected-removal
+          protect-receivers: payments-oncall
+          amtool: ${{ runner.temp }}/amtool
+
       - name: Verify and save the routing Action reports
         env:
           STOP_OUTCOME: ${{ steps.audit_stop.outcome }}
@@ -548,6 +571,10 @@ jobs:
           CONTINUE_OUTPUTS: ${{ toJSON(steps.audit_continue.outputs) }}
           DIRECTORY_OUTCOME: ${{ steps.directory_stop.outcome }}
           DIRECTORY_OUTPUTS: ${{ toJSON(steps.directory_stop.outputs) }}
+          ONCALL_LOST_OUTCOME: ${{ steps.protected_oncall_lost.outcome }}
+          ONCALL_LOST_OUTPUTS: ${{ toJSON(steps.protected_oncall_lost.outputs) }}
+          AUDIT_RETIRED_OUTCOME: ${{ steps.protected_audit_retired.outcome }}
+          AUDIT_RETIRED_OUTPUTS: ${{ toJSON(steps.protected_audit_retired.outputs) }}
         shell: python
         run: |
           import json
@@ -555,11 +582,13 @@ jobs:
           from pathlib import Path
           import shutil
 
-          def report_path(variant, outcome, passed, removed):
+          def report_path(variant, outcome, passed, removed, protected_losses=None):
               outputs = json.loads(os.environ[f"{variant.upper()}_OUTPUTS"])
               if (os.environ[f"{variant.upper()}_OUTCOME"], outputs["passed"], outputs["alerts"],
                   outputs["changed"], outputs["removed-from"]) != (outcome, passed, "2", "1", removed):
                   raise SystemExit(f"Unexpected routing Action outputs for {variant}.")
+              if protected_losses is not None and outputs["protected-losses"] != str(protected_losses):
+                  raise SystemExit(f"Unexpected protected receiver loss count for {variant}.")
               return Path(outputs["report-path"])
 
           routing = Path("kubernetes-review/named-rules/routing")
@@ -581,6 +610,30 @@ jobs:
           if json.loads(path.read_bytes()) != reference:
               raise SystemExit("Directory discovery changed the receiver-removal evidence.")
           shutil.copyfile(path, routing / "directory-stop.json")
+
+          for variant, after_config, kept, lost, passed in (
+              ("oncall_lost", "audit-stop.yml", "payments-audit", "payments-oncall", False),
+              ("audit_retired", "alertmanager.yml", "payments-oncall", "payments-audit", True),
+          ):
+              protected_losses = int(not passed)
+              path = report_path(variant, "success" if passed else "failure", str(passed).lower(), "1", protected_losses)
+              report = json.loads(path.read_bytes())
+              assert report["before"]["path"] == str(routing / "audit-continue.yml")
+              assert report["after"]["path"] == str(routing / after_config)
+              assert report["webhook_directory"] == reference["webhook_directory"]
+              assert report["fail_on"] == "protected-removal" and report["passed"] is passed
+              assert report["protected_receivers"] == ["payments-oncall"]
+              assert report["summary"] == {"alerts": 2, "changed": 1, "removed_from": 1, "protected_losses": protected_losses}
+              for capture, original in zip(report["webhooks"], reference["webhooks"], strict=True):
+                  assert (capture["path"], capture["sha256"]) == (original["path"], original["sha256"])
+              [page], [warning] = [capture["alerts"] for capture in report["webhooks"]]
+              assert page["before_receivers"] == ["payments-audit", "payments-oncall"]
+              assert page["after_receivers"] == [kept] and page["removed_receivers"] == [lost]
+              assert page["removed_protected_receivers"] == ([] if passed else ["payments-oncall"])
+              assert page["added_receivers"] == [] and page["passed"] is passed
+              assert warning["before_receivers"] == warning["after_receivers"] == ["payments-triage"]
+              assert warning["removed_protected_receivers"] == [] and warning["passed"] is True
+              shutil.copyfile(path, routing / ("protected-" + variant.replace("_", "-") + ".json"))
 
       - name: Identify the missing rule by name
         id: names

@@ -48,10 +48,11 @@ class CompareRoutingTests(unittest.TestCase):
     def source(self, path):
         return {"path": path, "sha256": sha256((self.root / path).read_bytes()).hexdigest()}
 
-    def run_cli(self, *webhooks, gate=None, fmt="json", amtool=AMTOOL, status=0, changed_only=False):
+    def run_cli(self, *webhooks, gate=None, fmt="json", amtool=AMTOOL, status=0, changed_only=False, protected=()):
         cmd = [sys.executable, CLI, "compare-routing", *webhooks, "--before", self.before, "--after", self.after]
         if gate is not None:
             cmd.extend(["--fail-on", gate])
+        cmd.extend(f"--protect-receiver={name}" for name in protected)
         if fmt is not None:
             cmd.extend(["--format", fmt])
         if amtool is not None:
@@ -121,6 +122,86 @@ class CompareRoutingTests(unittest.TestCase):
         markdown = unescape(self.run_cli(self.first, fmt=None, status=1).stdout)
         for value in ("oncall", "triage", self.first):
             self.assertIn(value, markdown)
+
+    @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
+    def test_protected_removal_counts_each_affected_alert_and_keeps_unprotected_deltas(self):
+        primary, backup = "--pager.*", " SRE 당직 "
+        old = {"red": [primary, backup, "audit"], "blue": [primary, backup], "green": ["audit"]}
+        new = {"red": ["desk"], "blue": [primary, backup], "green": ["log"]}
+        self.config(self.before, old)
+        self.config(self.after, new)
+        self.webhook(self.first, [{"team": "red"}, {"team": "green"}])
+        self.webhook(self.second, [{"team": "blue"}])
+        names = [primary, backup, primary]
+        report = json.loads(self.run_cli(self.first, self.second, gate="protected-removal",
+                                         protected=names, status=1).stdout)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["protected_receivers"], sorted({primary, backup}))
+        self.assertEqual(report["summary"], {"alerts": 3, "changed": 2, "removed_from": 2, "protected_losses": 1})
+        red, green = report["webhooks"][0]["alerts"]
+        blue, = report["webhooks"][1]["alerts"]
+        self.assertFalse(red["passed"])
+        self.assertEqual(red["removed_protected_receivers"], sorted({primary, backup}))
+        self.assertEqual(red["removed_receivers"], sorted({primary, backup, "audit"}))
+        self.assertTrue(green["passed"])
+        self.assertEqual(green["removed_protected_receivers"], [])
+        self.assertEqual(green["removed_receivers"], ["audit"])
+        self.assertEqual(green["added_receivers"], ["log"])
+        self.assertTrue(blue["passed"])
+        self.assertEqual(blue["removed_protected_receivers"], [])
+        self.assertEqual(blue["after_receivers"], sorted({primary, backup}))
+
+        markdown = unescape(self.run_cli(self.first, self.second, fmt="markdown", gate="protected-removal",
+                                         protected=names, status=1, changed_only=True).stdout)
+        self.assertIn("1 of 3 alerts lost a protected receiver", markdown)
+        self.assertIn("| Protected receivers lost |", markdown)
+        self.assertIn(primary, markdown)
+        self.assertIn(backup, markdown)
+        self.assertIn("| Fail |", markdown)
+        self.assertIn("| Pass |", markdown)
+        self.assertNotIn('"team": "blue"', markdown)
+
+    @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
+    def test_protected_receivers_must_each_be_exercised_by_the_baseline(self):
+        self.config(self.before, {"red": ["pager"], "blue": ["idle"]})
+        self.config(self.after, {"red": ["pager", "only proposed"]})
+        self.webhook(self.first, [{"team": "red"}])
+        for name in ("idle", "only proposed", "PAGER", "p*"):
+            with self.subTest(name=name):
+                result = self.run_cli(self.first, gate="protected-removal", protected=["pager", name], status=2)
+                self.assertIn(name, result.stderr)
+        self.run_cli(self.first, gate="protected-removal", status=2)
+        for gate in (None, "any-change", "removal"):
+            with self.subTest(gate=gate):
+                self.run_cli(self.first, gate=gate, protected=["pager"], status=2)
+
+    @unittest.skipUnless(AMTOOL and HAS_YAML and shutil.which("git"), "needs amtool, PyYAML and git")
+    def test_pinned_capture_directory_permits_retiring_an_unprotected_receiver(self):
+        (self.root / "incidents").mkdir()
+        capture = "incidents/page.json"
+        self.webhook(capture, [{"team": "red"}])
+        self.config(self.before, {"red": ["pager", "old chat"]})
+        self.config(self.after, {"red": ["pager"]})
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                            "-c", "commit.gpgsign=false", *args], cwd=self.root, text=True).strip()
+
+        git("init", "--quiet")
+        git("add", "--", "incidents")
+        git("commit", "-qm", "Save the alert that exercises the pager")
+        base = git("rev-parse", "HEAD")
+        (self.root / capture).unlink()
+        selection = ("--webhook-ref", base, "--webhook-dir", "incidents")
+        report = json.loads(self.run_cli(*selection, gate="protected-removal", protected=["pager"]).stdout)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["webhook_directory"], {"path": "incidents", "files": 1, "commit": base})
+        self.assertEqual(report["summary"], {"alerts": 1, "changed": 1, "removed_from": 1, "protected_losses": 0})
+        alert, = report["webhooks"][0]["alerts"]
+        self.assertEqual(alert["removed_receivers"], ["old chat"])
+        self.assertEqual(alert["removed_protected_receivers"], [])
+        self.assertTrue(alert["passed"])
+        self.run_cli(*selection, gate="removal", status=1)
 
     @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
     def test_changed_markdown_keeps_capture_provenance_counts_and_alert_indexes(self):

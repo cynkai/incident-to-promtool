@@ -273,10 +273,18 @@ def config_snapshot(path, contents):
     return contents, declared_receivers(contents, path)
 
 
+ROUTING_GATE_COUNTS = {"any-change": "changed", "removal": "removed_from", "protected-removal": "protected_losses"}
+
+
 def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", before_ref=None, after_ref=None,
-                    webhook_ref=None, webhook_dir=None):
-    if fail_on not in ("any-change", "removal"):
-        raise ValueError("fail_on must be any-change or removal")
+                    webhook_ref=None, webhook_dir=None, protected_receivers=()):
+    if fail_on not in ROUTING_GATE_COUNTS:
+        raise ValueError("fail_on must be any-change, removal or protected-removal")
+    protected = {receiver_name(name, "--protect-receiver") for name in protected_receivers}
+    if fail_on == "protected-removal" and not protected:
+        raise ValueError("--fail-on protected-removal requires at least one --protect-receiver NAME")
+    if protected and fail_on != "protected-removal":
+        raise ValueError("--protect-receiver requires --fail-on protected-removal")
     webhooks = tuple(webhooks)
     if webhook_dir is None and not webhooks:
         raise ValueError("supply at least one Alertmanager webhook or --webhook-dir")
@@ -315,8 +323,15 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
         return dict(zip(samples, receivers, strict=True))
 
     previous = evaluate(before_info, before_config, before_names)
+    if protected:
+        unobserved = protected.difference(name for matched in previous.values() for name in matched)
+        if unobserved:
+            names = ", ".join(literal(name) for name in sorted(unobserved))
+            raise ValueError(f"no captured alert matched the following protected receivers in the baseline: {names}")
     proposed = previous if before_config == after_config else evaluate(after_info, after_config, after_names)
     summary = {"alerts": 0, "changed": 0, "removed_from": 0}
+    if protected:
+        summary["protected_losses"] = 0
     results = []
     for source, alerts in captures:
         rows = []
@@ -325,16 +340,25 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
             old, new = previous[key], proposed[key]
             added, removed = sorted(set(new).difference(old)), sorted(set(old).difference(new))
             changed = old != new
-            rows.append({"index": index, "labels": labels, "before_receivers": old, "after_receivers": new,
-                         "added_receivers": added, "removed_receivers": removed, "changed": changed,
-                         "passed": not (changed if fail_on == "any-change" else removed)})
+            row = {"index": index, "labels": labels, "before_receivers": old, "after_receivers": new,
+                   "added_receivers": added, "removed_receivers": removed, "changed": changed}
+            if protected:
+                losses = [name for name in removed if name in protected]
+                row["removed_protected_receivers"] = losses
+                row["passed"] = not losses
+                summary["protected_losses"] += bool(losses)
+            else:
+                row["passed"] = not (changed if fail_on == "any-change" else removed)
+            rows.append(row)
             summary["changed"] += changed
             summary["removed_from"] += bool(removed)
         summary["alerts"] += len(rows)
         results.append({**source, "alerts": rows})
     report = {"schema_version": 1, "fail_on": fail_on,
-              "passed": summary["changed" if fail_on == "any-change" else "removed_from"] == 0,
+              "passed": summary[ROUTING_GATE_COUNTS[fail_on]] == 0,
               "before": before_info, "after": after_info, "summary": summary, "webhooks": results}
+    if protected:
+        report["protected_receivers"] = sorted(protected)
     if webhook_dir is not None:
         report["webhook_directory"] = {"path": directory, "files": len(captures)}
         if commit is not None:
@@ -350,11 +374,15 @@ def comparison_markdown(report, *, changed_only=False):
     summary = report["summary"]
     verdict = "Passed" if report["passed"] else "Failed"
     noun = "alert" if summary["alerts"] == 1 else "alerts"
+    protected = report.get("protected_receivers")
     lines = ["## Alertmanager routing comparison", "",
              f"**{verdict}** under the {code(report['fail_on'])} gate. "
              f"{summary['changed']} of {summary['alerts']} {noun} changed receivers. "
-             f"{summary['removed_from']} lost at least one receiver.", "",
-             "| Config | Source | SHA-256 |", "| --- | --- | --- |"]
+             f"{summary['removed_from']} lost at least one receiver."]
+    if protected:
+        lines.extend(["", f"Protected receivers are {receiver_names(protected)}. "
+                          f"{summary['protected_losses']} of {summary['alerts']} {noun} lost a protected receiver."])
+    lines.extend(["", "| Config | Source | SHA-256 |", "| --- | --- | --- |"])
     for side in ("before", "after"):
         source = report[side]
         lines.append(f"| {side.title()} | {source_label(source)} | {code(source['sha256'])} |")
@@ -364,6 +392,12 @@ def comparison_markdown(report, *, changed_only=False):
         lines.extend(["", f"Read {directory['files']} webhook {noun} from {source_label(directory)}."])
     if changed_only:
         lines.extend(["", "Showing changed alert rows. The gate and totals cover every captured alert."])
+    receiver_columns = {"before_receivers": "Before", "after_receivers": "After",
+                        "added_receivers": "Added", "removed_receivers": "Removed"}
+    if protected:
+        receiver_columns["removed_protected_receivers"] = "Protected receivers lost"
+    columns = ["Alert", "Labels", *receiver_columns.values(), "Gate"]
+    header = ["", "| " + " | ".join(columns) + " |", "|" + " --- |" * len(columns)]
     for source in report["webhooks"]:
         lines.extend(["", f"### {source_label(source)}", "", f"SHA-256 {code(source['sha256'])}"])
         alerts = source["alerts"]
@@ -372,12 +406,10 @@ def comparison_markdown(report, *, changed_only=False):
             lines.extend(["", f"{len(alerts)}/{len(source['alerts'])} alerts changed receivers."])
             if not alerts:
                 continue
-        lines.extend(["", "| Alert | Labels | Before | After | Added | Removed | Gate |",
-                      "| --- | --- | --- | --- | --- | --- | --- |"])
+        lines.extend(header)
         for row in alerts:
             cells = [str(row["index"]), code(literal(row["labels"]))]
-            cells.extend(receiver_names(row[field]) for field in
-                         ("before_receivers", "after_receivers", "added_receivers", "removed_receivers"))
+            cells.extend(receiver_names(row[field]) for field in receiver_columns)
             cells.append("Pass" if row["passed"] else "Fail")
             lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
@@ -397,8 +429,10 @@ def compare_routing_main(argv) -> int:
                         help="recursively select regular .json files, case-insensitive; skip symlinks and .git directories")
     parser.add_argument("--before", required=True, metavar="FILE", help="baseline Alertmanager config")
     parser.add_argument("--after", required=True, metavar="FILE", help="proposed Alertmanager config")
-    parser.add_argument("--fail-on", choices=["any-change", "removal"], default="any-change",
-                        help="fail on any changed receiver set or only when a receiver is removed (default: any-change)")
+    parser.add_argument("--fail-on", choices=tuple(ROUTING_GATE_COUNTS), default="any-change",
+                        help="fail on any receiver change, any removal, or loss of a protected receiver (default: any-change)")
+    parser.add_argument("--protect-receiver", action="append", default=[], metavar="NAME",
+                        help="receiver to retain for every alert it matched in the baseline (repeat with --fail-on protected-removal)")
     parser.add_argument("--changed-only", action="store_true", help="show only changed alert rows in the Markdown report")
     parser.add_argument("--before-ref", metavar="REF", help="read --before from this local Git revision")
     parser.add_argument("--after-ref", metavar="REF", help="read --after from this local Git revision")
@@ -412,7 +446,8 @@ def compare_routing_main(argv) -> int:
     try:
         report = compare_routing(args.webhooks, args.before, args.after, args.fail_on, args.amtool,
                                  repo=args.repo, before_ref=args.before_ref, after_ref=args.after_ref,
-                                 webhook_ref=args.webhook_ref, webhook_dir=args.webhook_dir)
+                                 webhook_ref=args.webhook_ref, webhook_dir=args.webhook_dir,
+                                 protected_receivers=args.protect_receiver)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

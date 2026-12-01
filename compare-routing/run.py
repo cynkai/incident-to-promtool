@@ -40,10 +40,12 @@ def main():
         raise ValueError("provide exactly one of webhooks and webhook-dir")
     selection = [f"--webhook-dir={directory}"] if directory else ["--", *webhooks]
     gate = os.environ.get("INCIDENT_FAIL_ON", "any-change")
-    if gate not in ("any-change", "removal"):
-        raise ValueError("fail-on must be any-change or removal")
+    if gate not in ("any-change", "removal", "protected-removal"):
+        raise ValueError("fail-on must be any-change, removal or protected-removal")
     command = [str(ACTION_ROOT / "incident_to_promtool.py"), "compare-routing", "--format=json",
                f"--before={before}", f"--after={after}", f"--fail-on={gate}"]
+    protected = os.environ.get("INCIDENT_PROTECT_RECEIVERS", "").replace("\r\n", "\n").split("\n")
+    command.extend(f"--protect-receiver={name}" for name in protected if name)
     for option in ("before-ref", "after-ref", "webhook-ref", "repo"):
         value = os.environ.get("INCIDENT_" + option.upper().replace("-", "_"))
         if value:
@@ -65,6 +67,8 @@ def main():
             raise ValueError("the comparison did not produce a completed routing verdict")
         summary = report["summary"]
         counts = {key: summary[key] for key in ("alerts", "changed", "removed_from")}
+        if gate == "protected-removal":
+            counts["protected_losses"] = summary["protected_losses"]
         if any(type(value) is not int or value < 0 for value in counts.values()):
             raise ValueError("the comparison did not produce valid alert counts")
         # Reserve the public name only after input discovery and report validation.
@@ -72,8 +76,8 @@ def main():
             path = Path(final.name)
             cleanup.callback(path.unlink, missing_ok=True)
         staging.replace(path)
-        outputs = [f"passed={str(passed).lower()}", f"alerts={counts['alerts']}", f"changed={counts['changed']}",
-                   f"removed-from={counts['removed_from']}"]
+        outputs = [f"passed={str(passed).lower()}"]
+        outputs.extend(f"{key.replace('_', '-')}={value}" for key, value in counts.items())
         if "\n" in str(path) or "\r" in str(path):
             delimiter = secrets.token_hex(16)
             outputs.extend([f"report-path<<{delimiter}", str(path), delimiter])

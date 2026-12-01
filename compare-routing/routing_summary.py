@@ -15,11 +15,13 @@ MAX_EXAMPLES = 20
 
 
 def changed_alerts(report):
-    # A lost receiver is actionable even when additions are allowed.
-    for has_removals in (True, False):
+    # Retain capture order within each group: protected losses, other losses, additions.
+    highest_priority = 2 if report["fail_on"] == "protected-removal" else 1
+    for priority in range(highest_priority, -1, -1):
         for webhook in report["webhooks"]:
             for alert in webhook["alerts"]:
-                if alert["changed"] and bool(alert["removed_receivers"]) == has_removals:
+                rank = 2 if alert.get("removed_protected_receivers") else int(bool(alert["removed_receivers"]))
+                if alert["changed"] and rank == priority:
                     yield webhook["path"], alert
 
 
@@ -32,6 +34,7 @@ def preview_receivers(names):
 
 def compact_summary(report, verdict, budget):
     total = report["summary"]["alerts"]
+    protected_losses = report["summary"].get("protected_losses")
 
     def footer(shown):
         omitted = total - shown
@@ -42,8 +45,15 @@ def compact_summary(report, verdict, budget):
     reserved = max(len(footer(0)), len(footer(total)))
     if len(body) + reserved > budget:
         outcome = "Passed" if report["passed"] else "Failed"
-        for short in (verdict.encode() + b"\n" + footer(0),
-                      f"{outcome}. See `report-path` for the full report.\n".encode(), f"{outcome}.\n".encode()):
+        alternatives = [verdict.encode() + b"\n" + footer(0)]
+        if protected_losses is not None:
+            noun = "alert" if protected_losses == 1 else "alerts"
+            counted = f"{outcome}. {protected_losses} {noun} lost a protected receiver.\n".encode()
+            loss_noun = "loss" if protected_losses == 1 else "losses"
+            shortest_count = f"{outcome}. {protected_losses} protected {loss_noun}.\n".encode()
+            alternatives.extend([counted + footer(0), counted, shortest_count])
+        alternatives.extend([f"{outcome}. See `report-path` for the full report.\n".encode(), f"{outcome}.\n".encode()])
+        for short in alternatives:
             if len(short) <= budget:
                 return short
         return b""
@@ -51,10 +61,19 @@ def compact_summary(report, verdict, budget):
     shown = 0
     for path, row in islice(changed_alerts(report), MAX_EXAMPLES):
         result = "Pass" if row["passed"] else "Fail"
-        entry = (f"\n- **{result}** · {code(excerpt(path, 160))}, alert {row['index']}. "
+        protected = row.get("removed_protected_receivers")
+        # If every protected example exceeded the budget, keep the verdict and count.
+        if protected_losses and not shown and not protected:
+            break
+        protected_detail = f"Lost {preview_receivers(protected)} (protected). " if protected else ""
+        entry = (f"\n- **{result}** · {code(excerpt(path, 160))}, alert {row['index']}. {protected_detail}"
                  f"Removed {preview_receivers(row['removed_receivers'])}. "
                  f"Added {preview_receivers(row['added_receivers'])}.\n").encode()
-        if len(body) + len(entry) + reserved <= budget:
+        remaining = budget - len(body) - reserved
+        if protected and len(entry) > remaining:
+            name = receiver_names([excerpt(protected[0], 32)])
+            entry = (f"\n- **Fail** · {code(excerpt(path, 40))}, alert {row['index']}. Lost {name} (protected).\n").encode()
+        if len(entry) <= remaining:
             body.extend(entry)
             shown += 1
     return bytes(body) + footer(shown)
@@ -66,6 +85,8 @@ def publish_summary(report, *, report_bytes=0):
     verdict = (f"{outcome} under the {report['fail_on']} gate. "
                f"Changed receiver sets for {counts['changed']}/{counts['alerts']} alerts. "
                f"{counts['removed_from']} lost at least one receiver.")
+    if "protected_losses" in counts:
+        verdict += f" {counts['protected_losses']} lost at least one protected receiver."
     print(verdict)
     destination = os.environ.get("GITHUB_STEP_SUMMARY")
     if not destination:

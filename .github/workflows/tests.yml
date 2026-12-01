@@ -59,7 +59,7 @@ jobs:
           git commit --quiet -m 'Add the audit route and replace the original page capture'
           cp "$GITHUB_WORKSPACE/demo/payment-routing-audit.yml" alertmanager.yml
           git commit --quiet -am 'Continue to the on-call receiver'
-      - name: Detect a lost receiver using the base commit's webhook directory
+      - name: Protect the on-call and triage receivers using the base commit's webhook directory
         if: matrix.version == '3.11.0'
         id: lost-oncall
         continue-on-error: true
@@ -72,7 +72,10 @@ jobs:
           after-ref: HEAD~1
           webhook-dir: incidents
           webhook-ref: HEAD~2
-          fail-on: removal
+          fail-on: protected-removal
+          protect-receivers: |
+            payments-oncall
+            payments-triage
       - name: Accept the configuration that retains the on-call receiver
         if: matrix.version == '3.11.0'
         id: kept-oncall
@@ -115,7 +118,7 @@ jobs:
               assert outputs["passed"] == str(passed).lower()
               assert (outputs["alerts"], outputs["changed"], outputs["removed-from"]) == ("2", "1", str(len(removed)))
               report = json.loads(Path(outputs["report-path"]).read_bytes())
-              assert report["passed"] is passed and report["fail_on"] == "removal"
+              assert report["passed"] is passed
               assert report["before"]["commit"] == base and report["after"]["commit"] == commit(ref)
               assert report["webhook_directory"] == {"path": "incidents", "files": 2, "commit": base}
               assert [webhook["path"] for webhook in report["webhooks"]] == captures
@@ -123,6 +126,15 @@ jobs:
                   content = subprocess.check_output(["git", "show", base + ":" + webhook["path"]])
                   assert webhook["commit"] == base and webhook["sha256"] == hashlib.sha256(content).hexdigest()
               page, warning = [webhook["alerts"][0] for webhook in report["webhooks"]]
+              if env == "LOST":
+                  assert report["fail_on"] == "protected-removal" and outputs["protected-losses"] == "1"
+                  assert report["protected_receivers"] == ["payments-oncall", "payments-triage"]
+                  assert report["summary"]["protected_losses"] == 1
+                  assert page["removed_protected_receivers"] == ["payments-oncall"]
+                  assert warning["removed_protected_receivers"] == []
+              else:
+                  assert report["fail_on"] == "removal" and not outputs.get("protected-losses")
+                  assert "protected_receivers" not in report
               assert page["labels"]["severity"] == "page" and page["passed"] is passed
               assert page["added_receivers"] == ["payments-audit"] and page["removed_receivers"] == removed
               assert warning["labels"]["severity"] == "warning" and warning["changed"] is False
