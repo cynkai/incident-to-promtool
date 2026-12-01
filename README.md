@@ -58,12 +58,12 @@ To test alert flapping, run `incident-to-promtool demo --flapping`. Of the three
 
 ### Try the Alertmanager routing demo
 
-Replay a payment page and a warning before changing who handles them. The examples include a lost on-call route, a webhook redirected to staging and two overlapping routes that select the same receiver. With Python 3.10+ and Alertmanager's `amtool` on your PATH, run this from any directory. The package includes the alerts and all six configurations. [Get amtool](https://github.com/prometheus/alertmanager/releases/tag/v0.35.1)
+Replay a payment page and a warning before changing who handles them. The examples include a lost on-call route, a webhook redirected to staging and a webhook that stops sending recovery notifications. With Python 3.10+ and Alertmanager's `amtool` on your PATH, run this from any directory. The package includes the alerts and all seven configurations. [Get amtool](https://github.com/prometheus/alertmanager/releases/tag/v0.35.1)
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.10.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.11.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -73,6 +73,7 @@ incident-to-promtool demo --routing --output-dir routing-replay
 | Remove the audit copy | `payments-oncall` | Keep `payments-oncall` | Pass |
 | Remove the on-call notification webhook | `payments-oncall` | Keep configured integrations | Fail |
 | Redirect the on-call webhook to staging | `payments-oncall` | Keep the existing webhook destination | Fail |
+| Set the on-call webhook to `send_resolved: false` | `payments-oncall` | Keep recovery notifications on the existing destination | Fail |
 | Add an overlapping cluster route | `payments-oncall` twice | Catch increased duplicate matches | Fail |
 | Remove the webhook and add the overlapping route | `payments-oncall` twice | Check integrations and duplicate matches together | Fail both checks |
 
@@ -346,7 +347,7 @@ The payment demo compares two alerts. The original configuration routes the page
 | Stops at audit | `payments-audit` | `payments-oncall` | Unchanged | Fail |
 | Continues to the next route | `payments-audit` | None | Unchanged | Pass |
 
-By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. To require only specific receivers to keep their alerts, use `--fail-on protected-removal`. Use `--fail-on integration-removal` to check integration counts, or `--fail-on webhook-target-removal` to keep existing webhook destinations. Use `--fail-on duplicate-match-increase` to catch more routes selecting the same receiver for one alert. All modes exit **0** when the check passes and **2** when an input or the routing engine fails. A receiver rename counts as a removal and an addition.
+By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. To require only specific receivers to keep their alerts, use `--fail-on protected-removal`. Use `--fail-on integration-removal` to check integration counts, or `--fail-on webhook-target-removal` to keep existing webhook destinations. Use `--fail-on resolved-webhook-loss` to keep recovery notifications on their existing webhook destinations. Use `--fail-on duplicate-match-increase` to catch more routes selecting the same receiver for one alert. All modes exit **0** when the check passes and **2** when an input or the routing engine fails. A receiver rename counts as a removal and an addition.
 
 To read a config or capture from Git, add `--before-ref REF`, `--after-ref REF` or `--webhook-ref REF`. Paths paired with a ref are relative to the repository root. Other paths are read from the current directory, so you can compare a committed baseline against a local edit. Use `--repo DIR` for a different repository. Add `--changed-only` to show just the changed alert rows in Markdown while keeping each capture’s SHA-256 and the original alert indexes. The gate and totals still cover every alert. Use `--format json` when you need every alert row, input digest and resolved commit in a machine-readable report.
 
@@ -424,6 +425,20 @@ The integration count check passes. The command exits **1** because the target c
 
 For each receiver an alert previously matched, the check compares the configured `url` or `url_file` values in its `webhook_configs`. Reordering entries or adding a destination passes. Replacing an entry, removing one copy of a repeated target, or routing the alert away from a receiver with webhooks fails. Each value is compared as written after YAML decoding. A file reference and a literal URL are distinct. Changing the contents of a referenced file or HTTP authentication alone is outside this check. Replay runs offline.
 
+### Catch a webhook that stops sending recovery notifications
+
+The payment webhook can still page the on-call team when an incident starts, yet leave the team waiting for a recovery message after it ends. In the demo, the only edit is `send_resolved: false` on the existing webhook. From the exported `routing-replay/` directory, run both checks. [Get the demo files](#try-the-alertmanager-routing-demo)
+
+```sh
+incident-to-promtool compare-routing page.webhook.json warning.webhook.json \
+  --before with-webhook.yml --after firing-only.yml \
+  --fail-on webhook-target-removal --fail-on resolved-webhook-loss --changed-only
+```
+
+The destination check passes. The recovery check fails for the payment page because the number of webhook entries configured to send resolved notifications to its original destination fell from one to zero. The warning still passes. The command exits **1** and the demo exports `resolved-webhook-lost.json` and `resolved-webhook-lost.junit.xml`.
+
+For each captured alert, the check follows its baseline receivers and compares destinations configured to send resolved notifications. It counts repeated entries separately. Turning recovery on for another destination still leaves a loss at the original one. In Alertmanager 0.28.1 and 0.35.1, omitting the webhook’s `send_resolved` field enables recovery notifications. Setting it to `false` or explicitly to `null` disables them. When a mapping uses an anchor with `<<`, the routing checks apply it in source order, as Alertmanager does. A firing capture is enough to check the configuration. Replay runs offline and reports receiver names and counts.
+
 ### Catch overlapping routes to the same receiver
 
 The payment page matches one on-call route in `retire-audit.yml`. In `overlap.yml`, a new cluster route selects the same receiver and uses `continue: true`, so the page also matches the original route. The default receiver-set check passes. From the exported `routing-replay/` directory, run this check to see the increase. [Overlapping route configuration](demo/payment-routing-overlap.yml)
@@ -470,7 +485,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.10.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.11.0
         id: routes
         with:
           before: alertmanager.yml
@@ -496,7 +511,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.10.0`. Use `@v0.10` to follow patch releases in the 0.10 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.11.0`. Use `@v0.11` to follow patch releases in the 0.11 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -505,6 +520,8 @@ List one gate per line under `fail-on`, or use a single value. With multiple dis
 To check notification integrations, include `integration-removal` in `fail-on`. The Action output `integration-reductions` counts alerts with a reduction at a retained receiver. `integration-failures` counts alerts that failed this gate, including those that lost a receiver. Each affected alert counts once in each applicable output. [Replay the example locally](#catch-a-removed-notification-integration)
 
 To keep existing webhook destinations, add `webhook-target-removal` to `fail-on`. The output `webhook-target-failures` counts alerts that lost at least one baseline target occurrence. One page losing two destinations counts once. [Replay a webhook replacement](#catch-a-webhook-redirected-to-a-different-destination)
+
+To keep resolved notifications on the same webhook destinations, add `resolved-webhook-loss`. The output `resolved-webhook-failures` counts affected alerts. [Replay a firing-only webhook](#catch-a-webhook-that-stops-sending-recovery-notifications)
 
 To check for overlapping routes, include `duplicate-match-increase` in `fail-on`. The `duplicate-match-increases` output counts affected alerts, counting an alert once even if multiple receivers gain duplicate matches. The `changed` output still counts receiver-set changes. In the payment example these outputs are `1` and `0`, respectively. [Replay the overlap locally](#catch-overlapping-routes-to-the-same-receiver)
 
@@ -1825,6 +1842,8 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 수신자 이름이 그대로여도 결제 당직용 웹훅이 설정에서 빠질 수 있습니다. `--fail-on integration-removal`은 캡처한 경보가 기존 수신자를 잃거나, 계속 매칭되는 수신자에서 같은 종류의 알림 연동 수가 줄면 실패합니다. 결제 예제에서는 당직 수신자의 `webhook_configs`가 1개에서 0개로 줄어 호출만 실패하고 일반 경고는 통과합니다. [결제 웹훅 삭제 재현](#catch-a-removed-notification-integration)
 
 온콜 웹훅 하나의 주소만 스테이징 주소로 바꾸면 수신자 이름과 웹훅 개수는 그대로입니다. `--fail-on webhook-target-removal`은 결제 호출이 기존 목적지를 잃었다고 표시합니다. 보고서에는 해당 수신자와 개수만 기록합니다. [웹훅 목적지 변경 재현](#catch-a-webhook-redirected-to-a-different-destination)
+
+웹훅 주소를 유지하고 `send_resolved: false`로 바꾸면 장애 발생 알림은 계속 가지만 복구 알림이 끊깁니다. `--fail-on resolved-webhook-loss`는 기존 목적지에서 복구 알림을 잃는 경보를 PR에 표시합니다. [복구 알림 중단 재현](#catch-a-webhook-that-stops-sending-recovery-notifications)
 
 결제 호출 하나가 같은 당직 수신자의 두 경로에 걸리면 `--fail-on duplicate-match-increase`가 매칭 수 증가를 찾아냅니다. 이 사례를 재현하는 캡처를 만들 때 `--verify-config overlap.yml --verify-match-counts`를 지정하면, `cluster` 라벨을 빼서 매칭 수가 두 번에서 한 번으로 줄어드는 것도 확인할 수 있습니다. [겹치는 라우팅 규칙 재현](#catch-overlapping-routes-to-the-same-receiver)
 

@@ -122,7 +122,7 @@ class CompareRoutingActionTests(unittest.TestCase):
             self.assertEqual(output["value"], "${{ steps." + step_id + ".outputs." + name + " }}")
         self.assertEqual(set(self.metadata["outputs"]),
                          {"passed", "alerts", "changed", "removed-from", "protected-losses", "integration-reductions",
-                          "integration-failures", "duplicate-match-increases", "webhook-target-failures",
+                          "integration-failures", "duplicate-match-increases", "webhook-target-failures", "resolved-webhook-failures",
                           "failed-alerts", "report-path", "junit-path"})
 
     @unittest.skipUnless(AMTOOL, "needs amtool")
@@ -162,6 +162,39 @@ class CompareRoutingActionTests(unittest.TestCase):
         self.assertEqual(self.run_action(options, 2, private_values=private), {})
         self.assertEqual(set(self.runner.iterdir()), reports)
         self.assertEqual(self.summary.read_text(), "Earlier check\n")
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_disabling_resolved_notifications_fails_only_the_resolved_gate(self):
+        private = "private-payment-webhook"
+        default = self.checkout / "baseline.yml"
+        disabled = self.checkout / "candidate.yml"
+        sample = (ROOT / "demo/payment-routing-webhook.yml").read_text().replace("example.invalid", private + ".invalid")
+        default.write_text(sample)
+        disabled.write_text(sample.rstrip() + "\n        send_resolved: false\n")
+        gate = "resolved-webhook-loss"
+        for gates, before, after, failed in [(gate, default, disabled, 1), (gate, disabled, default, 0),
+                                             ("webhook-target-removal\n" + gate, default, disabled, 1)]:
+            with self.subTest(gates=gates, before=before.name):
+                self.summary.write_text("")
+                options = self.inputs(before=str(before), after=str(after), junit="true", **{"fail-on": gates})
+                outputs = self.run_action(options, failed, private_values=(private,))
+                report = Path(outputs.pop("report-path")).read_text()
+                xml = Path(outputs.pop("junit-path")).read_text()
+                expected = {"passed": str(not failed).lower(), "alerts": "2", "changed": "0",
+                            "removed-from": "0", "resolved-webhook-failures": str(failed)}
+                if "\n" in gates:
+                    expected.update({"failed-alerts": "1", "webhook-target-failures": "0"})
+                self.assertEqual(outputs, expected)
+                page, warning = [w["alerts"][0] for w in json.loads(report)["webhooks"]]
+                change = {"receiver": "payments-oncall", "before": 1, "after": 0, "removed": 1}
+                self.assertEqual(page["resolved_webhook_losses"], [change] if failed else [])
+                self.assertEqual(warning["resolved_webhook_losses"], [])
+                if "\n" in gates:
+                    self.assertEqual(page["failed_gates"], [gate])
+                self.assertEqual(ElementTree.fromstring(xml).get("failures"), str(failed))
+                full = self.summary.read_text()
+                self.assertIn(gate, full)
+                self.assertNotIn(private, report + xml + full + self.outputs.read_text())
 
     @unittest.skipUnless(AMTOOL, "needs amtool")
     def test_multiline_gates_report_overlapping_failures_once_and_expose_each_selected_output(self):

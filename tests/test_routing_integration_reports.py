@@ -118,3 +118,56 @@ class RoutingIntegrationReportTests(unittest.TestCase):
                             self.assertEqual(evidence["failed_gates"], gates if receiver == "audit" else [target_gate])
                         else:
                             self.assertEqual(failure.get("type"), target_gate)
+
+    def test_enabled_target_switch_with_equal_totals_shows_the_resolved_loss(self):
+        gate = "resolved-webhook-loss"
+        receiver = "<oncall&>"
+        endpoint = "https://alerts.example.invalid/private"
+        path_reference = "private/webhook-url"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            alerts = [{"labels": {"severity": severity}} for severity in ("page", "warning")]
+            (root / "capture.json").write_text(json.dumps({"alerts": alerts}))
+            for name, enabled in (("before.yml", True), ("after.yml", False)):
+                config = {
+                    "route": {"receiver": "triage", "routes": [
+                        {"receiver": receiver, "matchers": ['severity="page"']},
+                    ]},
+                    "receivers": [{"name": "triage"}, {"name": receiver, "webhook_configs": [
+                        {"url": endpoint, "send_resolved": enabled},
+                        {"url_file": path_reference, "send_resolved": not enabled},
+                    ]}],
+                }
+                (root / name).write_text(json.dumps(config))
+            for gates in ((gate,), ("webhook-target-removal", gate)):
+                with self.subTest(gates=gates):
+                    xml = root / f"report-{len(gates)}.xml"
+                    flags = [arg for selected in gates for arg in ("--fail-on", selected)]
+                    proc = subprocess.run([sys.executable, CLI, "compare-routing", "capture.json", "--before",
+                                           "before.yml", "--after", "after.yml", "--amtool", AMTOOL, *flags,
+                                           "--changed-only", "--junit-report", xml], cwd=root,
+                                          capture_output=True, text=True, timeout=30)
+                    self.assertEqual(proc.returncode, 1, proc.stderr or proc.stdout)
+                    document = xml.read_text()
+                    for secret in (endpoint, path_reference):
+                        self.assertNotIn(secret, proc.stdout + proc.stderr + document)
+                    self.assertNotIn(receiver, proc.stdout)
+                    markdown = unescape(proc.stdout)
+                    self.assertIn("1 of 2 alerts lost resolved notifications", markdown)
+                    self.assertIn("Webhooks losing resolved notifications", markdown)
+                    self.assertNotIn("| 2 |", markdown)
+                    detail = (f'"{receiver}" lost resolved notifications on 1 baseline webhook target '
+                              "(1 enabled before, 1 enabled after)")
+                    self.assertIn(detail, markdown)
+                    suites = ElementTree.fromstring(document)
+                    self.assertEqual((suites.get("tests"), suites.get("failures")), ("2", "1"))
+                    failure, = suites.findall(".//failure")
+                    self.assertIn(detail, failure.get("message"))
+                    row = json.loads(failure.text)
+                    self.assertEqual(row["resolved_webhook_losses"],
+                                     [{"receiver": receiver, "before": 1, "after": 1, "removed": 1}])
+                    if len(gates) == 2:
+                        self.assertEqual(row["failed_gates"], [gate])
+                        self.assertEqual(row["webhook_target_losses"], [])
+                    else:
+                        self.assertEqual(failure.get("type"), gate)

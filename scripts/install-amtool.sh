@@ -6,8 +6,8 @@ fail() {
     exit 1
 }
 
-if [[ $# -ne 2 || -z ${2:-} ]]; then
-    printf 'Usage: bash scripts/install-amtool.sh VERSION DESTINATION_DIR\n' >&2
+if [[ $# -lt 2 || $# -gt 3 || -z ${2:-} || ( $# -eq 3 && $3 != --with-alertmanager ) ]]; then
+    printf 'Usage: bash scripts/install-amtool.sh VERSION DESTINATION_DIR [--with-alertmanager]\n' >&2
     exit 2
 fi
 
@@ -31,9 +31,13 @@ done
 
 temporary=$(mktemp -d) || fail "could not make a temporary download directory"
 staged=
+tools_stage=
 cleanup() {
     if [[ -n $staged ]]; then
         rm -f -- "$staged"
+    fi
+    if [[ -n $tools_stage ]]; then
+        rm -rf -- "$tools_stage"
     fi
     rm -rf -- "$temporary"
 }
@@ -53,8 +57,22 @@ if ! (cd -- "$temporary" && printf '%s  amtool.tar.gz\n' "$sha256" | sha256sum -
     fail "SHA-256 verification failed for the Alertmanager v$version archive"
 fi
 
-tar --extract --gzip --file "$archive" --directory "$temporary" --strip-components=1 -- "$asset/amtool" \
-    || fail "could not extract amtool from the verified release archive"
+members=("$asset/amtool")
+if [[ ${3:-} == --with-alertmanager ]]; then
+    members+=("$asset/alertmanager")
+fi
+tar --extract --gzip --file "$archive" --directory "$temporary" --strip-components=1 -- "${members[@]}" \
+    || fail "could not extract binaries from the verified Alertmanager release archive"
+if [[ ${3:-} == --with-alertmanager ]]; then
+    # Publish the matched binaries together in a new or empty directory.
+    parent=$(dirname -- "$destination")
+    mkdir -p -- "$parent"
+    tools_stage=$(mktemp -d -- "$parent/.alertmanager-tools.XXXXXXXX")
+    install -m 0755 -- "$temporary/amtool" "$temporary/alertmanager" "$tools_stage/"
+    mv -T -- "$tools_stage" "$destination" || fail "could not install the tool pair into '$destination'"
+    tools_stage=
+    exit 0
+fi
 mkdir -p -- "$destination" || fail "could not create destination directory '$destination'"
 staged=$(mktemp -- "${destination%/}/.amtool.XXXXXXXX") || fail "could not stage amtool in '$destination'"
 install -m 0755 -- "$temporary/amtool" "$staged" || fail "could not prepare the amtool executable"

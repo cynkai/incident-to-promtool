@@ -11,8 +11,8 @@ class RuleScalar(str):
     """The original spelling, YAML tag and quoting of a native rule scalar."""
 
 
-def rule_yaml_types(yaml):
-    loader = rules_yaml_loader(yaml)
+def rule_yaml_types(yaml, *, merge_in_source_order=False):
+    loader = rules_yaml_loader(yaml, merge_in_source_order=merge_in_source_order)
 
     def read_scalar(reader, node):
         spelling = reader.construct_scalar(node)

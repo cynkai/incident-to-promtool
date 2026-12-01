@@ -58,6 +58,7 @@ class RoutingDemoTests(unittest.TestCase):
             "webhook-lost.json", "webhook-lost.junit.xml", "overlap.yml", "duplicate-match.json", "duplicate-match.junit.xml",
             "combined.json", "combined.junit.xml", "alerts.api.json", "api-capture.json", "api-replay.json",
             "api-replay.junit.xml", "replaced-webhook.yml", "webhook-replaced.json", "webhook-replaced.junit.xml",
+            "firing-only.yml", "resolved-webhook-lost.json", "resolved-webhook-lost.junit.xml",
         })
         self.assertEqual((saved / "review.md").read_bytes(), markdown)
 
@@ -100,21 +101,34 @@ class RoutingDemoTests(unittest.TestCase):
                 self.assertEqual((saved / xml).read_bytes(), (saved / (stem + ".junit.xml")).read_bytes())
         self.assertIn(b"webhook_configs", markdown)
         self.assertIn(b"matched twice", markdown)
-        for stem, after, second_gate in (("combined", "overlap.yml", "duplicate-match-increase"),
-                                         ("webhook-replaced", "replaced-webhook.yml", "webhook-target-removal")):
+        for stem, after, first_gate, second_gate in (
+            ("combined", "overlap.yml", "integration-removal", "duplicate-match-increase"),
+            ("webhook-replaced", "replaced-webhook.yml", "integration-removal", "webhook-target-removal"),
+            ("resolved-webhook-lost", "firing-only.yml", "webhook-target-removal", "resolved-webhook-loss"),
+        ):
             with self.subTest(second_gate=second_gate):
                 xml = stem + "-replay.xml"
                 replay = self.cli("compare-routing", *captures, "--before", "with-webhook.yml", "--after", after,
-                                  "--fail-on", "integration-removal", "--fail-on", second_gate,
+                                  "--fail-on", first_gate, "--fail-on", second_gate,
                                   "--format", "json", "--junit-report", xml,
                                   cwd=saved, amtool=str(Path(AMTOOL).resolve()), status=1)
                 self.assertEqual(replay, (saved / (stem + ".json")).read_bytes())
                 self.assertEqual((saved / xml).read_bytes(), (saved / (stem + ".junit.xml")).read_bytes())
                 self.assertEqual(json.loads(replay)["summary"]["failed_alerts"], 1)
         self.assertIn(b"1 of 2 alerts fails", markdown)
-        for name in ("review.md", "webhook-replaced.json", "webhook-replaced.junit.xml"):
+        for name in ("review.md", "webhook-replaced.json", "webhook-replaced.junit.xml",
+                     "resolved-webhook-lost.json", "resolved-webhook-lost.junit.xml"):
             self.assertNotIn(b"example.invalid", (saved / name).read_bytes(), name)
         self.assertIn(b"integration count check passes", markdown)
+        self.assertIn(b"send_resolved: false", markdown)
+        recovery = json.loads((saved / "resolved-webhook-lost.json").read_bytes())
+        self.assertEqual(recovery["summary"], {"alerts": 2, "changed": 0, "removed_from": 0, "failed_alerts": 1,
+                                               "webhook_target_failures": 0, "resolved_webhook_failures": 1})
+        page, warning = (hook["alerts"][0] for hook in recovery["webhooks"])
+        self.assertEqual(page["failed_gates"], ["resolved-webhook-loss"])
+        self.assertEqual(page["resolved_webhook_losses"], [{"receiver": "payments-oncall", "before": 1, "after": 0,
+                                                           "removed": 1}])
+        self.assertTrue(warning["passed"])
 
         prepared = self.cli("prepare-routing-capture", "alerts.api.json", "--input-format", "alertmanager-api",
                             "--verify-api-receivers", "retire-audit.yml", "--keep-label", "alertname",

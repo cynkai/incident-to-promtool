@@ -273,6 +273,31 @@ class RoutingActionSummaryTests(unittest.TestCase):
         self.assertIn("alert 26. Failed webhook-target-removal", second)
         self.assertIn("lost 1 baseline webhook target", second)
 
+    def test_compact_summary_highlights_resolved_notification_loss_and_preserves_tiny_budget(self):
+        gate = "resolved-webhook-loss"
+        allowed = row(1, removed=["retired"])
+        allowed.update(passed=True, resolved_webhook_losses=[])
+        loss = row(2)
+        loss.update(passed=False, resolved_webhook_losses=[{"receiver": "audit", "before": 2, "after": 2, "removed": 1}])
+        data = report([allowed, loss])
+        data.update(fail_on=gate, passed=False)
+        data["summary"]["resolved_webhook_failures"] = 1
+        log = self.publish(data, summary.SUMMARY_BYTES + 1)
+        self.assertIn("1 lost at least one webhook target for resolved notifications", log)
+        lines = [unescape(line) for line in self.path.read_text().splitlines() if line.startswith("- ")]
+        self.assertIn("alert 2.", lines[0])
+        self.assertIn("resolved notifications", lines[0])
+        self.assertIn("2 enabled before, 2 enabled after", lines[0])
+        self.assertIn("alert 1.", lines[1])
+
+        prefix = b"x" * (summary.SUMMARY_BYTES - 32)
+        self.path.write_bytes(prefix)
+        self.publish(data, summary.SUMMARY_BYTES + 1)
+        document = self.path.read_bytes()
+        self.assertTrue(document.startswith(prefix))
+        self.assertLessEqual(len(document), summary.SUMMARY_BYTES)
+        self.assertIn(b"1/2 failed", document[len(prefix):])
+
     def test_compact_summary_puts_late_protected_losses_before_allowed_removals(self):
         oncall = "zz-당직"
         alerts = [row(n, removed=["retired chat"]) for n in range(1, 26)]

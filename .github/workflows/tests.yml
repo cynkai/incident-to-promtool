@@ -28,11 +28,12 @@ jobs:
         env:
           VERSION: ${{ matrix.version }}
         run: bash scripts/install-promtool.sh "$VERSION" "$RUNNER_TEMP"
-      - name: Download and verify amtool
+      - name: Download and verify the matching Alertmanager server and amtool
         env:
           VERSION: ${{ matrix.amtool }}
         run: |
-          bash scripts/install-amtool.sh "$VERSION" "$RUNNER_TEMP"
+          bash scripts/install-amtool.sh "$VERSION" "$RUNNER_TEMP/alertmanager-tools" --with-alertmanager
+          ln -s "$RUNNER_TEMP/alertmanager-tools/amtool" "$RUNNER_TEMP/amtool"
           "$RUNNER_TEMP/amtool" --version | grep -F "amtool, version $VERSION ("
       - name: Set up test environment
         run: |
@@ -196,6 +197,7 @@ jobs:
           fail-on: |
             integration-removal
             webhook-target-removal
+            resolved-webhook-loss
           amtool: ${{ runner.temp }}/amtool
           junit: 'true'
       - name: Verify which routing checks failed for the payment page
@@ -226,18 +228,21 @@ jobs:
 
           replaced = json.loads(os.environ["REPLACED_OUTPUTS"])
           assert replaced["webhook-target-failures"] == replaced["failed-alerts"] == "1"
+          assert replaced["resolved-webhook-failures"] == "1"
           assert replaced["integration-failures"] == replaced["changed"] == "0"
           document = Path(replaced["report-path"]).read_bytes()
           xml = Path(replaced["junit-path"]).read_bytes()
           assert b"example.invalid" not in document + xml
           page, warning = json.loads(document)["webhooks"][0]["alerts"]
-          assert page["failed_gates"] == ["webhook-target-removal"] and warning["passed"]
+          assert page["failed_gates"] == ["webhook-target-removal", "resolved-webhook-loss"] and warning["passed"]
           assert page["webhook_target_losses"] == [{"receiver": "payments-oncall", "before": 1, "after": 1, "removed": 1}]
+          assert page["resolved_webhook_losses"] == page["webhook_target_losses"]
           assert ElementTree.fromstring(xml).get("failures") == "1"
           PY
       - name: Run tests
         env:
           AMTOOL: ${{ runner.temp }}/amtool
+          ALERTMANAGER: ${{ runner.temp }}/alertmanager-tools/alertmanager
         run: |
           PROMTOOL="$RUNNER_TEMP/promtool" "$RUNNER_TEMP/test-venv/bin/python" -m unittest discover -s tests -v
       - name: Run the quickstart from outside the checkout
@@ -428,6 +433,7 @@ jobs:
               check_case duplicate-match retire-audit.yml overlap.yml 1 --fail-on duplicate-match-increase
               check_case combined with-webhook.yml overlap.yml 1 --fail-on integration-removal --fail-on duplicate-match-increase
               check_case webhook-replaced with-webhook.yml replaced-webhook.yml 1 --fail-on integration-removal --fail-on webhook-target-removal
+              check_case resolved-webhook-lost with-webhook.yml firing-only.yml 1 --fail-on webhook-target-removal --fail-on resolved-webhook-loss
               "$routing_cli" prepare-routing-capture - --input-format alertmanager-api --verify-api-receivers retire-audit.yml \
                 --keep-label alertname --keep-label severity --amtool "$RUNNER_TEMP/amtool" < alerts.api.json > ../api-capture.json
               cmp -- api-capture.json ../api-capture.json

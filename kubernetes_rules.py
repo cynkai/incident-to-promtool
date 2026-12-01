@@ -8,7 +8,7 @@ LIST_GVK = ("v1", "List")
 _BLANK_DOCUMENT = object()
 
 
-def rules_yaml_loader(yaml, *, preserve_scalars=False, mark_blank_documents=False):
+def rules_yaml_loader(yaml, *, preserve_scalars=False, mark_blank_documents=False, merge_in_source_order=False):
     class RulesLoader(yaml.SafeLoader):
         def __init__(self, stream):
             super().__init__(stream)
@@ -43,7 +43,7 @@ def rules_yaml_loader(yaml, *, preserve_scalars=False, mark_blank_documents=Fals
                     key = key_node.value
                 else:
                     key = self.construct_object(key_node)
-                if key in keys:
+                if key in keys and not (merge_in_source_order and key is merge_key):
                     display = "<<" if key is merge_key else key
                     raise yaml.constructor.ConstructorError(
                         None, None, f"duplicate mapping key {display!r}", key_node.start_mark,
@@ -52,6 +52,18 @@ def rules_yaml_loader(yaml, *, preserve_scalars=False, mark_blank_documents=Fals
 
             self.flattening.add(node)
             try:
+                if merge_in_source_order and merge_key in keys:
+                    # Alertmanager applies each << where it appears, even when several occur.
+                    # Expand one merge at a time with SafeLoader's alias and sequence handling.
+                    pairs = []
+                    for key_node, value_node in node.value:
+                        if key_node.tag == "tag:yaml.org,2002:merge":
+                            inherited = yaml.MappingNode(node.tag, [(key_node, value_node)], start_mark=node.start_mark)
+                            super().flatten_mapping(inherited)
+                            pairs.extend(inherited.value)
+                        else:
+                            pairs.append((key_node, value_node))
+                    node.value = pairs
                 super().flatten_mapping(node)
             finally:
                 self.flattening.remove(node)

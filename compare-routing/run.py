@@ -84,6 +84,8 @@ def main():
             counts["duplicate_match_increases"] = summary["duplicate_match_increases"]
         if "webhook-target-removal" in gates:
             counts["webhook_target_failures"] = summary["webhook_target_failures"]
+        if "resolved-webhook-loss" in gates:
+            counts["resolved_webhook_failures"] = summary["resolved_webhook_failures"]
         if any(type(value) is not int or value < 0 for value in counts.values()):
             raise ValueError("the comparison did not produce valid alert counts")
         # Reserve the public name only after input discovery and report validation.

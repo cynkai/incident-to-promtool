@@ -5,6 +5,8 @@ from pathlib import Path
 import shutil
 import sys
 
+from alertmanager_routing import ROUTING_GATE_COUNTS
+
 from . import run_demo_cli, sample_files
 from .export_example import export_example
 
@@ -18,6 +20,7 @@ INPUTS = {
     "retire-audit.yml": "payment-routing.yml",
     "with-webhook.yml": "payment-routing-webhook.yml",
     "replaced-webhook.yml": "payment-routing-webhook-replaced.yml",
+    "firing-only.yml": "payment-routing-webhook-firing-only.yml",
     "overlap.yml": "payment-routing-overlap.yml",
 }
 ONCALL = "payments-oncall"
@@ -63,17 +66,25 @@ def replay_api_snapshot(workspace, amtool):
     return (fixture, *files)
 
 
-def replay_webhook_replacement(workspace, amtool):
-    gate = "webhook-target-removal"
-    report, files = replay_change(workspace, amtool, "webhook-replaced", "with-webhook.yml", "replaced-webhook.yml",
-                                  ["--fail-on", "integration-removal", "--fail-on", gate], 1)
-    page, warning = (capture["alerts"][0] for capture in report["webhooks"])
-    summary = report["summary"]
-    loss = {"receiver": ONCALL, "before": 1, "after": 1, "removed": 1}
-    if (page["failed_gates"] != [gate] or page["webhook_target_losses"] != [loss] or not warning["passed"]
-            or summary["webhook_target_failures"] != 1 or summary["integration_failures"] or summary["changed"]):
-        raise ValueError("the webhook replacement did not reproduce the loss of the original on-call destination")
-    return files
+def replay_webhook_settings(workspace, amtool):
+    outputs = []
+    for stem, candidate, passing_gate, failing_gate, field, remaining in (
+        ("webhook-replaced", "replaced-webhook.yml", "integration-removal", "webhook-target-removal",
+         "webhook_target_losses", 1),
+        ("resolved-webhook-lost", "firing-only.yml", "webhook-target-removal", "resolved-webhook-loss",
+         "resolved_webhook_losses", 0),
+    ):
+        report, files = replay_change(workspace, amtool, stem, "with-webhook.yml", candidate,
+                                      ["--fail-on", passing_gate, "--fail-on", failing_gate], 1)
+        page, warning = (capture["alerts"][0] for capture in report["webhooks"])
+        summary = report["summary"]
+        loss = {"receiver": ONCALL, "before": 1, "after": remaining, "removed": 1}
+        if (page["failed_gates"] != [failing_gate] or page[field] != [loss] or not warning["passed"]
+                or summary[ROUTING_GATE_COUNTS[failing_gate]] != 1 or summary[ROUTING_GATE_COUNTS[passing_gate]]
+                or summary["failed_alerts"] != 1 or summary["changed"]):
+            raise ValueError(f"{candidate} did not produce the expected on-call webhook evidence")
+        outputs.extend(files)
+    return outputs
 
 
 def run_routing_demo(workspace, amtool, destination):
@@ -146,10 +157,12 @@ def run_routing_demo(workspace, amtool, destination):
     lines.extend(["", f"When both changes ship together, {summary['failed_alerts']} of {summary['alerts']} alerts fails. "
                   f"The payment page loses its webhook and matches `{ONCALL}` twice. The warning passes."])
     outputs.extend(files)
-    outputs.extend(replay_webhook_replacement(workspace, amtool))
+    outputs.extend(replay_webhook_settings(workspace, amtool))
     lines.extend(["", f"Replacing the destination keeps one webhook on `{ONCALL}`. The integration count check passes. "
                   "The webhook target check fails for the payment page because its original destination is gone. "
                   "The warning passes."])
+    lines.extend(["", f"Setting `send_resolved: false` keeps the firing notification on the same `{ONCALL}` webhook. "
+                  "The page loses its configured recovery notification. The warning still passes."])
     outputs.extend(replay_api_snapshot(workspace, amtool))
     lines.extend(["", "### Start with an Alertmanager API snapshot", "",
                   "`retire-audit.yml` matched the recorded receivers for both alerts in `alerts.api.json`. "

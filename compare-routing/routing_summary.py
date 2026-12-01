@@ -7,7 +7,7 @@ import sys
 
 from alertmanager_routing import (
     ROUTING_GATE_COUNTS, comparison_markdown, integration_reduction_text, match_count_change_text, receiver_names,
-    routing_row_changed, webhook_target_loss_text,
+    resolved_webhook_loss_text, routing_row_changed, webhook_target_loss_text,
 )
 from candidate_review_report import code
 from step_summary import excerpt
@@ -47,7 +47,8 @@ def changed_alerts(report):
     for priority in range(highest_priority, -1, -1):
         for webhook, alert in rows():
             detail = (alert.get("removed_protected_receivers") or alert.get("integration_reductions")
-                      or alert.get("duplicate_match_increases") or alert.get("webhook_target_losses"))
+                      or alert.get("duplicate_match_increases") or alert.get("webhook_target_losses")
+                      or alert.get("resolved_webhook_losses"))
             rank = 2 if detail else int(bool(alert["removed_receivers"]))
             if rank == priority and routing_row_changed(alert):
                 yield webhook, alert
@@ -88,6 +89,7 @@ def compact_summary(report, verdict, budget):
     integration_failures = report["summary"].get("integration_failures")
     duplicate_increases = report["summary"].get("duplicate_match_increases")
     target_failures = report["summary"].get("webhook_target_failures")
+    resolved_failures = report["summary"].get("resolved_webhook_failures")
 
     def footer(shown):
         omitted = total - shown
@@ -115,12 +117,13 @@ def compact_summary(report, verdict, budget):
             reduced = report["summary"]["integration_reductions"]
             counted = f"{outcome}. {integration_failures}/{total} failed, {reduced} with fewer integrations.\n".encode()
             alternatives.extend([counted + footer(0), counted, f"{outcome}. {integration_failures}/{total} failed.\n".encode()])
-        elif duplicate_increases is not None:
-            counted = f"{outcome}. {duplicate_increases}/{total} had increased duplicate route matches.\n".encode()
-            alternatives.extend([counted + footer(0), counted, f"{outcome}. {duplicate_increases}/{total} failed.\n".encode()])
-        elif target_failures is not None:
-            counted = f"{outcome}. {target_failures}/{total} lost a baseline webhook target.\n".encode()
-            alternatives.extend([counted + footer(0), counted, f"{outcome}. {target_failures}/{total} failed.\n".encode()])
+        else:
+            for failures, reason in ((duplicate_increases, "had increased duplicate route matches"),
+                                     (target_failures, "lost a baseline webhook target"),
+                                     (resolved_failures, "lost a webhook target for resolved notifications")):
+                if failures is not None:
+                    counted = f"{outcome}. {failures}/{total} {reason}.\n".encode()
+                    alternatives.extend([counted + footer(0), counted, f"{outcome}. {failures}/{total} failed.\n".encode()])
         alternatives.extend([f"{outcome}. See `report-path` for the full report.\n".encode(), f"{outcome}.\n".encode()])
         for short in alternatives:
             if len(short) <= budget:
@@ -140,7 +143,8 @@ def compact_summary(report, verdict, budget):
             skip_allowed = failed_alerts and row["passed"]
         else:
             skip_allowed = ((protected_losses and not protected)
-                            or ((integration_failures or duplicate_increases or target_failures) and row["passed"]))
+                            or ((integration_failures or duplicate_increases or target_failures or resolved_failures)
+                                and row["passed"]))
         if not shown and skip_allowed:
             break
         failed_gates = row.get("failed_gates")
@@ -152,6 +156,8 @@ def compact_summary(report, verdict, budget):
             detail += f"Fewer integrations on {preview_count_change(reductions, integration_reduction_text)}. "
         if row.get("webhook_target_losses"):
             detail += preview_count_change(row["webhook_target_losses"], webhook_target_loss_text) + ". "
+        if row.get("resolved_webhook_losses"):
+            detail += preview_count_change(row["resolved_webhook_losses"], resolved_webhook_loss_text) + ". "
         if row.get("before_match_counts") != row.get("after_match_counts"):
             detail += preview_match_delta(row)
         entry = (f"\n- **{result}** · {code(excerpt(path, 160))}{revision}, alert {row['index']}. {detail}"
@@ -193,6 +199,8 @@ def publish_summary(report, *, report_bytes=0):
         verdict += f" {counts['duplicate_match_increases']} had increased duplicate route matches."
     if "webhook_target_failures" in counts:
         verdict += f" {counts['webhook_target_failures']} lost at least one baseline webhook target."
+    if "resolved_webhook_failures" in counts:
+        verdict += f" {counts['resolved_webhook_failures']} lost at least one webhook target for resolved notifications."
     print(verdict)
     destination = os.environ.get("GITHUB_STEP_SUMMARY")
     if not destination:
