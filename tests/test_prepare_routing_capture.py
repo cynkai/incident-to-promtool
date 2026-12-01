@@ -101,6 +101,35 @@ class PrepareRoutingCaptureTests(unittest.TestCase):
                 self.assertEqual(self.output.read_bytes(), b"keep this file")
                 self.assertEqual(self.source.read_bytes(), original)
 
+    def test_verify_match_counts_requires_at_least_one_verification_config(self):
+        result = self.prepare("--verify-match-counts", "--output", self.output, status=2, no_site=True)
+        self.assertIn("--verify-match-counts requires --verify-config", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(HAS_ENGINE, "needs amtool and PyYAML")
+    def test_count_verification_blocks_both_lost_and_extra_matches_for_the_same_receiver(self):
+        paging = {"receiver": "pager", "matchers": ['severity="page"']}
+        single = self.config("single.yml", [paging])
+        for matcher, before, after in [('tenant!=""', 2, 1), ('tenant=""', 1, 2)]:
+            with self.subTest(matcher=matcher):
+                extra = {"receiver": "pager", "matchers": ['severity="page"', matcher], "continue": True}
+                double = self.config("overlap.yml", [extra, paging])
+                options = ("--keep-label", "severity", "--verify-config", single, "--verify-config", double,
+                           "--amtool", AMTOOL)
+                projected = self.prepare(*options)
+                self.assertEqual(json.loads(projected.stdout)["alerts"][1]["labels"], {"severity": "page"})
+
+                result = self.prepare(*options, "--verify-match-counts", "--output", self.output, status=1)
+                self.assertIn("overlap.yml, alert 2", result.stderr)
+                self.assertIn(f'receiver match counts changed from {{"pager": {before}}} to {{"pager": {after}}}',
+                              result.stderr)
+                self.assertNotIn("private-customer-id", result.stderr)
+                self.assertFalse(self.output.exists())
+
+                kept = self.prepare(*options, "--keep-label", "tenant", "--verify-match-counts")
+                self.assertEqual(json.loads(kept.stdout)["alerts"][1]["labels"],
+                                 {"severity": "page", "tenant": self.page["tenant"]})
+
     @unittest.skipUnless(HAS_ENGINE, "needs amtool and PyYAML")
     def test_verified_projection_replays_the_same_receiver_diffs_and_junit_verdicts(self):
         before = self.config("old config.yml", [{"receiver": "pager", "matchers": ['severity="page"']}])

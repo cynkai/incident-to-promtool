@@ -120,7 +120,37 @@ class CompareRoutingActionTests(unittest.TestCase):
             self.assertEqual(output["value"], "${{ steps." + step_id + ".outputs." + name + " }}")
         self.assertEqual(set(self.metadata["outputs"]),
                          {"passed", "alerts", "changed", "removed-from", "protected-losses", "integration-reductions",
-                          "integration-failures", "report-path", "junit-path"})
+                          "integration-failures", "duplicate-match-increases", "report-path", "junit-path"})
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_duplicate_match_increase_and_cleanup_are_visible_with_the_same_receiver_set(self):
+        duplicate = self.checkout / "two routes.yml"
+        duplicate.write_text((self.checkout / self.after).read_text().replace("receiver: payments-audit",
+                                                                              "receiver: payments-oncall"))
+        for before, after, failed, old, new in ((self.before, duplicate.name, 1, 1, 2),
+                                                (duplicate.name, self.before, 0, 2, 1)):
+            with self.subTest(before=before):
+                self.summary.write_text("")
+                outputs = self.run_action(self.inputs(before=before, after=after, junit="true",
+                                                      **{"fail-on": "duplicate-match-increase"}), failed)
+                report = json.loads(Path(outputs.pop("report-path")).read_bytes())
+                junit = ElementTree.parse(outputs.pop("junit-path")).getroot()
+                self.assertEqual(outputs, {"passed": str(not failed).lower(), "alerts": "2", "changed": "0",
+                                           "removed-from": "0", "duplicate-match-increases": str(failed)})
+                page, warning = [capture["alerts"][0] for capture in report["webhooks"]]
+                self.assertEqual(page["before_match_counts"], {"payments-oncall": old})
+                self.assertEqual(page["after_match_counts"], {"payments-oncall": new})
+                self.assertEqual(warning["duplicate_match_increases"], [])
+                full = unescape(self.summary.read_text())
+                self.assertIn(f'"payments-oncall" × {old}', full)
+                self.assertIn(f'"payments-oncall" × {new}', full)
+                self.assertEqual(junit.get("failures"), str(failed))
+                evidence = junit.find(".//testcase/failure" if failed else ".//testcase/system-out")
+                self.assertIsNotNone(evidence)
+                self.assertEqual(json.loads(evidence.text), page)
+                if failed:
+                    self.assertIn('"payments-oncall" 1 → 2', evidence.get("message"))
+                    self.assertIn('"payments-oncall" 1 → 2', full)
 
     @unittest.skipUnless(AMTOOL, "needs amtool")
     def test_integration_gate_reports_an_unchanged_receiver_and_counts_an_overlapping_loss_once(self):

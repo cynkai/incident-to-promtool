@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import sys
 
-from alertmanager_routing import comparison_markdown, integration_reduction_text, receiver_names
+from alertmanager_routing import (
+    comparison_markdown, integration_reduction_text, match_count_change_text, receiver_names, routing_row_changed,
+)
 from candidate_review_report import code
 from step_summary import excerpt
 
@@ -15,14 +17,15 @@ MAX_EXAMPLES = 20
 
 
 def changed_alerts(report):
-    # Detailed losses come first, followed by other receiver removals and additions.
-    highest_priority = 2 if report["fail_on"] in ("protected-removal", "integration-removal") else 1
+    # Show gate-specific failures before other receiver removals and allowed changes.
+    highest_priority = 1 if report["fail_on"] in ("any-change", "removal") else 2
     for priority in range(highest_priority, -1, -1):
         for webhook in report["webhooks"]:
             for alert in webhook["alerts"]:
-                detailed_loss = alert.get("removed_protected_receivers") or alert.get("integration_reductions")
-                rank = 2 if detailed_loss else int(bool(alert["removed_receivers"]))
-                if rank == priority and (alert["changed"] or detailed_loss):
+                detail = (alert.get("removed_protected_receivers") or alert.get("integration_reductions")
+                          or alert.get("duplicate_match_increases"))
+                rank = 2 if detail else int(bool(alert["removed_receivers"]))
+                if rank == priority and routing_row_changed(alert):
                     yield webhook, alert
 
 
@@ -33,19 +36,32 @@ def preview_receivers(names):
     return preview
 
 
-def preview_reduction(reductions):
-    first = reductions[0]
-    preview = code(integration_reduction_text({**first, "receiver": excerpt(first["receiver"], 40),
-                                               "integration": excerpt(first["integration"], 40)}))
-    if len(reductions) > 1:
-        preview += f" (+{len(reductions) - 1} more)"
-    return f"Fewer integrations on {preview}. "
+def preview_count_change(changes, render):
+    first = dict(changes[0])
+    first["receiver"] = excerpt(first["receiver"], 40)
+    if "integration" in first:
+        first["integration"] = excerpt(first["integration"], 40)
+    preview = code(render(first))
+    if len(changes) > 1:
+        preview += f" (+{len(changes) - 1} more)"
+    return preview
+
+
+def preview_match_delta(row):
+    increases = row["duplicate_match_increases"]
+    if increases:
+        return f"Increased duplicate route matches for {preview_count_change(increases, match_count_change_text)}. "
+    before, after = row["before_match_counts"], row["after_match_counts"]
+    changes = [{"receiver": name, "before": before.get(name, 0), "after": after.get(name, 0)}
+               for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)]
+    return f"Route match counts changed for {preview_count_change(changes, match_count_change_text)}. "
 
 
 def compact_summary(report, verdict, budget):
     total = report["summary"]["alerts"]
     protected_losses = report["summary"].get("protected_losses")
     integration_failures = report["summary"].get("integration_failures")
+    duplicate_increases = report["summary"].get("duplicate_match_increases")
 
     def footer(shown):
         omitted = total - shown
@@ -67,6 +83,9 @@ def compact_summary(report, verdict, budget):
             reduced = report["summary"]["integration_reductions"]
             counted = f"{outcome}. {integration_failures}/{total} failed, {reduced} with fewer integrations.\n".encode()
             alternatives.extend([counted + footer(0), counted, f"{outcome}. {integration_failures}/{total} failed.\n".encode()])
+        if duplicate_increases is not None:
+            counted = f"{outcome}. {duplicate_increases}/{total} had increased duplicate route matches.\n".encode()
+            alternatives.extend([counted + footer(0), counted, f"{outcome}. {duplicate_increases}/{total} failed.\n".encode()])
         alternatives.extend([f"{outcome}. See `report-path` for the full report.\n".encode(), f"{outcome}.\n".encode()])
         for short in alternatives:
             if len(short) <= budget:
@@ -82,16 +101,19 @@ def compact_summary(report, verdict, budget):
         protected = row.get("removed_protected_receivers")
         reductions = row.get("integration_reductions")
         # Keep the failure count if none of its examples fit the remaining space.
-        if not shown and ((protected_losses and not protected) or (integration_failures and row["passed"])):
+        skip_allowed = (integration_failures or duplicate_increases) and row["passed"]
+        if not shown and ((protected_losses and not protected) or skip_allowed):
             break
         detail = f"Lost {preview_receivers(protected)} (protected). " if protected else ""
         if reductions:
-            detail = preview_reduction(reductions)
+            detail = f"Fewer integrations on {preview_count_change(reductions, integration_reduction_text)}. "
+        if "duplicate_match_increases" in row:
+            detail = preview_match_delta(row)
         entry = (f"\n- **{result}** · {code(excerpt(path, 160))}{revision}, alert {row['index']}. {detail}"
                  f"Removed {preview_receivers(row['removed_receivers'])}. "
                  f"Added {preview_receivers(row['added_receivers'])}.\n").encode()
         remaining = budget - len(body) - reserved
-        if (protected or reductions) and len(entry) > remaining:
+        if detail and not row["passed"] and len(entry) > remaining:
             if protected:
                 name = receiver_names([excerpt(protected[0], 32)])
                 detail = f"Lost {name} (protected)."
@@ -114,6 +136,8 @@ def publish_summary(report, *, report_bytes=0):
     if "integration_failures" in counts:
         verdict += (f" {counts['integration_reductions']} saw fewer integrations on retained receivers. "
                     f"{counts['integration_failures']} failed the gate.")
+    if "duplicate_match_increases" in counts:
+        verdict += f" {counts['duplicate_match_increases']} had increased duplicate route matches."
     print(verdict)
     destination = os.environ.get("GITHUB_STEP_SUMMARY")
     if not destination:

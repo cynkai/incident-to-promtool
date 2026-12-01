@@ -352,6 +352,15 @@ jobs:
               check_case oncall-lost baseline.yml stop.yml 1 "${protect[@]}"
               check_case audit-retired baseline.yml retire-audit.yml 0 "${protect[@]}"
               check_case webhook-lost with-webhook.yml retire-audit.yml 1 --fail-on integration-removal
+              check_case duplicate-match retire-audit.yml overlap.yml 1 --fail-on duplicate-match-increase
+              strict_capture=("$routing_cli" prepare-routing-capture page.webhook.json
+                              --verify-config overlap.yml --amtool "$RUNNER_TEMP/amtool"
+                              --verify-match-counts --keep-label alertname --keep-label severity)
+              status=0
+              "${strict_capture[@]}" --output ../lost-overlap.json || status=$?
+              test "$status" -eq 1
+              test ! -e ../lost-overlap.json
+              "${strict_capture[@]}" --keep-label cluster --output ../kept-overlap.json
             )
             webhook="$GITHUB_WORKSPACE/demo/alertmanager.webhook.json"
             original="$GITHUB_WORKSPACE/demo/payment-routing.yml"

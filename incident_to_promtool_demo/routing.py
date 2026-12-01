@@ -16,6 +16,7 @@ INPUTS = {
     "stop.yml": "payment-routing-stop.yml",
     "retire-audit.yml": "payment-routing.yml",
     "with-webhook.yml": "payment-routing-webhook.yml",
+    "overlap.yml": "payment-routing-overlap.yml",
 }
 ONCALL = "payments-oncall"
 AUDIT = "payments-audit"
@@ -50,7 +51,7 @@ def run_routing_demo(workspace, amtool, destination):
 
     lines = [
         "## Payment on-call routing replay", "",
-        "Replay the payment page and warning with `payments-oncall` protected.", "",
+        "The first two changes test whether the payment page keeps its on-call receiver.", "",
         "| Proposed change | Page receivers before | Page receivers after | Alerts checked | Alerts losing on-call | Gate |",
         "| --- | --- | --- | ---: | ---: | --- |",
     ]
@@ -78,18 +79,25 @@ def run_routing_demo(workspace, amtool, destination):
         outputs.extend(files)
     lines.extend(["", f"The warning kept `{TRIAGE}` in both comparisons."])
 
-    report, files = replay_change(workspace, amtool, "webhook-lost", "with-webhook.yml", "retire-audit.yml",
-                                  ["--fail-on", "integration-removal"], 1)
-    page, warning = (capture["alerts"][0] for capture in report["webhooks"])
-    reduction = {"receiver": ONCALL, "integration": "webhook_configs", "before": 1, "after": 0}
-    if (page["before_receivers"] != [ONCALL] or page["after_receivers"] != [ONCALL]
-            or page["integration_reductions"] != [reduction] or page["passed"] or not warning["passed"]
-            or report["summary"]["integration_failures"] != 1 or report["summary"]["changed"] != 0):
-        raise ValueError("the webhook removal did not reproduce the expected payment routing evidence")
-    outputs.extend(files)
-    lines.extend(["", "### Remove the on-call notification webhook", "",
-                  f"The page still selects `{ONCALL}`, but its `webhook_configs` count falls from 1 to 0. "
-                  "The integration-removal check fails for the page and passes for the warning."])
+    lines.extend(["", "### Changes that keep the same receiver names", "",
+                  "| Proposed change | Payment page | Payment warning |",
+                  "| --- | --- | --- |"])
+    for stem, before, after, gate, field, evidence, change, page_result in (
+        ("webhook-lost", "with-webhook.yml", "retire-audit.yml", "integration-removal", "integration_reductions",
+         {"receiver": ONCALL, "integration": "webhook_configs", "before": 1, "after": 0},
+         "Remove the on-call notification webhook", "Fail · `webhook_configs` fell from 1 to 0"),
+        ("duplicate-match", "retire-audit.yml", "overlap.yml", "duplicate-match-increase", "duplicate_match_increases",
+         {"receiver": ONCALL, "before": 1, "after": 2},
+         "Add an overlapping on-call route", "Fail · `payments-oncall` matched twice, up from once"),
+    ):
+        report, files = replay_change(workspace, amtool, stem, before, after, ["--fail-on", gate], 1)
+        page, warning = (capture["alerts"][0] for capture in report["webhooks"])
+        if (report["summary"]["changed"] != 0 or page["after_receivers"] != [ONCALL]
+                or page[field] != [evidence] or page["passed"] or not warning["passed"]
+                or warning["after_receivers"] != [TRIAGE]):
+            raise ValueError(f"{stem} did not reproduce the expected payment routing evidence")
+        lines.append(f"| {change} | {page_result} | Pass · `{TRIAGE}` |")
+        outputs.extend(files)
     markdown = ("\n".join(lines) + "\n").encode("utf-8")
     if destination is not None:
         (workspace / "review.md").write_bytes(markdown)

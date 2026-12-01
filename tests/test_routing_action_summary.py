@@ -146,6 +146,33 @@ class RoutingActionSummaryTests(unittest.TestCase):
             with self.subTest(single_alert_budget=budget):
                 self.assertLessEqual(len(summary.compact_summary(one, "Failed", budget)), budget)
 
+    def test_compact_duplicate_match_summary_puts_increases_ahead_of_cleanup_and_budgets_them(self):
+        receiver = "audit|<복구>"
+        cleanup, stable, worse = row(1), row(2), row(3)
+        for alert, old, new in ((cleanup, 2, 1), (stable, 2, 2), (worse, 2, 3)):
+            alert.update(before_receivers=[receiver], after_receivers=[receiver],
+                         before_match_counts={receiver: old}, after_match_counts={receiver: new},
+                         duplicate_match_increases=[], passed=True)
+        worse.update(duplicate_match_increases=[{"receiver": receiver, "before": 2, "after": 3}], passed=False)
+        data = report([cleanup, stable, worse])
+        data.update(fail_on="duplicate-match-increase", passed=False)
+        data["summary"]["duplicate_match_increases"] = 1
+        for budget in (32, 2048):
+            self.path.write_bytes(b"x" * (summary.SUMMARY_BYTES - budget))
+            log = self.publish(data, summary.SUMMARY_BYTES + 1)
+            self.assertIn("1 had increased duplicate route matches", log)
+            document = self.path.read_bytes()
+            self.assertLessEqual(len(document), summary.SUMMARY_BYTES)
+            text = unescape(document[summary.SUMMARY_BYTES - budget:].decode())
+            if budget == 32:
+                self.assertIn("1/3 failed", text)
+                continue
+            self.assertIn(f'"{receiver}" 2 → 3', text)
+            self.assertIn(f'"{receiver}" 2 → 1', text)
+            self.assertLess(text.index("**Fail**"), text.index("**Pass**"))
+            self.assertNotIn("alert 2.", text)
+            self.assertIn("1 alert omitted", text)
+
     def test_compact_summary_puts_late_protected_losses_before_allowed_removals(self):
         oncall = "zz-당직"
         alerts = [row(n, removed=["retired chat"]) for n in range(1, 26)]

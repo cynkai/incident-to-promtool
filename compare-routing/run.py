@@ -77,6 +77,8 @@ def main():
             counts["protected_losses"] = summary["protected_losses"]
         if gate == "integration-removal":
             counts.update((key, summary[key]) for key in ("integration_reductions", "integration_failures"))
+        if gate == "duplicate-match-increase":
+            counts["duplicate_match_increases"] = summary["duplicate_match_increases"]
         if any(type(value) is not int or value < 0 for value in counts.values()):
             raise ValueError("the comparison did not produce valid alert counts")
         # Reserve the public name only after input discovery and report validation.

@@ -58,12 +58,12 @@ To test alert flapping, run `incident-to-promtool demo --flapping`. Of the three
 
 ### Try the Alertmanager routing demo
 
-Can the payment team retire an audit copy and keep receiving pages? What happens when a PR keeps the on-call route but removes its notification webhook? With Python 3.10+ and Alertmanager's `amtool` on your PATH, run this from any directory. The package includes the captured page and warning plus four Alertmanager configurations. The Alertmanager release archive contains the `amtool` binary. [Get amtool](https://github.com/prometheus/alertmanager/releases/tag/v0.35.1)
+Replay a payment page and a warning before changing who handles them. The demo covers a lost on-call route, a retired audit copy, a removed notification webhook and two overlapping routes to the same receiver. With Python 3.10+ and Alertmanager's `amtool` on your PATH, run this from any directory. The package includes both alerts and all five configurations. [Get amtool](https://github.com/prometheus/alertmanager/releases/tag/v0.35.1)
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.6.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.7.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -72,8 +72,9 @@ incident-to-promtool demo --routing --output-dir routing-replay
 | Stop routing after the audit copy | `payments-audit` | Keep `payments-oncall` | Fail |
 | Remove the audit copy | `payments-oncall` | Keep `payments-oncall` | Pass |
 | Remove the on-call notification webhook | `payments-oncall` | Keep configured integrations | Fail |
+| Add an overlapping cluster route | `payments-oncall` twice | Catch increased duplicate matches | Fail |
 
-The warning still matches `payments-triage` in all three comparisons. The demo exits **0** when it reproduces the three expected results. Omit `--output-dir` for a terminal-only review. To keep the files, choose a new directory. It will contain the captures and configs, `review.md`, and JSON and JUnit reports for each edit.
+The warning still matches `payments-triage` once in all four comparisons. The demo exits **0** when it reproduces all four expected results. Omit `--output-dir` for a terminal-only review. To keep the files, choose a new directory. It will contain the captures and configs, `review.md`, and JSON and JUnit reports for each edit.
 
 To try a change yourself, edit `stop.yml` in the exported directory and rerun the same gate. With the original file, this exits **1**. Setting `continue: true` on the audit route lets the page reach on-call and the check exits **0**.
 
@@ -86,7 +87,7 @@ incident-to-promtool compare-routing page.webhook.json warning.webhook.json \
 
 To try it on GitHub, select **routing** in the **Payment replay demo** workflow. Its job summary shows the receiver changes, and the `payment-routing-replay` artifact contains the same files. [Open the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml) · [Prepare your own capture](#prepare-a-webhook-for-routing-tests) · [Use the check on your own PRs](#run-the-receiver-check-on-pull-requests)
 
-For the third comparison, `webhook-lost.json` and `webhook-lost.junit.xml` show which alert lost a configured integration. [Replay the webhook removal](#catch-a-removed-notification-integration)
+The exported `webhook-lost.json` and `duplicate-match.json` reports each identify a change that kept the same receiver names. Each has a corresponding JUnit report. [Replay the webhook removal](#catch-a-removed-notification-integration) · [Replay the overlapping routes](#catch-overlapping-routes-to-the-same-receiver)
 
 ### Try your own alert hold times
 
@@ -282,7 +283,15 @@ incident-to-promtool prepare-routing-capture page.webhook.json \
   --output incidents/payment-page.json
 ```
 
-The fixture keeps `PaymentErrorsHigh` and `page` and drops `cluster`. Each `--verify-config` uses `amtool` to check that every alert still reaches the same receiver set as its original under that configuration. To see a mismatch, rerun the example with `--keep-label alertname` as the only label selection and omit `--output`. The baseline then sends the page to `payments-triage`, so the command exits **1** and emits no fixture. Verification covers the named configurations. If a future route matches on `cluster`, prepare a new fixture from the original webhook to exercise that match.
+The fixture keeps `PaymentErrorsHigh` and `page` and drops `cluster`. Each `--verify-config` uses `amtool` to check that every alert still reaches the same receiver set as its original under that configuration. To see a mismatch, rerun the example with `--keep-label alertname` as the only label selection and omit `--output`. The baseline then sends the page to `payments-triage`, so the command exits **1** and emits no fixture.
+
+To preserve how many routes match each receiver, add `--verify-match-counts` with at least one `--verify-config`. In `overlap.yml`, dropping `cluster` changes the payment page from two matches for `payments-oncall` to one. Receiver-set verification would pass. The following command exits **1** and emits no fixture. Add `--keep-label cluster` to retain both matches and produce the fixture.
+
+```sh
+incident-to-promtool prepare-routing-capture page.webhook.json \
+  --keep-label alertname --keep-label severity \
+  --verify-config overlap.yml --verify-match-counts
+```
 
 Use `-` in place of the input path to read from standard input. Omit `--output` to print JSON, or give it a new file path. `--keep-label` takes an exact label name and applies to every alert. A name absent from the entire capture is an input error. Preparing a capture exits **0** on success and **2** for an invalid input, output path or routing tool. Verification uses the `routing` extra and accepts `--amtool PATH`.
 
@@ -304,7 +313,7 @@ The payment demo compares two alerts. The original configuration routes the page
 | Stops at audit | `payments-audit` | `payments-oncall` | Unchanged | Fail |
 | Continues to the next route | `payments-audit` | None | Unchanged | Pass |
 
-By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. To require only specific receivers to keep their alerts, use `--fail-on protected-removal`. Use `--fail-on integration-removal` to check each matched receiver’s notification integrations as well. All modes exit **0** when the check passes and **2** when an input or the routing engine fails. A receiver rename counts as a removal and an addition.
+By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. To require only specific receivers to keep their alerts, use `--fail-on protected-removal`. Use `--fail-on integration-removal` to check each matched receiver’s notification integrations as well. Use `--fail-on duplicate-match-increase` to catch more routes selecting the same receiver for one alert. All modes exit **0** when the check passes and **2** when an input or the routing engine fails. A receiver rename counts as a removal and an addition.
 
 To read a config or capture from Git, add `--before-ref REF`, `--after-ref REF` or `--webhook-ref REF`. Paths paired with a ref are relative to the repository root. Other paths are read from the current directory, so you can compare a committed baseline against a local edit. Use `--repo DIR` for a different repository. Add `--changed-only` to show just the changed alert rows in Markdown while keeping each capture’s SHA-256 and the original alert indexes. The gate and totals still cover every alert. Use `--format json` when you need every alert row, input digest and resolved commit in a machine-readable report.
 
@@ -368,6 +377,20 @@ The command exits **1**. Swap the config paths to test adding the webhook back. 
 
 The gate checks the receiver set for each captured alert. Losing a previously matched receiver fails the alert. For each receiver that still matches, the gate also checks the number of entries in each integration list, such as `webhook_configs` or `pagerduty_configs`. A drop in any one type fails even if another type gains an entry. Replacing a URL or credential while keeping the same counts passes. The report identifies each reduction by receiver, integration type and counts.
 
+### Catch overlapping routes to the same receiver
+
+The payment page matches one on-call route in `retire-audit.yml`. In `overlap.yml`, a new cluster route selects the same receiver and uses `continue: true`, so the page also matches the original route. The default receiver-set check passes. From the exported `routing-replay/` directory, run this check to see the increase. [Overlapping route configuration](demo/payment-routing-overlap.yml)
+
+```sh
+incident-to-promtool compare-routing page.webhook.json warning.webhook.json \
+  --before retire-audit.yml --after overlap.yml \
+  --fail-on duplicate-match-increase --changed-only
+```
+
+The command exits **1**. The page matches `payments-oncall` twice, up from once. The warning still matches `payments-triage` once and passes. The counts come from `amtool config routes test`, which evaluates the routing tree offline. A running Alertmanager handles notification delivery separately.
+
+For each captured alert and receiver, the check fails when the proposed count exceeds the baseline count **and reaches at least two**. A new receiver matched twice (0 → 2) fails, as does an existing overlap that grows (2 → 3). A first match (0 → 1), a stable overlap (2 → 2) and removing a duplicate (2 → 1) all pass. The JSON report records `before_match_counts` and `after_match_counts` for each alert.
+
 ### Run the receiver check on pull requests
 
 Add this workflow to the repository that owns your Alertmanager config. Replace `alertmanager.yml`, `incidents` and `payments-oncall` with your config, capture directory and on-call receiver. The check compares the PR's base and head configurations using all base captures plus any new or edited captures from the PR. A capture deleted in the PR still exercises the proposed routes. If a page loses its on-call receiver, the job summary identifies the affected alert. [Example receiver diff](demo/kubernetes/payment-routing-comparison.md)
@@ -385,7 +408,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.6.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.7.0
         id: routes
         with:
           before: alertmanager.yml
@@ -409,13 +432,15 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.6.0`. Use `@v0.6` to follow patch releases in the 0.6 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.7.0`. Use `@v0.7` to follow patch releases in the 0.7 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
 List one protected receiver per line. To cover every receiver, omit `protect-receivers` and use `fail-on: removal` for losses or the default `any-change` for additions and losses. Completed comparisons expose `passed`, `alerts`, `changed`, `removed-from` and `report-path`. In protected mode, `protected-losses` counts the alerts that lost at least one protected receiver. A page that loses two protected receivers counts once. Large job summaries show up to 20 changed alerts and put protected losses first. The upload step keeps the full JSON for either verdict. [Action inputs and outputs](compare-routing/action.yml)
 
 For integration checks, set `fail-on: integration-removal` and omit `protect-receivers`. The Action output `integration-reductions` counts alerts with a reduction at a retained receiver. `integration-failures` counts all failing alerts, including those that lost a receiver. Each affected alert counts once in each applicable output. [Replay the example locally](#catch-a-removed-notification-integration)
+
+To check for overlapping routes, set `fail-on: duplicate-match-increase` and omit `protect-receivers`. The `duplicate-match-increases` output counts affected alerts, counting an alert once even if multiple receivers gain duplicate matches. The `changed` output still counts receiver-set changes. In the payment example these outputs are `1` and `0`, respectively. [Replay the overlap locally](#catch-overlapping-routes-to-the-same-receiver)
 
 On Linux x86-64 the action downloads a checksum-verified `amtool` 0.35.1 by default. Set `amtool-version: 0.28.1` to use the older supported release. The action uses Python 3.10+ and installs PyYAML 6 in a temporary environment if needed. For offline runs, install PyYAML 6 in the runner's `python3` environment and set the `amtool` input to the installed executable, for example `/usr/local/bin/amtool`.
 
@@ -1723,13 +1748,15 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 
 웹훅의 각 경보가 새 Alertmanager 설정에서 어느 수신자로 연결되는지는 `check-routing`으로 검사합니다. 예를 들어 결제 경보의 `severity`를 `page`에서 `warning`으로 바꾸면 최초 발화는 여전히 5분 30초지만, 예제 설정에서 수신자는 `payments-oncall`에서 `payments-triage`로 바뀝니다. [로컬에서 수신자 검사 실행](#check-which-alertmanager-receiver-matches)
 
-설치한 CLI에서 `incident-to-promtool demo --routing`을 실행하면 결제 호출과 경고가 어느 수신자로 가는지 확인할 수 있습니다. `--output-dir routing-replay`를 더하면 두 웹훅과 설정 네 개, 세 비교의 JSON·JUnit 보고서와 요약을 함께 저장합니다. [라우팅 데모 설치와 실행](#try-the-alertmanager-routing-demo)
+설치한 CLI에서 `incident-to-promtool demo --routing`을 실행하면 결제 호출과 경고가 어느 수신자로 가는지 확인할 수 있습니다. `--output-dir routing-replay`를 더하면 두 웹훅과 설정 다섯 개, 네 비교의 JSON·JUnit 보고서와 요약을 함께 저장합니다. [라우팅 데모 설치와 실행](#try-the-alertmanager-routing-demo)
 
 운영 웹훅을 저장소에 추가할 때는 `prepare-routing-capture`로 경보별 라벨만 담은 JSON을 만들 수 있습니다. 기본값은 모든 라벨 값을 그대로 보존하므로 커밋할 값을 먼저 확인하세요. 결제 예제는 `--keep-label`로 `alertname`과 `severity`만 남기고, `--verify-config`로 지정한 두 설정에서 각 경보가 원본과 같은 수신자에게 연결되는지 검사합니다. [운영 웹훅을 라우팅 테스트로 만드는 예제](#prepare-a-webhook-for-routing-tests)
 
 라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `include-webhook-ref`에 PR의 최신 커밋을 추가하면 이번에 새로 넣거나 고친 캡처까지 두 라우팅 설정으로 검사합니다. `fail-on: protected-removal`과 `protect-receivers`로 결제 당직 수신자를 지정하면 감사용 수신자를 정리하는 변경은 통과하고, 기존 결제 호출에서 당직 수신자가 빠지면 실패합니다. 기준 캡처에서 당직 수신자를 한 번도 거치지 않았다면 도구가 해당 이름을 알려줍니다. GitLab이나 Jenkins에서는 `--junit-report`로 각 경보를 테스트 케이스로 확인할 수 있습니다. [JUnit 적용 예제](#publish-routing-results-as-junit) · [결제 예제](#protect-an-on-call-receiver) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
 
 수신자 이름이 그대로여도 결제 당직용 웹훅이 설정에서 빠질 수 있습니다. `--fail-on integration-removal`은 캡처한 경보가 기존 수신자를 잃거나, 계속 매칭되는 수신자에서 같은 종류의 알림 연동 수가 줄면 실패합니다. 결제 예제에서는 당직 수신자의 `webhook_configs`가 1개에서 0개로 줄어 호출만 실패하고 일반 경고는 통과합니다. [결제 웹훅 삭제 재현](#catch-a-removed-notification-integration)
+
+결제 호출 하나가 같은 당직 수신자의 두 경로에 걸리면 `--fail-on duplicate-match-increase`가 매칭 수 증가를 찾아냅니다. 이 사례를 재현하는 캡처를 만들 때 `--verify-config overlap.yml --verify-match-counts`를 지정하면, `cluster` 라벨을 빼서 매칭 수가 두 번에서 한 번으로 줄어드는 것도 확인할 수 있습니다. [겹치는 라우팅 규칙 재현](#catch-overlapping-routes-to-the-same-receiver)
 
 결제 예제는 조용한 시점을 수동으로 지정하고, 장애 시작 5분 시점의 발화 기대값은 합성 웹훅에서 읽습니다.
 

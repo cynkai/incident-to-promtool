@@ -1,0 +1,15 @@
+route:
+  receiver: payments-triage
+  routes:
+    - receiver: payments-oncall
+      matchers:
+        - 'cluster="demo-cluster"'
+        - 'severity="page"'
+      continue: true
+    - receiver: payments-oncall
+      matchers:
+        - 'alertname="PaymentErrorsHigh"'
+        - 'severity="page"'
+receivers:
+  - name: payments-triage
+  - name: payments-oncall

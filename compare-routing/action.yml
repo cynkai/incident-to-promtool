@@ -29,7 +29,7 @@ inputs:
     description: Repository used to resolve Git revisions. Working-tree paths are relative to the action's working directory.
     default: '.'
   fail-on:
-    description: Choose any-change for receiver set changes, removal for receiver losses, protected-removal for named receiver losses, or integration-removal for receiver losses and reduced integrations on retained receivers.
+    description: Choose any-change for receiver set changes, removal for receiver losses, protected-removal for named receiver losses, integration-removal for receiver losses and reduced integrations, or duplicate-match-increase for new or increased duplicate route matches.
     default: any-change
   protect-receivers:
     description: Exact receiver names to protect for fail-on protected-removal, one per line. Each must match at least one alert in the baseline.
@@ -65,6 +65,9 @@ outputs:
   integration-failures:
     description: Number of alerts that lost a receiver or saw an integration reduction on a retained receiver, counting each alert once. Set only for completed integration-removal comparisons.
     value: ${{ steps.compare.outputs.integration-failures }}
+  duplicate-match-increases:
+    description: Number of alerts with an increased route match count of at least two for the same receiver. Set only for completed duplicate-match-increase comparisons.
+    value: ${{ steps.compare.outputs.duplicate-match-increases }}
   report-path:
     description: Absolute runner path to the full compare-routing JSON report on a completed pass or failure.
     value: ${{ steps.compare.outputs.report-path }}
