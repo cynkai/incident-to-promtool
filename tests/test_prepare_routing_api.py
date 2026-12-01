@@ -1,3 +1,4 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 import os
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
 
 
@@ -58,6 +60,41 @@ class PrepareRoutingAPITests(unittest.TestCase):
         projected = [{"severity": "warning"}, {"severity": "page"}, {"severity": "page"}, {}]
         self.assertEqual(json.loads(self.output.read_bytes())["alerts"], [{"labels": row} for row in projected])
 
+    @unittest.skipUnless(HAS_ENGINE, "needs amtool and PyYAML")
+    def test_native_amtool_query_pipes_into_verified_capture(self):
+        payload = (ROOT / "demo/payment-routing-alerts.api.json").read_bytes()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.partition("?")[0] != "/api/v2/alerts":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            worker.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                query = subprocess.run([AMTOOL, f"--alertmanager.url={url}", "--no-version-check",
+                                        "alert", "query", "-o", "json"], capture_output=True, timeout=15,
+                                       cwd=self.root, env={"HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root),
+                                                           "XDG_CONFIG_DIRS": str(self.root)})
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(query.returncode, 0, query.stderr)
+        prepared = self.prepare("-", *API, "--verify-api-receivers", SINGLE, "--amtool", AMTOOL,
+                                "--keep-label", "alertname", "--keep-label", "severity", stdin=query.stdout)
+        expected = [{"labels": {"alertname": "PaymentErrorsHigh", "severity": level}} for level in ("page", "warning")]
+        self.assertEqual(json.loads(prepared.stdout), {"version": "4", "alerts": expected})
+
     def test_explicit_input_formats_and_invalid_rows_do_not_publish_a_fixture(self):
         hook = json.dumps({"version": "4", "alerts": self.rows}).encode()
         for options, data in [
@@ -70,7 +107,9 @@ class PrepareRoutingAPITests(unittest.TestCase):
             (("--verify-api-receivers", AUDIT), hook),
         ]:
             with self.subTest(options=options, data=data):
-                self.prepare("-", *options, "--output", self.output, stdin=data, status=2, no_site=True)
+                error = self.prepare("-", *options, "--output", self.output, stdin=data, status=2, no_site=True)
+                if not options:
+                    self.assertIn(b"--input-format alertmanager-api", error.stderr)
                 self.assertFalse(self.output.exists())
 
     def test_existing_files_survive_an_api_export(self):

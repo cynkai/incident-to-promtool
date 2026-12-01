@@ -60,6 +60,9 @@ def read_routing_json(path, contents, kind):
 
 def webhook_labels(path, contents=None):
     payload = read_routing_json(path, contents, "Alertmanager webhook")
+    if isinstance(payload, list):
+        raise ValueError(f"{path}: expected an Alertmanager webhook object, received a JSON array. "
+                         "For an Alertmanager API export, use prepare-routing-capture with --input-format alertmanager-api.")
     if not isinstance(payload, dict) or payload.get("version", "4") != "4":
         raise ValueError(f"{path}: expected an Alertmanager webhook object (version '4' when supplied)")
     truncated = payload.get("truncatedAlerts", 0)
