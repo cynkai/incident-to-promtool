@@ -6,7 +6,8 @@ from pathlib import Path
 import sys
 
 from alertmanager_routing import (
-    comparison_markdown, integration_reduction_text, match_count_change_text, receiver_names, routing_row_changed,
+    ROUTING_GATE_COUNTS, comparison_markdown, integration_reduction_text, match_count_change_text, receiver_names,
+    routing_row_changed,
 )
 from candidate_review_report import code
 from step_summary import excerpt
@@ -18,13 +19,17 @@ MAX_EXAMPLES = 20
 
 def changed_alerts(report):
     # Show gate-specific failures before other receiver removals and allowed changes.
-    highest_priority = 1 if report["fail_on"] in ("any-change", "removal") else 2
+    combined = isinstance(report["fail_on"], list)
+    highest_priority = 1 if combined or report["fail_on"] in ("any-change", "removal") else 2
     for priority in range(highest_priority, -1, -1):
         for webhook in report["webhooks"]:
             for alert in webhook["alerts"]:
-                detail = (alert.get("removed_protected_receivers") or alert.get("integration_reductions")
-                          or alert.get("duplicate_match_increases"))
-                rank = 2 if detail else int(bool(alert["removed_receivers"]))
+                if combined:
+                    rank = int(not alert["passed"])
+                else:
+                    detail = (alert.get("removed_protected_receivers") or alert.get("integration_reductions")
+                              or alert.get("duplicate_match_increases"))
+                    rank = 2 if detail else int(bool(alert["removed_receivers"]))
                 if rank == priority and routing_row_changed(alert):
                     yield webhook, alert
 
@@ -59,6 +64,7 @@ def preview_match_delta(row):
 
 def compact_summary(report, verdict, budget):
     total = report["summary"]["alerts"]
+    failed_alerts = report["summary"].get("failed_alerts")
     protected_losses = report["summary"].get("protected_losses")
     integration_failures = report["summary"].get("integration_failures")
     duplicate_increases = report["summary"].get("duplicate_match_increases")
@@ -73,17 +79,23 @@ def compact_summary(report, verdict, budget):
     if len(body) + reserved > budget:
         outcome = "Passed" if report["passed"] else "Failed"
         alternatives = [verdict.encode() + b"\n" + footer(0)]
-        if protected_losses is not None:
+        if failed_alerts is not None:
+            failed_gates = [gate for gate in report["fail_on"] if report["summary"][ROUTING_GATE_COUNTS[gate]]]
+            counted = f"{outcome}. {failed_alerts}/{total} alerts failed at least one gate."
+            with_gates = counted + (" Failed " + ", ".join(failed_gates) + "." if failed_gates else "")
+            alternatives.extend([(with_gates + "\n").encode() + footer(0), (with_gates + "\n").encode(),
+                                 (counted + "\n").encode(), f"{outcome}. {failed_alerts}/{total} failed.\n".encode()])
+        elif protected_losses is not None:
             noun = "alert" if protected_losses == 1 else "alerts"
             counted = f"{outcome}. {protected_losses} {noun} lost a protected receiver.\n".encode()
             loss_noun = "loss" if protected_losses == 1 else "losses"
             shortest_count = f"{outcome}. {protected_losses} protected {loss_noun}.\n".encode()
             alternatives.extend([counted + footer(0), counted, shortest_count])
-        if integration_failures is not None:
+        elif integration_failures is not None:
             reduced = report["summary"]["integration_reductions"]
             counted = f"{outcome}. {integration_failures}/{total} failed, {reduced} with fewer integrations.\n".encode()
             alternatives.extend([counted + footer(0), counted, f"{outcome}. {integration_failures}/{total} failed.\n".encode()])
-        if duplicate_increases is not None:
+        elif duplicate_increases is not None:
             counted = f"{outcome}. {duplicate_increases}/{total} had increased duplicate route matches.\n".encode()
             alternatives.extend([counted + footer(0), counted, f"{outcome}. {duplicate_increases}/{total} failed.\n".encode()])
         alternatives.extend([f"{outcome}. See `report-path` for the full report.\n".encode(), f"{outcome}.\n".encode()])
@@ -101,24 +113,35 @@ def compact_summary(report, verdict, budget):
         protected = row.get("removed_protected_receivers")
         reductions = row.get("integration_reductions")
         # Keep the failure count if none of its examples fit the remaining space.
-        skip_allowed = (integration_failures or duplicate_increases) and row["passed"]
-        if not shown and ((protected_losses and not protected) or skip_allowed):
+        if failed_alerts is not None:
+            skip_allowed = failed_alerts and row["passed"]
+        else:
+            skip_allowed = ((protected_losses and not protected)
+                            or ((integration_failures or duplicate_increases) and row["passed"]))
+        if not shown and skip_allowed:
             break
-        detail = f"Lost {preview_receivers(protected)} (protected). " if protected else ""
+        failed_gates = row.get("failed_gates")
+        gate_detail = f"Failed {', '.join(failed_gates)}. " if failed_gates else ""
+        detail = gate_detail
+        if protected:
+            detail += f"Lost {preview_receivers(protected)} (protected). "
         if reductions:
-            detail = f"Fewer integrations on {preview_count_change(reductions, integration_reduction_text)}. "
-        if "duplicate_match_increases" in row:
-            detail = preview_match_delta(row)
+            detail += f"Fewer integrations on {preview_count_change(reductions, integration_reduction_text)}. "
+        if row.get("before_match_counts") != row.get("after_match_counts"):
+            detail += preview_match_delta(row)
         entry = (f"\n- **{result}** · {code(excerpt(path, 160))}{revision}, alert {row['index']}. {detail}"
                  f"Removed {preview_receivers(row['removed_receivers'])}. "
                  f"Added {preview_receivers(row['added_receivers'])}.\n").encode()
         remaining = budget - len(body) - reserved
         if detail and not row["passed"] and len(entry) > remaining:
-            if protected:
+            if protected and failed_alerts is None:
                 name = receiver_names([excerpt(protected[0], 32)])
                 detail = f"Lost {name} (protected)."
             entry = (f"\n- **Fail** · {code(excerpt(path, 40))}{revision}, alert {row['index']}. "
                      f"{detail.rstrip()}\n").encode()
+            if gate_detail and len(entry) > remaining:
+                entry = (f"\n- **Fail** · {code(excerpt(path, 40))}{revision}, alert {row['index']}. "
+                         f"{gate_detail.rstrip()}\n").encode()
         if len(entry) <= remaining:
             body.extend(entry)
             shown += 1
@@ -128,14 +151,20 @@ def compact_summary(report, verdict, budget):
 def publish_summary(report, *, report_bytes=0):
     counts = report["summary"]
     outcome = "Passed" if report["passed"] else "Failed"
-    verdict = (f"{outcome} under the {report['fail_on']} gate. "
-               f"Changed receiver sets for {counts['changed']}/{counts['alerts']} alerts. "
-               f"{counts['removed_from']} lost at least one receiver.")
+    if "failed_alerts" in counts:
+        per_gate = ", ".join(f"{gate} ({counts[ROUTING_GATE_COUNTS[gate]]})" for gate in report["fail_on"])
+        verdict = (f"{outcome}. {counts['failed_alerts']}/{counts['alerts']} alerts failed at least one gate. "
+                   f"Failures by gate were {per_gate}.")
+    else:
+        verdict = f"{outcome} under the {report['fail_on']} gate."
+    verdict += (f" Changed receiver sets for {counts['changed']}/{counts['alerts']} alerts. "
+                f"{counts['removed_from']} lost at least one receiver.")
     if "protected_losses" in counts:
         verdict += f" {counts['protected_losses']} lost at least one protected receiver."
     if "integration_failures" in counts:
-        verdict += (f" {counts['integration_reductions']} saw fewer integrations on retained receivers. "
-                    f"{counts['integration_failures']} failed the gate.")
+        verdict += f" {counts['integration_reductions']} saw fewer integrations on retained receivers."
+        if "failed_alerts" not in counts:
+            verdict += f" {counts['integration_failures']} failed the gate."
     if "duplicate_match_increases" in counts:
         verdict += f" {counts['duplicate_match_increases']} had increased duplicate route matches."
     print(verdict)

@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import closing
 import hashlib
 import json
@@ -322,16 +323,28 @@ ROUTING_GATE_COUNTS = {"any-change": "changed", "removal": "removed_from", "prot
                        "integration-removal": "integration_failures", "duplicate-match-increase": "duplicate_match_increases"}
 
 
+def normalize_routing_gates(fail_on):
+    """Return the selected gates once each, in the order the caller supplied them."""
+    if isinstance(fail_on, str):
+        fail_on = (fail_on,)
+    if not isinstance(fail_on, Sequence) or not fail_on:
+        raise ValueError("fail_on requires at least one routing gate")
+    for gate in fail_on:
+        if not isinstance(gate, str) or gate not in ROUTING_GATE_COUNTS:
+            raise ValueError(f"fail_on must be one of {', '.join(ROUTING_GATE_COUNTS)}")
+    return tuple(dict.fromkeys(fail_on))
+
+
 def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", before_ref=None, after_ref=None,
                     webhook_ref=None, webhook_dir=None, include_webhook_ref=None, protected_receivers=()):
-    if fail_on not in ROUTING_GATE_COUNTS:
-        raise ValueError(f"fail_on must be one of {', '.join(ROUTING_GATE_COUNTS)}")
-    check_integrations = fail_on == "integration-removal"
-    check_duplicates = fail_on == "duplicate-match-increase"
+    gates = normalize_routing_gates(fail_on)
+    combined = len(gates) > 1
+    check_integrations = "integration-removal" in gates
+    check_duplicates = "duplicate-match-increase" in gates
     protected = {receiver_name(name, "--protect-receiver") for name in protected_receivers}
-    if fail_on == "protected-removal" and not protected:
+    if "protected-removal" in gates and not protected:
         raise ValueError("--fail-on protected-removal requires at least one --protect-receiver NAME")
-    if protected and fail_on != "protected-removal":
+    if protected and "protected-removal" not in gates:
         raise ValueError("--protect-receiver requires --fail-on protected-removal")
     webhooks = tuple(webhooks)
     if include_webhook_ref is not None and (webhook_dir is None or webhook_ref is None or webhooks):
@@ -394,6 +407,8 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
         summary.update(integration_reductions=0, integration_failures=0)
     if check_duplicates:
         summary["duplicate_match_increases"] = 0
+    if combined:
+        summary["failed_alerts"] = 0
     results = []
     for source, alerts in captures:
         rows = []
@@ -405,32 +420,35 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
             changed = old_names != new_names
             row = {"index": index, "labels": labels, "before_receivers": list(old_names), "after_receivers": list(new_names),
                    "added_receivers": added, "removed_receivers": removed, "changed": changed}
+            violations = {"any-change": changed, "removal": bool(removed)}
             if protected:
                 losses = [name for name in removed if name in protected]
                 row["removed_protected_receivers"] = losses
-                row["passed"] = not losses
-                summary["protected_losses"] += bool(losses)
-            elif check_integrations:
+                violations["protected-removal"] = bool(losses)
+            if check_integrations:
                 losses = [loss for name in old_names if name in new_names for loss in reductions[name]]
                 row["integration_reductions"] = losses
-                row["passed"] = not (removed or losses)
+                violations["integration-removal"] = bool(removed or losses)
                 summary["integration_reductions"] += bool(losses)
-                summary["integration_failures"] += not row["passed"]
-            elif check_duplicates:
+            if check_duplicates:
                 increases = [{"receiver": name, "before": before_counts.get(name, 0), "after": count}
                              for name, count in after_counts.items() if count > 1 and count > before_counts.get(name, 0)]
                 row.update(before_match_counts=before_counts, after_match_counts=after_counts,
-                           duplicate_match_increases=increases, passed=not increases)
-                summary["duplicate_match_increases"] += bool(increases)
-            else:
-                row["passed"] = not (changed if fail_on == "any-change" else removed)
+                           duplicate_match_increases=increases)
+                violations["duplicate-match-increase"] = bool(increases)
+            failed_gates = [gate for gate in gates if violations[gate]]
+            if combined:
+                row["failed_gates"] = failed_gates
+                summary["failed_alerts"] += bool(failed_gates)
+            row["passed"] = not failed_gates
+            for gate, violation in violations.items():
+                summary[ROUTING_GATE_COUNTS[gate]] += violation
             rows.append(row)
-            summary["changed"] += changed
-            summary["removed_from"] += bool(removed)
         summary["alerts"] += len(rows)
         results.append({**source, "alerts": rows})
-    report = {"schema_version": 1, "fail_on": fail_on,
-              "passed": summary[ROUTING_GATE_COUNTS[fail_on]] == 0,
+    failure_count = summary["failed_alerts" if combined else ROUTING_GATE_COUNTS[gates[0]]]
+    report = {"schema_version": 2 if combined else 1, "fail_on": list(gates) if combined else gates[0],
+              "passed": failure_count == 0,
               "before": before_info, "after": after_info, "summary": summary, "webhooks": results}
     if protected:
         report["protected_receivers"] = sorted(protected)
@@ -453,9 +471,8 @@ def match_count_change_text(change):
 
 
 def routing_row_changed(row):
-    if "before_match_counts" in row:
-        return row["before_match_counts"] != row["after_match_counts"]
-    return row["changed"] or not row["passed"]
+    return (row["changed"] or not row["passed"]
+            or row.get("before_match_counts") != row.get("after_match_counts"))
 
 
 def comparison_markdown(report, *, changed_only=False):
@@ -467,18 +484,33 @@ def comparison_markdown(report, *, changed_only=False):
     verdict = "Passed" if report["passed"] else "Failed"
     noun = "alert" if summary["alerts"] == 1 else "alerts"
     protected = report.get("protected_receivers")
-    check_integrations = report["fail_on"] == "integration-removal"
-    check_duplicates = report["fail_on"] == "duplicate-match-increase"
+    selected = report["fail_on"]
+    combined = isinstance(selected, list)
+    gates = selected if combined else [selected]
+    check_integrations = "integration-removal" in gates
+    check_duplicates = "duplicate-match-increase" in gates
+    if combined:
+        gate_verdict = (f"**{verdict}** under {', '.join(code(gate) for gate in gates)}. "
+                        f"{summary['failed_alerts']} of {summary['alerts']} {noun} failed at least one gate.")
+    else:
+        gate_verdict = f"**{verdict}** under the {code(selected)} gate."
     lines = ["## Alertmanager routing comparison", "",
-             f"**{verdict}** under the {code(report['fail_on'])} gate. "
+             f"{gate_verdict} "
              f"{summary['changed']} of {summary['alerts']} {noun} changed receivers. "
              f"{summary['removed_from']} lost at least one receiver."]
+    if combined:
+        lines.extend(["", "| Gate | Failed alerts |", "| --- | --- |"])
+        for gate in gates:
+            lines.append(f"| {code(gate)} | {summary[ROUTING_GATE_COUNTS[gate]]} |")
     if protected:
         lines.extend(["", f"Protected receivers are {receiver_names(protected)}. "
                           f"{summary['protected_losses']} of {summary['alerts']} {noun} lost a protected receiver."])
     if check_integrations:
-        lines.extend(["", f"{summary['integration_reductions']} of {summary['alerts']} {noun} matched a retained receiver "
-                          f"with fewer integrations of at least one type. {summary['integration_failures']} failed the gate."])
+        reductions = (f"{summary['integration_reductions']} of {summary['alerts']} {noun} matched a retained receiver "
+                      "with fewer integrations of at least one type.")
+        if not combined:
+            reductions += f" {summary['integration_failures']} failed the gate."
+        lines.extend(["", reductions])
     if check_duplicates:
         lines.extend(["", f"{summary['duplicate_match_increases']} of {summary['alerts']} {noun} matched the same receiver "
                           "on more routes than before, with at least two matches in the proposed configuration."])
@@ -498,7 +530,8 @@ def comparison_markdown(report, *, changed_only=False):
             noun = "file" if directory["files"] == 1 else "files"
             lines.extend(["", f"Read {directory['files']} webhook {noun} from {source_label(directory)}."])
     if changed_only:
-        lines.extend(["", "Showing changed alert rows. The gate and totals cover every captured alert."])
+        scope = "The gates and totals" if combined else "The gate and totals"
+        lines.extend(["", f"Showing changed alert rows. {scope} cover every captured alert."])
     receiver_columns = {"before_receivers": "Before", "after_receivers": "After",
                         "added_receivers": "Added", "removed_receivers": "Removed"}
     if check_duplicates:
@@ -514,7 +547,11 @@ def comparison_markdown(report, *, changed_only=False):
     if check_duplicates:
         columns.append("Increased duplicate matches")
         changes = "changed route match counts"
-    columns.append("Gate")
+        if check_integrations:
+            changes += " or matched a retained receiver with fewer integrations of a given type"
+    columns.append("Result" if combined else "Gate")
+    if combined:
+        columns.append("Failed gates")
     header = ["", "| " + " | ".join(columns) + " |", "|" + " --- |" * len(columns)]
     for source in report["webhooks"]:
         lines.extend(["", f"### {source_label(source)}", "", f"SHA-256 {code(source['sha256'])}"])
@@ -540,6 +577,8 @@ def comparison_markdown(report, *, changed_only=False):
                 increases = [code(match_count_change_text(item)) for item in row["duplicate_match_increases"]]
                 cells.append(", ".join(increases) or "—")
             cells.append("Pass" if row["passed"] else "Fail")
+            if combined:
+                cells.append(", ".join(code(gate) for gate in row["failed_gates"]) or "—")
             lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
@@ -551,10 +590,31 @@ def junit_json(value, *, indent=None):
     return XML_INVALID.sub(lambda match: f"\\u{ord(match[0]):04x}", document)
 
 
+def routing_failure_message(row, gate):
+    if gate == "protected-removal":
+        return f"Lost protected receivers: {literal(row['removed_protected_receivers'])}"
+    if gate == "removal":
+        return f"Lost receivers: {literal(row['removed_receivers'])}"
+    if gate == "integration-removal":
+        reasons = []
+        if row["removed_receivers"]:
+            reasons.append(f"Lost receivers {literal(row['removed_receivers'])}")
+        if row["integration_reductions"]:
+            detail = ", ".join(integration_reduction_text(item) for item in row["integration_reductions"])
+            reasons.append(f"Reduced integration counts for {detail}")
+        return ". ".join(reasons)
+    if gate == "duplicate-match-increase":
+        changes = ", ".join(match_count_change_text(item) for item in row["duplicate_match_increases"])
+        return f"Increased duplicate route matches for {changes}"
+    return f"Added {literal(row['added_receivers'])}, removed {literal(row['removed_receivers'])}"
+
+
 def comparison_junit(report):
-    gate = report["fail_on"]
+    selected = report["fail_on"]
+    combined = isinstance(selected, list)
+    failure_count = "failed_alerts" if combined else ROUTING_GATE_COUNTS[selected]
     counts = {"tests": str(report["summary"]["alerts"]), "errors": "0", "skipped": "0",
-              "failures": str(report["summary"][ROUTING_GATE_COUNTS[gate]])}
+              "failures": str(report["summary"][failure_count])}
     root = ElementTree.Element("testsuites", name="Alertmanager routing comparison", **counts)
     replays = Counter()
     for webhook in report["webhooks"]:
@@ -566,7 +626,7 @@ def comparison_junit(report):
         suite = ElementTree.SubElement(root, "testsuite", name=path, tests=str(len(alerts)), errors="0", skipped="0",
                                        failures=str(sum(not row["passed"] for row in alerts)))
         properties = ElementTree.SubElement(suite, "properties")
-        values = {"fail_on": gate}
+        values = {"fail_on": junit_json(selected) if combined else selected}
         for role, source in (("before", report["before"]), ("after", report["after"]), ("webhook", webhook)):
             for key in ("path", "sha256", "commit"):
                 if key in source:
@@ -588,24 +648,13 @@ def comparison_junit(report):
             if row["passed"]:
                 evidence = ElementTree.SubElement(case, "system-out")
             else:
-                if gate == "protected-removal":
-                    message = f"Lost protected receivers: {literal(row['removed_protected_receivers'])}"
-                elif gate == "removal":
-                    message = f"Lost receivers: {literal(row['removed_receivers'])}"
-                elif gate == "integration-removal":
-                    reasons = []
-                    if row["removed_receivers"]:
-                        reasons.append(f"Lost receivers {literal(row['removed_receivers'])}")
-                    if row["integration_reductions"]:
-                        detail = ", ".join(integration_reduction_text(item) for item in row["integration_reductions"])
-                        reasons.append(f"Reduced integration counts for {detail}")
-                    message = ". ".join(reasons)
-                elif gate == "duplicate-match-increase":
-                    changes = ", ".join(match_count_change_text(item) for item in row["duplicate_match_increases"])
-                    message = f"Increased duplicate route matches for {changes}"
+                if combined:
+                    message = " | ".join(f"{gate}: {routing_failure_message(row, gate)}" for gate in row["failed_gates"])
+                    failure_type = "routing-gates"
                 else:
-                    message = f"Added {literal(row['added_receivers'])}, removed {literal(row['removed_receivers'])}"
-                evidence = ElementTree.SubElement(case, "failure", type=gate, message=XML_INVALID.sub("\ufffd", message))
+                    message = routing_failure_message(row, selected)
+                    failure_type = selected
+                evidence = ElementTree.SubElement(case, "failure", type=failure_type, message=XML_INVALID.sub("\ufffd", message))
             evidence.text = junit_json(row, indent=2)
     return serialize_junit(root)
 
@@ -624,9 +673,8 @@ def compare_routing_main(argv) -> int:
                         help="recursively select regular .json files, case-insensitive; skip symlinks and .git directories")
     parser.add_argument("--before", required=True, metavar="FILE", help="baseline Alertmanager config")
     parser.add_argument("--after", required=True, metavar="FILE", help="proposed Alertmanager config")
-    parser.add_argument("--fail-on", choices=tuple(ROUTING_GATE_COUNTS), default="any-change",
-                        help="choose a gate for receiver set changes, removals, protected losses, integration removals, "
-                             "or an increase to multiple route matches for a receiver (default: any-change)")
+    parser.add_argument("--fail-on", choices=tuple(ROUTING_GATE_COUNTS), action="append",
+                        help="fail when any selected gate fails; repeat to check multiple gates (default: any-change)")
     parser.add_argument("--protect-receiver", action="append", default=[], metavar="NAME",
                         help="receiver to retain for every alert it matched in the baseline (repeat with --fail-on protected-removal)")
     parser.add_argument("--changed-only", action="store_true", help="show only changed alert rows in the Markdown report")
@@ -644,7 +692,7 @@ def compare_routing_main(argv) -> int:
     if args.changed_only and args.format != "markdown":
         parser.error("--changed-only requires Markdown output")
     try:
-        report = compare_routing(args.webhooks, args.before, args.after, args.fail_on, args.amtool,
+        report = compare_routing(args.webhooks, args.before, args.after, args.fail_on or "any-change", args.amtool,
                                  repo=args.repo, before_ref=args.before_ref, after_ref=args.after_ref,
                                  webhook_ref=args.webhook_ref, webhook_dir=args.webhook_dir,
                                  include_webhook_ref=args.include_webhook_ref, protected_receivers=args.protect_receiver)

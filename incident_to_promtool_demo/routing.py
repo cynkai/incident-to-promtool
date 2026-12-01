@@ -98,6 +98,18 @@ def run_routing_demo(workspace, amtool, destination):
             raise ValueError(f"{stem} did not reproduce the expected payment routing evidence")
         lines.append(f"| {change} | {page_result} | Pass · `{TRIAGE}` |")
         outputs.extend(files)
+
+    gates = ["integration-removal", "duplicate-match-increase"]
+    combined, files = replay_change(workspace, amtool, "combined", "with-webhook.yml", "overlap.yml",
+                                    ["--fail-on", gates[0], "--fail-on", gates[1]], 1)
+    page, warning = (capture["alerts"][0] for capture in combined["webhooks"])
+    summary = combined["summary"]
+    if (page["failed_gates"] != gates or warning["failed_gates"]
+            or summary["failed_alerts"] != 1 or summary["changed"] != 0):
+        raise ValueError("combined comparison did not identify both regressions on the payment page")
+    lines.extend(["", f"When both changes ship together, {summary['failed_alerts']} of {summary['alerts']} alerts fails. "
+                  f"The payment page loses its webhook and matches `{ONCALL}` twice. The warning passes."])
+    outputs.extend(files)
     markdown = ("\n".join(lines) + "\n").encode("utf-8")
     if destination is not None:
         (workspace / "review.md").write_bytes(markdown)

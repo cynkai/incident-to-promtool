@@ -162,6 +162,44 @@ jobs:
               assert warning["labels"]["severity"] == "warning" and warning["changed"] is False
               assert warning["before_receivers"] == warning["after_receivers"] == ["payments-triage"]
           PY
+      - name: Check the payment webhook and duplicate on-call routes together
+        if: matrix.version == '3.11.0'
+        id: combined-routing
+        continue-on-error: true
+        uses: ./compare-routing
+        with:
+          before: demo/payment-routing-webhook.yml
+          after: demo/payment-routing-overlap.yml
+          webhooks: |
+            demo/alertmanager.webhook.json
+            demo/payment-warning.webhook.json
+          fail-on: |
+            integration-removal
+            duplicate-match-increase
+          amtool: ${{ runner.temp }}/amtool
+          junit: 'true'
+      - name: Verify both regressions belong to one alert
+        if: matrix.version == '3.11.0'
+        env:
+          OUTCOME: ${{ steps.combined-routing.outcome }}
+          OUTPUTS: ${{ toJSON(steps.combined-routing.outputs) }}
+        run: |
+          test "$OUTCOME" = failure
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          outputs = json.loads(os.environ["OUTPUTS"])
+          assert outputs["alerts"] == "2" and outputs["changed"] == "0"
+          assert outputs["failed-alerts"] == outputs["integration-failures"] == outputs["duplicate-match-increases"] == "1"
+          report = json.loads(Path(outputs["report-path"]).read_bytes())
+          page, warning = (hook["alerts"][0] for hook in report["webhooks"])
+          assert page["failed_gates"] == ["integration-removal", "duplicate-match-increase"] and warning["passed"]
+          xml = ElementTree.parse(outputs["junit-path"])
+          assert xml.getroot().get("tests") == "2" and len(xml.findall(".//failure")) == 1
+          PY
       - name: Run tests
         env:
           AMTOOL: ${{ runner.temp }}/amtool
@@ -353,6 +391,7 @@ jobs:
               check_case audit-retired baseline.yml retire-audit.yml 0 "${protect[@]}"
               check_case webhook-lost with-webhook.yml retire-audit.yml 1 --fail-on integration-removal
               check_case duplicate-match retire-audit.yml overlap.yml 1 --fail-on duplicate-match-increase
+              check_case combined with-webhook.yml overlap.yml 1 --fail-on integration-removal --fail-on duplicate-match-increase
               strict_capture=("$routing_cli" prepare-routing-capture page.webhook.json
                               --verify-config overlap.yml --amtool "$RUNNER_TEMP/amtool"
                               --verify-match-counts --keep-label alertname --keep-label severity)

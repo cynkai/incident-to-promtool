@@ -14,7 +14,7 @@ ACTION_DIR = Path(__file__).resolve().parent
 ACTION_ROOT = ACTION_DIR.parent
 sys.path[:0] = [str(ACTION_DIR), str(ACTION_ROOT), str(ACTION_ROOT / "scripts")]
 from action_python import check_python
-from alertmanager_routing import ROUTING_GATE_COUNTS, comparison_junit
+from alertmanager_routing import comparison_junit, normalize_routing_gates
 from routing_summary import publish_summary
 
 
@@ -42,14 +42,14 @@ def main():
     if os.environ.get("INCIDENT_INCLUDE_WEBHOOK_REF") and not (directory and os.environ.get("INCIDENT_WEBHOOK_REF")):
         raise ValueError("include-webhook-ref requires webhook-dir and webhook-ref")
     selection = [f"--webhook-dir={directory}"] if directory else ["--", *webhooks]
-    gate = os.environ.get("INCIDENT_FAIL_ON", "any-change")
-    if gate not in ROUTING_GATE_COUNTS:
-        raise ValueError(f"fail-on must be one of {', '.join(ROUTING_GATE_COUNTS)}")
+    gate_lines = os.environ.get("INCIDENT_FAIL_ON", "any-change").splitlines()
+    gates = normalize_routing_gates([line.strip() for line in gate_lines if line.strip()])
     junit = os.environ.get("INCIDENT_JUNIT", "false")
     if junit not in ("true", "false"):
         raise ValueError("junit must be true or false")
     command = [str(ACTION_ROOT / "incident_to_promtool.py"), "compare-routing", "--format=json",
-               f"--before={before}", f"--after={after}", f"--fail-on={gate}"]
+               f"--before={before}", f"--after={after}"]
+    command.extend(f"--fail-on={gate}" for gate in gates)
     protected = os.environ.get("INCIDENT_PROTECT_RECEIVERS", "").replace("\r\n", "\n").split("\n")
     command.extend(f"--protect-receiver={name}" for name in protected if name)
     for option in ("before-ref", "after-ref", "webhook-ref", "include-webhook-ref", "repo"):
@@ -69,15 +69,18 @@ def main():
             return 2
         report = json.loads(staging.read_bytes())
         passed = run.returncode == 0
-        if not isinstance(report, dict) or report.get("passed") is not passed or report.get("fail_on") != gate:
+        expected_gates = gates[0] if len(gates) == 1 else list(gates)
+        if not isinstance(report, dict) or report.get("passed") is not passed or report.get("fail_on") != expected_gates:
             raise ValueError("the comparison did not produce a completed routing verdict")
         summary = report["summary"]
         counts = {key: summary[key] for key in ("alerts", "changed", "removed_from")}
-        if gate == "protected-removal":
+        if len(gates) > 1:
+            counts["failed_alerts"] = summary["failed_alerts"]
+        if "protected-removal" in gates:
             counts["protected_losses"] = summary["protected_losses"]
-        if gate == "integration-removal":
+        if "integration-removal" in gates:
             counts.update((key, summary[key]) for key in ("integration_reductions", "integration_failures"))
-        if gate == "duplicate-match-increase":
+        if "duplicate-match-increase" in gates:
             counts["duplicate_match_increases"] = summary["duplicate_match_increases"]
         if any(type(value) is not int or value < 0 for value in counts.values()):
             raise ValueError("the comparison did not produce valid alert counts")

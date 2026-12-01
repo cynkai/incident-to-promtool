@@ -56,6 +56,7 @@ class RoutingDemoTests(unittest.TestCase):
             *captures, "baseline.yml", "stop.yml", "retire-audit.yml", "with-webhook.yml", "review.md",
             "oncall-lost.json", "oncall-lost.junit.xml", "audit-retired.json", "audit-retired.junit.xml",
             "webhook-lost.json", "webhook-lost.junit.xml", "overlap.yml", "duplicate-match.json", "duplicate-match.junit.xml",
+            "combined.json", "combined.junit.xml",
         })
         self.assertEqual((saved / "review.md").read_bytes(), markdown)
 
@@ -98,6 +99,14 @@ class RoutingDemoTests(unittest.TestCase):
                 self.assertEqual((saved / xml).read_bytes(), (saved / (stem + ".junit.xml")).read_bytes())
         self.assertIn(b"webhook_configs", markdown)
         self.assertIn(b"matched twice", markdown)
+        gates = ["--fail-on", "integration-removal", "--fail-on", "duplicate-match-increase"]
+        replay = self.cli("compare-routing", *captures, "--before", "with-webhook.yml", "--after", "overlap.yml",
+                          *gates, "--format", "json", "--junit-report", "combined-replay.xml",
+                          cwd=saved, amtool=str(Path(AMTOOL).resolve()), status=1)
+        self.assertEqual(replay, (saved / "combined.json").read_bytes())
+        self.assertEqual((saved / "combined-replay.xml").read_bytes(), (saved / "combined.junit.xml").read_bytes())
+        self.assertEqual(json.loads(replay)["summary"]["failed_alerts"], 1)
+        self.assertIn(b"1 of 2 alerts fails", markdown)
 
     def test_bad_invocations_preserve_destination(self):
         old = self.work / "previous run"

@@ -173,6 +173,53 @@ class RoutingActionSummaryTests(unittest.TestCase):
             self.assertNotIn("alert 2.", text)
             self.assertIn("1 alert omitted", text)
 
+    def test_compact_combined_summary_keeps_each_failed_gate_and_different_kinds_of_evidence(self):
+        gates = ["integration-removal", "duplicate-match-increase", "protected-removal", "any-change"]
+        cleanup, reduction, overlap = row(1), row(2), row(3)
+        loss, addition = row(4, removed=["pager"]), row(5, added=["chat"])
+        alerts = [cleanup, reduction, overlap, loss, addition]
+        for alert in alerts:
+            alert.update(before_match_counts=dict.fromkeys(alert["before_receivers"], 1),
+                         after_match_counts=dict.fromkeys(alert["after_receivers"], 1),
+                         removed_protected_receivers=[], duplicate_match_increases=[], integration_reductions=[],
+                         failed_gates=[], passed=alert is cleanup)
+        cleanup["before_match_counts"]["audit"] = 2
+        delta = {"receiver": "audit", "integration": "webhook_configs", "before": 1, "after": 0}
+        reduction.update(failed_gates=gates[:1], integration_reductions=[delta])
+        overlap["after_match_counts"]["audit"] = 2
+        overlap.update(failed_gates=gates[:2], integration_reductions=[delta],
+                       duplicate_match_increases=[{"receiver": "audit", "before": 1, "after": 2}])
+        loss.update(failed_gates=[gates[0], *gates[2:]], removed_protected_receivers=["pager"])
+        addition.update(failed_gates=gates[-1:])
+        data = report(alerts)
+        data.update(fail_on=gates, protected_receivers=["pager"])
+        data["summary"].update(failed_alerts=4, integration_reductions=2, integration_failures=3,
+                               duplicate_match_increases=1, protected_losses=1)
+
+        log = self.publish(data, summary.SUMMARY_BYTES + 1)
+        self.assertIn("4/5 alerts failed at least one gate", log)
+        for gate, failures in zip(gates, (3, 1, 1, 2)):
+            self.assertIn(f"{gate} ({failures})", log)
+        lines = [unescape(line) for line in self.path.read_text().splitlines() if line.startswith("- ")]
+        self.assertEqual(len(lines), 5)
+        for line, alert in zip(lines, [reduction, overlap, loss, addition, cleanup]):
+            self.assertIn(f"alert {alert['index']}.", line)
+            for gate in alert["failed_gates"]:
+                self.assertIn(gate, line)
+        self.assertIn("webhook_configs", lines[0])
+        self.assertNotIn("route matches", lines[0])
+        self.assertIn("webhook_configs", lines[1])
+        self.assertIn('"audit" 1 → 2', lines[1])
+        self.assertIn("pager", lines[2])
+        self.assertIn("chat", lines[3])
+        self.assertIn('"audit" 2 → 1', lines[4])
+
+        self.path.write_bytes(b"x" * (summary.SUMMARY_BYTES - 32))
+        self.publish(data, summary.SUMMARY_BYTES + 1)
+        text = self.path.read_bytes()
+        self.assertLessEqual(len(text), summary.SUMMARY_BYTES)
+        self.assertIn(b"4/5 failed", text[-32:])
+
     def test_compact_summary_puts_late_protected_losses_before_allowed_removals(self):
         oncall = "zz-당직"
         alerts = [row(n, removed=["retired chat"]) for n in range(1, 26)]

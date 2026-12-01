@@ -29,7 +29,7 @@ inputs:
     description: Repository used to resolve Git revisions. Working-tree paths are relative to the action's working directory.
     default: '.'
   fail-on:
-    description: Choose any-change for receiver set changes, removal for receiver losses, protected-removal for named receiver losses, integration-removal for receiver losses and reduced integrations, or duplicate-match-increase for new or increased duplicate route matches.
+    description: Select one or more gates, one per line. Use any-change for receiver set changes, removal for receiver losses, protected-removal for named receiver losses, integration-removal for receiver losses and reduced integrations, and duplicate-match-increase for new or increased duplicate route matches.
     default: any-change
   protect-receivers:
     description: Exact receiver names to protect for fail-on protected-removal, one per line. Each must match at least one alert in the baseline.
@@ -45,11 +45,14 @@ inputs:
     default: '0.35.1'
 outputs:
   passed:
-    description: Whether the completed comparison passed its gate, as true or false.
+    description: Whether the completed comparison passed all selected gates, as true or false.
     value: ${{ steps.compare.outputs.passed }}
   alerts:
     description: Number of alert instances checked across the supplied webhooks.
     value: ${{ steps.compare.outputs.alerts }}
+  failed-alerts:
+    description: Number of alert instances that failed at least one gate, counting each once. Set only for completed comparisons with multiple distinct gates.
+    value: ${{ steps.compare.outputs.failed-alerts }}
   changed:
     description: Number of alerts with a changed receiver set.
     value: ${{ steps.compare.outputs.changed }}

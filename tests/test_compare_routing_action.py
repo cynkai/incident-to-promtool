@@ -120,7 +120,46 @@ class CompareRoutingActionTests(unittest.TestCase):
             self.assertEqual(output["value"], "${{ steps." + step_id + ".outputs." + name + " }}")
         self.assertEqual(set(self.metadata["outputs"]),
                          {"passed", "alerts", "changed", "removed-from", "protected-losses", "integration-reductions",
-                          "integration-failures", "duplicate-match-increases", "report-path", "junit-path"})
+                          "integration-failures", "duplicate-match-increases", "failed-alerts", "report-path", "junit-path"})
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_multiline_gates_report_overlapping_failures_once_and_expose_each_selected_output(self):
+        webhook_config = ROOT / "demo/payment-routing-webhook.yml"
+        overlap_config = ROOT / "demo/payment-routing-overlap.yml"
+        gates = ["integration-removal", "duplicate-match-increase", "protected-removal"]
+        options = {"fail-on": " integration-removal \r\n\r\n duplicate-match-increase\n"
+                              "integration-removal\nprotected-removal\n",
+                   "protect-receivers": "payments-oncall"}
+        for before, after, failed in ((webhook_config, overlap_config, 1), (overlap_config, webhook_config, 0)):
+            with self.subTest(before=before):
+                self.summary.write_text("")
+                outputs = self.run_action(self.inputs(before=str(before), after=str(after), junit="true", **options),
+                                          failed)
+                report = json.loads(Path(outputs.pop("report-path")).read_bytes())
+                junit = ElementTree.parse(outputs.pop("junit-path")).getroot()
+                self.assertEqual(outputs, {"passed": str(not failed).lower(), "alerts": "2", "changed": "0",
+                                           "removed-from": "0", "failed-alerts": str(failed), "protected-losses": "0",
+                                           "integration-failures": str(failed), "integration-reductions": str(failed),
+                                           "duplicate-match-increases": str(failed)})
+                self.assertEqual((report["schema_version"], report["fail_on"]), (2, gates))
+                page, warning = [source["alerts"][0] for source in report["webhooks"]]
+                self.assertEqual(page["failed_gates"], gates[:2] if failed else [])
+                self.assertEqual(warning["failed_gates"], [])
+                self.assertEqual((junit.get("tests"), junit.get("failures")), ("2", str(failed)))
+                full = unescape(self.summary.read_text())
+                self.assertIn(f"{failed} of 2 alerts failed at least one gate", full)
+                for gate in gates:
+                    self.assertIn(gate, full)
+                if failed:
+                    self.assertIn("webhook_configs", full)
+                    self.assertIn('"payments-oncall" 1 → 2', full)
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_repeat_only_keeps_the_single_gate_report_and_outputs(self):
+        outputs = self.run_action(self.inputs(**{"fail-on": "removal\n\n removal\r\n"}), 0)
+        report = json.loads(Path(outputs.pop("report-path")).read_bytes())
+        self.assertEqual((report["schema_version"], report["fail_on"]), (1, "removal"))
+        self.assertEqual(outputs, {"passed": "true", "alerts": "2", "changed": "1", "removed-from": "0"})
 
     @unittest.skipUnless(AMTOOL, "needs amtool")
     def test_duplicate_match_increase_and_cleanup_are_visible_with_the_same_receiver_set(self):
@@ -378,6 +417,7 @@ class CompareRoutingActionTests(unittest.TestCase):
         (self.checkout / "incomplete captures").mkdir()
         shutil.copyfile(self.checkout / "bad webhook", self.checkout / "incomplete captures/broken.json")
         for invalid in ({"before": ""}, {"after": ""}, {"webhooks": " \r\n"}, {"fail-on": "invalid"},
+                        {"fail-on": " \r\n\t"}, {"fail-on": "removal\ninvalid"}, {"fail-on": "removal,any-change"},
                         {"junit": "True"}, {"junit": ""}, {"junit": "true", "before": "missing"},
                         {"protect-receivers": "payments-oncall"}, {"fail-on": "protected-removal"},
                         {"fail-on": "protected-removal", "protect-receivers": "payments-triage\nnever-matched"},
