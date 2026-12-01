@@ -1,6 +1,7 @@
 name: Payment replay demo
 run-name: >-
   ${{ inputs.scenario == 'kubernetes' && 'Check a redeployed Kubernetes payment alert'
+  || inputs.scenario == 'routing' && 'Replay payment on-call routes'
   || inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)'
   || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline')
   || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario)
@@ -20,6 +21,7 @@ on:
           - flapping
           - sweep
           - holdout
+          - routing
           - kubernetes
       candidate_for:
         description: 'Firing scenario only. How long the condition must hold. Try 2m or 6m.'
@@ -121,6 +123,36 @@ jobs:
         with:
           name: payment-candidates
           path: ${{ runner.temp }}/payment-candidates
+          if-no-files-found: error
+
+  routing:
+    name: Replay payment on-call routes
+    if: ${{ inputs.scenario == 'routing' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download and verify amtool
+        run: bash scripts/install-amtool.sh 0.35.1 "$RUNNER_TEMP"
+
+      - name: Install the CLI with routing support
+        run: |
+          python3 -m venv "$RUNNER_TEMP/routing-venv"
+          "$RUNNER_TEMP/routing-venv/bin/python" -m pip install --disable-pip-version-check '.[routing]'
+
+      - name: Replay the payment page and warning
+        run: |
+          cd "$RUNNER_TEMP"
+          routing-venv/bin/incident-to-promtool demo --routing --amtool "$RUNNER_TEMP/amtool" \
+            --output-dir payment-routing-replay >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the webhooks, routes, and reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payment-routing-replay
+          path: ${{ runner.temp }}/payment-routing-replay
           if-no-files-found: error
 
   queue:

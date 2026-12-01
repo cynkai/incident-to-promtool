@@ -1,0 +1,21 @@
+{
+  "version": "4",
+  "status": "firing",
+  "receiver": "payments-triage",
+  "truncatedAlerts": 0,
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "PaymentErrorsHigh",
+        "severity": "warning",
+        "cluster": "demo-cluster"
+      },
+      "annotations": {
+        "summary": "Payment errors remain elevated after the on-call page cleared"
+      },
+      "startsAt": "2025-01-01T00:12:00Z",
+      "endsAt": "2025-01-01T00:16:00Z"
+    }
+  ]
+}

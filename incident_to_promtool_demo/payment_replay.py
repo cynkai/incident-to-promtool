@@ -51,7 +51,7 @@ def run_payment_replay(workspace, hold, promtool):
 def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
-        description="Replay a payment alert or compare how long a queue alert waits before firing and clearing.",
+        description="Replay payment alert rules or compare which Alertmanager receivers get each payment alert.",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--candidate-for", metavar="DURATION",
@@ -66,6 +66,9 @@ def demo_main(argv):
     mode.add_argument("--holdout", action="store_true",
                       help="test nine queue alert settings on two incidents, then replay the passing rules on a "
                            "separate short spike (requires the sweep extra)")
+    mode.add_argument("--routing", action="store_true",
+                      help="replay a page and a warning through two routing edits and check the payment on-call receiver "
+                           "(requires the routing extra and amtool)")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -80,9 +83,15 @@ def demo_main(argv):
     parser.add_argument("--include-evidence", action="store_true",
                         help="with --save-passing, include the checkpoint and timing results for each passing "
                              "candidate in the archive so they can be inspected offline with export-candidate --explain")
-    parser.add_argument("--promtool", metavar="PATH", default=os.environ.get("PROMTOOL") or "promtool",
+    parser.add_argument("--promtool", metavar="PATH",
                         help="promtool executable or path (default: PROMTOOL or promtool on PATH)")
+    parser.add_argument("--amtool", metavar="PATH",
+                        help="with --routing, use this amtool executable (default: AMTOOL or amtool on PATH)")
     args = parser.parse_args(argv)
+    if args.amtool is not None and not args.routing:
+        parser.error("--amtool requires --routing")
+    if args.routing and args.promtool is not None:
+        parser.error("--promtool cannot be used with --routing")
     if args.include_evidence and not args.save_passing:
         parser.error("--include-evidence requires --save-passing")
     if args.save_passing and (not args.sweep or args.output_dir is None):
@@ -101,13 +110,18 @@ def demo_main(argv):
     if args.output_dir is not None and os.path.lexists(args.output_dir):
         parser.error(f"output path already exists: {args.output_dir}")
     try:
-        promtool = os.path.abspath(cli.require_promtool(args.promtool))
-    except ValueError as exc:
-        parser.error(f"{exc}. Install promtool from a Prometheus release and pass --promtool PATH.")
-
-    try:
         with TemporaryDirectory(prefix="incident-payment-") as temporary:
             workspace = Path(temporary)
+            if args.routing:
+                from .routing import run_routing_demo
+
+                amtool = args.amtool if args.amtool is not None else os.environ.get("AMTOOL") or "amtool"
+                return run_routing_demo(workspace, amtool, args.output_dir)
+            executable = args.promtool if args.promtool is not None else os.environ.get("PROMTOOL") or "promtool"
+            try:
+                promtool = os.path.abspath(cli.require_promtool(executable))
+            except ValueError as exc:
+                parser.error(f"{exc}. Install promtool from a Prometheus release and pass --promtool PATH.")
             if args.holdout:
                 from .holdout import run_holdout_demo
 

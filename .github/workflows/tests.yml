@@ -329,6 +329,25 @@ jobs:
             cd "$smoke"
             unset PYTHONPATH
             routing_cli="$smoke/routing-venv/bin/incident-to-promtool"
+            (
+              unset GITHUB_WORKSPACE GITHUB_ACTION_PATH PROMTOOL AMTOOL
+              PATH='' "$routing_cli" demo --routing --amtool "$RUNNER_TEMP/amtool" \
+                --output-dir routing-demo > routing-demo.md
+              cd routing-demo
+              cmp -- review.md ../routing-demo.md
+              check_case() {
+                local name=$1 after=$2 expected=$3 status=0
+                "$routing_cli" compare-routing page.webhook.json warning.webhook.json \
+                  --before baseline.yml --after "$after" --amtool "$RUNNER_TEMP/amtool" \
+                  --fail-on protected-removal --protect-receiver payments-oncall --format json \
+                  --junit-report "../$name.xml" > "../$name.json" || status=$?
+                test "$status" -eq "$expected"
+                cmp -- "$name.json" "../$name.json"
+                cmp -- "$name.junit.xml" "../$name.xml"
+              }
+              check_case oncall-lost stop.yml 1
+              check_case audit-retired retire-audit.yml 0
+            )
             webhook="$GITHUB_WORKSPACE/demo/alertmanager.webhook.json"
             original="$GITHUB_WORKSPACE/demo/payment-routing.yml"
             with_audit="$GITHUB_WORKSPACE/demo/payment-routing-audit.yml"

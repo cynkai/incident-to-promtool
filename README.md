@@ -1,8 +1,11 @@
 # Incident to Promtool
 
-Replay a past incident to see when a proposed Prometheus alert would first fire, whether it would fire again, and when it would clear. Compare rule changes with `promtool` and run the same checks on pull requests.
+Replay past incidents before merging changes to Prometheus alert rules or Alertmanager routes. See when an alert would fire and clear, and which receivers would get the page.
 
-Would an alert tuned on two past incidents page you during a brief spike? Two of nine settings passed both synthetic payment queue backlogs. On a third incident held out of tuning, the rule with no firing delay was firing at both 1m and 2m, when the alert should have been quiet. The rule with a one-minute delay stayed quiet at all three checkpoints. [Review the winning rule](demo/recovery/winner-review.md) · [See its YAML patch](demo/recovery/winner.patch) · [Run the example](#test-passing-rules-on-a-new-incident)
+| What are you changing? | Try a bundled replay |
+| --- | --- |
+| A rule's firing delay | [See whether a payment alert fires within seven minutes](#install-the-cli-from-github) |
+| An Alertmanager route | [See whether the payment team still gets paged](#try-the-alertmanager-routing-demo) |
 
 ## Quickstart
 
@@ -53,6 +56,35 @@ To check when an alert clears, run `incident-to-promtool demo --recovery`. Two q
 
 To test alert flapping, run `incident-to-promtool demo --flapping`. Of the three bundled rules, the **2m** `keep_firing_for` setting avoids a second firing and clears by **9m**. [Flapping example](#경보-재발화-횟수-제한)
 
+### Try the Alertmanager routing demo
+
+A payment page goes to `payments-oncall` and `payments-audit`. Which edit can you merge when you retire the audit copy? With Python 3.10+ and Alertmanager's `amtool` on your PATH, run this from any directory. The package includes both captured webhooks and all three route configurations. The Alertmanager release archive contains the `amtool` binary. [Get amtool](https://github.com/prometheus/alertmanager/releases/tag/v0.35.1)
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.4.0.zip'
+incident-to-promtool demo --routing --output-dir routing-replay
+```
+
+| Routing edit | Where the page goes | On-call check |
+| --- | --- | --- |
+| Stop routing after the audit copy | `payments-audit` | Fail |
+| Remove the audit copy | `payments-oncall` | Pass |
+
+The warning still goes to `payments-triage` in both cases. The demo exits **0** when it reproduces both outcomes. Omit `--output-dir` for a terminal-only review. To keep the files, choose a new directory. It will contain the captures and configs, `review.md`, and JSON and JUnit reports for each edit.
+
+To try a change yourself, edit `stop.yml` in the exported directory and rerun the same gate. With the original file, this exits **1**. Setting `continue: true` on the audit route lets the page reach on-call and the check exits **0**.
+
+```sh
+cd routing-replay
+incident-to-promtool compare-routing page.webhook.json warning.webhook.json \
+  --before baseline.yml --after stop.yml \
+  --fail-on protected-removal --protect-receiver payments-oncall
+```
+
+To try it on GitHub, select **routing** in the **Payment replay demo** workflow. Its job summary shows the receiver changes, and the `payment-routing-replay` artifact contains the same files. [Open the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml) · [Use the check on your own PRs](#run-the-receiver-check-on-pull-requests)
+
 ### Try your own alert hold times
 
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
@@ -87,7 +119,7 @@ For your own fixtures, use `compare-candidates --vary-alert NAME` with either op
 
 ### Test passing rules on a new incident
 
-Two alert settings pass both sustained backlog incidents. Would either raise a false alarm during a brief spike? The holdout demo sets that third trace aside until the first comparison has finished. Run it locally with the CLI's `sweep` extra installed.
+Two of nine alert settings pass both sustained backlog incidents. Would either raise a false alarm during a brief spike? The holdout demo sets that third trace aside until the first comparison has finished. Run it locally with the CLI's `sweep` extra installed.
 
 ```sh
 incident-to-promtool demo --holdout --output-dir queue-holdout
@@ -300,7 +332,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.3.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.4.0
         id: routes
         with:
           before: alertmanager.yml
@@ -323,7 +355,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.3.0`. Use `@v0.3` to follow patch releases in the 0.3 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.4.0`. Use `@v0.4` to follow patch releases in the 0.4 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 To replay selected captures in a specific order, replace `webhook-dir` with the multiline `webhooks` input and list one file per line. Omit `webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -1634,6 +1666,8 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 라우팅, 사일런스, 억제 설정은 웹훅에 포함된 알람 집합에 영향을 줍니다. 선택한 평가 시점에 해당 알람에서 기대하는 발화 인스턴스 전체를 담은 웹훅을 사용하세요.
 
 웹훅의 각 경보가 새 Alertmanager 설정에서 어느 수신자로 연결되는지는 `check-routing`으로 검사합니다. 예를 들어 결제 경보의 `severity`를 `page`에서 `warning`으로 바꾸면 최초 발화는 여전히 5분 30초지만, 예제 설정에서 수신자는 `payments-oncall`에서 `payments-triage`로 바뀝니다. [로컬에서 수신자 검사 실행](#check-which-alertmanager-receiver-matches)
+
+설치한 CLI에서 `incident-to-promtool demo --routing`을 실행하면 결제 호출과 경고가 어느 수신자로 가는지 확인할 수 있습니다. `--output-dir routing-replay`를 더하면 두 웹훅, 설정 세 개, JSON·JUnit 보고서와 요약을 함께 저장합니다. [라우팅 데모 설치와 실행](#try-the-alertmanager-routing-demo)
 
 라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `fail-on: protected-removal`과 `protect-receivers`로 결제 당직 수신자를 지정하면 감사용 수신자를 정리하는 변경은 통과하고, 기존 결제 호출에서 당직 수신자가 빠지면 실패합니다. 기준 캡처에서 당직 수신자를 한 번도 거치지 않았다면 도구가 해당 이름을 알려줍니다. GitLab이나 Jenkins에서는 `--junit-report`로 각 경보를 테스트 케이스로 확인할 수 있습니다. [JUnit 적용 예제](#publish-routing-results-as-junit) · [결제 예제](#protect-an-on-call-receiver) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
 

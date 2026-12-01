@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "incident-to-promtool"
-version = "0.3.0"
+version = "0.4.0"
 description = "Turn captured Prometheus incidents into offline alert-rule regression tests."
 readme = "README.md"
 license = "MIT"
@@ -38,7 +38,11 @@ include-package-data = false
 "incident_to_promtool_demo.samples" = "demo"
 
 [tool.setuptools.package-data]
-"incident_to_promtool_demo.samples" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
+"incident_to_promtool_demo.samples" = [
+    "demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml",
+    "alertmanager.webhook.json", "payment-warning.webhook.json",
+    "payment-routing-audit.yml", "payment-routing-stop.yml", "payment-routing.yml",
+]
 "incident_to_promtool_demo.samples.recovery" = [
     "incident.json", "incident.matrix.json", "baseline.rules.yml", "keep-firing.rules.yml",
     "flapping.incident.json", "flapping.matrix.json", "long-hold.rules.yml", "sweep.policy.json",
