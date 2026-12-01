@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 
 CLI = Path(__file__).resolve().parents[1] / "incident_to_promtool.py"
@@ -48,7 +49,8 @@ class CompareRoutingTests(unittest.TestCase):
     def source(self, path):
         return {"path": path, "sha256": sha256((self.root / path).read_bytes()).hexdigest()}
 
-    def run_cli(self, *webhooks, gate=None, fmt="json", amtool=AMTOOL, status=0, changed_only=False, protected=()):
+    def run_cli(self, *webhooks, gate=None, fmt="json", amtool=AMTOOL, status=0, changed_only=False, protected=(),
+                junit_report=None):
         cmd = [sys.executable, CLI, "compare-routing", *webhooks, "--before", self.before, "--after", self.after]
         if gate is not None:
             cmd.extend(["--fail-on", gate])
@@ -59,6 +61,8 @@ class CompareRoutingTests(unittest.TestCase):
             cmd.extend(["--amtool", amtool])
         if changed_only:
             cmd.append("--changed-only")
+        if junit_report is not None:
+            cmd.extend(["--junit-report", junit_report])
         result = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, status, f"{result.stdout}\n{result.stderr}")
         if status == 2:
@@ -230,6 +234,91 @@ class CompareRoutingTests(unittest.TestCase):
         self.assertIn("--changed-only requires Markdown output", result.stderr)
 
     @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
+    def test_junit_uses_each_gates_verdict_and_preserves_repeated_captures(self):
+        pager, audit = "당직 <pager>", "audit & log"
+        self.config(self.before, {"pages": [pager, audit], "warnings": ["desk"]})
+        self.config(self.after, {"pages": [pager], "warnings": ["desk", "chat"]})
+        common = {"alertname": "Queue <backlog> & retries"}
+        self.webhook(self.first, [{**common, "team": "pages"}, {**common, "team": "warnings"}])
+        self.webhook(self.second, [{}])
+        modes = (("any-change", (), [True, True]), ("removal", (), [True, False]),
+                 ("protected-removal", [pager], [False, False]), ("protected-removal", [audit], [True, False]))
+        for gate, names, first_failures in modes:
+            with self.subTest(gate=gate, names=names):
+                xml = self.root / "routing.xml"
+                paths = [self.first, self.second, self.first]
+                result = self.run_cli(*paths, gate=gate, protected=names, status=int(any(first_failures)),
+                                      junit_report=xml)
+                machine = json.loads(result.stdout)
+                root = ElementTree.fromstring(xml.read_bytes())
+                xml.unlink()
+                expected = [*first_failures, False, *first_failures]
+                self.assertEqual(root.tag, "testsuites")
+                self.assertEqual((root.get("tests"), root.get("failures")), ("5", str(sum(expected))))
+                self.assertEqual([suite.get("name") for suite in root.findall("testsuite")], paths)
+                cases = root.findall("./testsuite/testcase")
+                self.assertEqual([case.find("failure") is not None for case in cases], expected)
+                self.assertEqual(len({(case.get("classname"), case.get("name")) for case in cases}), 5)
+                self.assertIn(common["alertname"], cases[0].get("name"))
+                for suite, capture in zip(root.findall("testsuite"), machine["webhooks"], strict=True):
+                    self.assertEqual(int(suite.get("tests")), len(capture["alerts"]))
+                    self.assertEqual(int(suite.get("failures")), sum(not r["passed"] for r in capture["alerts"]))
+                    props = {p.get("name"): p.get("value") for p in suite.findall("properties/property")}
+                    self.assertEqual(props["fail_on"], gate)
+                    self.assertEqual(props["webhook.path"], capture["path"])
+                    self.assertEqual(props["webhook.sha256"], capture["sha256"])
+                    if names:
+                        self.assertEqual(json.loads(props["protected_receivers"]), names)
+                diagnostic = json.loads(cases[0].findtext("failure" if first_failures[0] else "system-out"))
+                self.assertEqual(diagnostic["removed_receivers"], [audit])
+                self.assertEqual(diagnostic["after_receivers"], [pager])
+                if not first_failures[1]:
+                    self.assertEqual(json.loads(cases[1].findtext("system-out"))["added_receivers"], ["chat"])
+
+    @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
+    def test_changed_only_markdown_keeps_identical_full_junit_sidecar_and_stdout(self):
+        self.config(self.after, {"red": ["oncall"]})
+        self.webhook(self.first, [{"alertname": "PreviouslyQuiet"}, {"alertname": "Redirected", "team": "red"}])
+        xml = self.root / "routing.xml"
+        markdown = self.run_cli(self.first, fmt="markdown", changed_only=True, junit_report=xml, status=1).stdout
+        self.assertNotIn("PreviouslyQuiet", markdown)
+        self.assertIn("Redirected", markdown)
+        stdout = self.run_cli(self.first, fmt="junit", status=1).stdout
+        self.assertEqual(stdout.encode("utf-8"), xml.read_bytes())
+        names = [case.get("name") for case in ElementTree.fromstring(stdout).findall(".//testcase")]
+        self.assertEqual(len(names), 2)
+        self.assertIn("PreviouslyQuiet", names[0])
+        self.assertIn("Redirected", names[1])
+
+    @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
+    def test_junit_input_and_output_errors_leave_no_partial_result(self):
+        xml = self.root / "occupied.xml"
+        xml.write_bytes(b"previous run")
+        self.run_cli(self.first, junit_report=xml, status=2)
+        self.assertEqual(xml.read_bytes(), b"previous run")
+        xml.unlink()
+        self.run_cli(self.first, fmt="markdown", junit_report=self.root / "absent" / xml.name, status=2)
+        (self.root / self.second).write_text("not a webhook")
+        self.run_cli(self.first, self.second, fmt="junit", junit_report=xml, status=2)
+        self.assertFalse(xml.exists())
+        self.run_cli(self.first, amtool=self.root / "missing amtool", junit_report=xml, status=2)
+        self.run_cli(self.first, fmt="junit", changed_only=True, junit_report=xml, status=2)
+        self.assertFalse(xml.exists())
+
+    @unittest.skipUnless(AMTOOL and HAS_YAML and os.name == "posix" and os.fsdecode(b"\xff") == "\udcff",
+                         "needs amtool, PyYAML and POSIX surrogateescape")
+    def test_junit_ids_remain_unique_after_xml_character_replacement(self):
+        paths = [os.fsdecode(b"capture-\xff-\x01-<&>.json"), "capture-\ufffd-\ufffd-<&>.json"]
+        for path in paths:
+            self.webhook(path, [{"alertname": "Latency <p99>"}])
+        xml = self.run_cli(*paths, fmt="junit").stdout
+        self.assertNotIn("\x01", xml)
+        cases = ElementTree.fromstring(xml).findall("./testsuite/testcase")
+        self.assertEqual(len(cases), 2)
+        self.assertEqual(len({(case.get("classname"), case.get("name")) for case in cases}), 2)
+        self.assertTrue(all("<&>" in case.get("classname") for case in cases))
+
+    @unittest.skipUnless(AMTOOL and HAS_YAML, "needs amtool and PyYAML")
     def test_byte_identical_invalid_configs_still_need_native_validation(self):
         self.config(self.before, {}, fallback="declared")
         config = json.loads((self.root / self.before).read_bytes())
@@ -273,7 +362,10 @@ class CompareRoutingTests(unittest.TestCase):
                 self.webhook(self.second, [{k: labels[k] for k in reversed(labels)}])
                 sources = [self.source(path) for path in paths]
                 log.write_text("", encoding="utf-8")
-                report = json.loads(self.run_cli(self.first, self.second, amtool=engine, status=0 if identical else 1).stdout)
+                xml = self.root / f"batch-{identical}.xml"
+                report = json.loads(self.run_cli(self.first, self.second, amtool=engine, junit_report=xml,
+                                                 status=0 if identical else 1).stdout)
+                self.assertEqual(ElementTree.parse(xml).getroot().get("tests"), "3")
                 self.assertEqual([report["before"], report["after"]], sources[:2])
                 self.assertEqual([{k: part[k] for k in ("path", "sha256")} for part in report["webhooks"]], sources[2:])
                 self.assertEqual([r["labels"] for part in report["webhooks"] for r in part["alerts"]], [labels, {}, labels])

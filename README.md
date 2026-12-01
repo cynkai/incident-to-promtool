@@ -26,7 +26,7 @@ The ten-minute replay checks that `PaymentErrorsHigh` is quiet at **1m30s** and 
 
 Deploying this alert with Helm or Kustomize? Check that the rendered `PrometheusRule` still has the rule that fired at 5m30s. [Verify a rendered PrometheusRule](#verify-a-rendered-prometheusrule) · [See the edits that made it miss the deadline](#explain-a-change-to-an-alert)
 
-Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. You can also replay routing changes before a merge, for example to retire an audit receiver while keeping every payment page on call. [See the receiver diff](demo/kubernetes/payment-routing-comparison.md) · [Protect an on-call receiver](#protect-an-on-call-receiver)
+Would that alert still reach the payment on-call route? Changing `severity` from `page` to `warning` keeps the same firing time and selects a different Alertmanager receiver. You can also replay routing changes before a merge, for example to retire an audit receiver while keeping every payment page on call. [Protect an on-call receiver](#protect-an-on-call-receiver) · [View routing results in CI](#publish-routing-results-as-junit)
 
 Try two hold times one second apart. The rule evaluates every 30 seconds. With `3m30s` it fires exactly at **7m**. With `3m31s` it first fires at **7m30s**, and the command exits **1**.
 
@@ -300,7 +300,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.2.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.3.0
         id: routes
         with:
           before: alertmanager.yml
@@ -312,21 +312,76 @@ jobs:
           fail-on: protected-removal
           protect-receivers: |
             payments-oncall
-      - name: Save receiver report
+          junit: 'true'
+      - name: Save receiver reports
         if: ${{ !cancelled() && steps.routes.outputs.report-path != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: receiver-report
-          path: ${{ steps.routes.outputs.report-path }}
+          path: |
+            ${{ steps.routes.outputs.report-path }}
+            ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.2.0`. Use `@v0.2` to follow patch releases in the 0.2 series.
+The example pins the Action to version `v0.3.0`. Use `@v0.3` to follow patch releases in the 0.3 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 To replay selected captures in a specific order, replace `webhook-dir` with the multiline `webhooks` input and list one file per line. Omit `webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
 List one protected receiver per line. To cover every receiver, omit `protect-receivers` and use `fail-on: removal` for losses or the default `any-change` for additions and losses. Completed comparisons expose `passed`, `alerts`, `changed`, `removed-from` and `report-path`. In protected mode, `protected-losses` counts the alerts that lost at least one protected receiver. A page that loses two protected receivers counts once. Large job summaries show up to 20 changed alerts and put protected losses first. The upload step keeps the full JSON for either verdict. [Action inputs and outputs](compare-routing/action.yml)
 
 On Linux x86-64 the action downloads a checksum-verified `amtool` 0.35.1 by default. Set `amtool-version: 0.28.1` to use the older supported release. The action uses Python 3.10+ and installs PyYAML 6 in a temporary environment if needed. For offline runs, install PyYAML 6 in the runner's `python3` environment and set the `amtool` input to the installed executable, for example `/usr/local/bin/amtool`.
+
+### Publish routing results as JUnit
+
+Each captured webhook becomes a test suite and each alert becomes a test case. In the payment demo, the change that drops `payments-oncall` produces two cases with one failure. Retiring only `payments-audit` produces two passing cases. Open a failed case to see the receiver sets before and after the change. Suite properties record the input paths, SHA-256 digests and any Git commits used for the replay.
+
+From `named-rules/routing/` in the extracted Kubernetes demo, run the following with the `routing` extra and `amtool` installed. It prints the changed rows in Markdown, writes **all** alert results to a new XML file and exits **1**. The demo artifact also contains the two completed `protected-*.junit.xml` reports. [Open the payment demo](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+
+```sh
+incident-to-promtool compare-routing --webhook-dir captures \
+  --before audit-continue.yml --after audit-stop.yml \
+  --fail-on protected-removal --protect-receiver payments-oncall \
+  --changed-only --junit-report routing-results.xml
+```
+
+Use `--format junit` to stream XML to standard output. Use `--junit-report FILE` to keep Markdown or JSON output alongside XML from the same replay. Give this option a fresh path for each run. A completed comparison exits **0** or **1** and writes the file. An invalid input or an occupied report path exits **2** and leaves existing files intact.
+
+For GitLab merge request pipelines, this job compares the diff base to the checked-out commit and publishes the cases to the **Tests** tab. Use a runner with the CLI, its `routing` extra and `amtool` installed. Set the config path, capture directory and receiver name to match your repository.
+
+```yaml
+alert-routing:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - >-
+      incident-to-promtool compare-routing --webhook-dir incidents
+      --webhook-ref "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+      --before alertmanager.yml --before-ref "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+      --after alertmanager.yml --after-ref "$CI_COMMIT_SHA"
+      --fail-on protected-removal --protect-receiver payments-oncall
+      --junit-report "routing-${CI_JOB_ID}.xml"
+  artifacts:
+    when: always
+    reports:
+      junit: "routing-${CI_JOB_ID}.xml"
+```
+
+In a Jenkins Declarative Pipeline, pass `--junit-report "routing-${BUILD_NUMBER}.xml"` to the CLI in your shell step. Add this block to the same stage to publish the current build's results even when a case fails.
+
+```groovy
+post {
+    always {
+        script {
+            def report = "routing-${env.BUILD_NUMBER}.xml"
+            if (fileExists(report)) {
+                junit testResults: report
+            }
+        }
+    }
+}
+```
 
 ### Verify a rendered PrometheusRule
 
@@ -1580,7 +1635,7 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 
 웹훅의 각 경보가 새 Alertmanager 설정에서 어느 수신자로 연결되는지는 `check-routing`으로 검사합니다. 예를 들어 결제 경보의 `severity`를 `page`에서 `warning`으로 바꾸면 최초 발화는 여전히 5분 30초지만, 예제 설정에서 수신자는 `payments-oncall`에서 `payments-triage`로 바뀝니다. [로컬에서 수신자 검사 실행](#check-which-alertmanager-receiver-matches)
 
-라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `fail-on: protected-removal`과 `protect-receivers`로 결제 당직 수신자를 지정하면 감사용 수신자를 정리하는 변경은 통과하고, 기존 결제 호출에서 당직 수신자가 빠지면 실패합니다. 기준 캡처에서 당직 수신자를 한 번도 거치지 않았다면 도구가 해당 이름을 알려줍니다. [결제 예제](#protect-an-on-call-receiver) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
+라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `fail-on: protected-removal`과 `protect-receivers`로 결제 당직 수신자를 지정하면 감사용 수신자를 정리하는 변경은 통과하고, 기존 결제 호출에서 당직 수신자가 빠지면 실패합니다. 기준 캡처에서 당직 수신자를 한 번도 거치지 않았다면 도구가 해당 이름을 알려줍니다. GitLab이나 Jenkins에서는 `--junit-report`로 각 경보를 테스트 케이스로 확인할 수 있습니다. [JUnit 적용 예제](#publish-routing-results-as-junit) · [결제 예제](#protect-an-on-call-receiver) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
 
 결제 예제는 조용한 시점을 수동으로 지정하고, 장애 시작 5분 시점의 발화 기대값은 합성 웹훅에서 읽습니다.
 

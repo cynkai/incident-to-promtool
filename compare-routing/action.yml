@@ -31,6 +31,9 @@ inputs:
   protect-receivers:
     description: Exact receiver names to protect for fail-on protected-removal, one per line. Each must match at least one alert in the baseline.
     required: false
+  junit:
+    description: Set to true to save a JUnit XML report with one test case per captured alert.
+    default: 'false'
   amtool:
     description: Existing amtool executable to use in place of the pinned download.
     required: false
@@ -56,6 +59,9 @@ outputs:
   report-path:
     description: Absolute runner path to the full compare-routing JSON report on a completed pass or failure.
     value: ${{ steps.compare.outputs.report-path }}
+  junit-path:
+    description: Absolute runner path to the JUnit XML report on a completed pass or failure when junit is true.
+    value: ${{ steps.compare.outputs.junit-path }}
 runs:
   using: composite
   steps:
@@ -74,6 +80,7 @@ runs:
         INCIDENT_REPO: ${{ inputs.repo }}
         INCIDENT_FAIL_ON: ${{ inputs.fail-on }}
         INCIDENT_PROTECT_RECEIVERS: ${{ inputs.protect-receivers }}
+        INCIDENT_JUNIT: ${{ inputs.junit }}
         INCIDENT_AMTOOL: ${{ inputs.amtool }}
         INCIDENT_AMTOOL_VERSION: ${{ inputs.amtool-version }}
       run: python3 -I "$INCIDENT_ACTION_PATH/run.py"

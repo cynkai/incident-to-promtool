@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,7 +63,9 @@ class CompareGitRoutingTests(unittest.TestCase):
     def test_commit_pinned_inputs_survive_worktree_edits(self):
         (self.repo / CONFIG).write_text("uncommitted text", encoding="utf-8")
         (self.repo / WEBHOOK).unlink()
-        report = self.compare("--before-ref", "HEAD^", "--after-ref", "HEAD", "--webhook-ref", "HEAD^", status=1)
+        junit = self.cwd / "routing.xml"
+        report = self.compare("--before-ref", "HEAD^", "--after-ref", "HEAD", "--webhook-ref", "HEAD^",
+                              "--junit-report", junit, status=1)
         self.assertEqual(report["before"], {"path": CONFIG, "commit": self.base,
                                             "sha256": hashlib.sha256(self.original).hexdigest()})
         self.assertEqual(report["after"], {"path": CONFIG, "commit": self.head,
@@ -70,6 +73,10 @@ class CompareGitRoutingTests(unittest.TestCase):
         capture, = report["webhooks"]
         self.assertEqual((capture["path"], capture["commit"], capture["sha256"]),
                          (WEBHOOK, self.base, hashlib.sha256(self.page).hexdigest()))
+        props = {p.get("name"): p.get("value") for p in ElementTree.parse(junit).findall("testsuite/properties/property")}
+        for role, source in (("before", report["before"]), ("after", report["after"]), ("webhook", capture)):
+            for field in ("path", "sha256", "commit"):
+                self.assertEqual(props[f"{role}.{field}"], source[field])
         self.assertEqual(capture["alerts"][0]["added_receivers"], ["payments-audit"])
         at_head = self.compare("--before-ref", "HEAD^", "--after-ref", "HEAD", "--webhook-ref", "HEAD")
         self.assertEqual(at_head["summary"], {"alerts": 1, "changed": 0, "removed_from": 0})

@@ -550,6 +550,7 @@ jobs:
           webhook-dir: kubernetes-review/named-rules/routing/captures
           fail-on: protected-removal
           protect-receivers: payments-oncall
+          junit: 'true'
           amtool: ${{ runner.temp }}/amtool
 
       - name: Retire the audit receiver while preserving the payment on-call page
@@ -561,6 +562,7 @@ jobs:
           webhook-dir: kubernetes-review/named-rules/routing/captures
           fail-on: protected-removal
           protect-receivers: payments-oncall
+          junit: 'true'
           amtool: ${{ runner.temp }}/amtool
 
       - name: Verify and save the routing Action reports
@@ -581,19 +583,20 @@ jobs:
           import os
           from pathlib import Path
           import shutil
+          from xml.etree import ElementTree
 
-          def report_path(variant, outcome, passed, removed, protected_losses=None):
+          def routing_outputs(variant, outcome, passed, removed, protected_losses=None):
               outputs = json.loads(os.environ[f"{variant.upper()}_OUTPUTS"])
               if (os.environ[f"{variant.upper()}_OUTCOME"], outputs["passed"], outputs["alerts"],
                   outputs["changed"], outputs["removed-from"]) != (outcome, passed, "2", "1", removed):
                   raise SystemExit(f"Unexpected routing Action outputs for {variant}.")
               if protected_losses is not None and outputs["protected-losses"] != str(protected_losses):
                   raise SystemExit(f"Unexpected protected receiver loss count for {variant}.")
-              return Path(outputs["report-path"])
+              return outputs
 
           routing = Path("kubernetes-review/named-rules/routing")
           for variant, outcome, passed, removed in (("stop", "failure", "false", "1"), ("continue", "success", "true", "0")):
-              path = report_path(variant, outcome, passed, removed)
+              path = Path(routing_outputs(variant, outcome, passed, removed)["report-path"])
               reference = json.loads((routing / f"audit-{variant}.json").read_bytes())
               for source in (reference["before"], reference["after"], *reference["webhooks"]):
                   source["path"] = str(routing / source["path"])
@@ -601,7 +604,7 @@ jobs:
                   raise SystemExit(f"The routing Action report differs from the CLI for audit-{variant}.")
               shutil.copyfile(path, routing / f"action-{variant}.json")
 
-          path = report_path("directory", "failure", "false", "1")
+          path = Path(routing_outputs("directory", "failure", "false", "1")["report-path"])
           reference = json.loads((routing / "action-stop.json").read_bytes())
           captures = routing / "captures"
           reference["webhook_directory"] = {"path": str(captures), "files": 2}
@@ -616,7 +619,8 @@ jobs:
               ("audit_retired", "alertmanager.yml", "payments-oncall", "payments-audit", True),
           ):
               protected_losses = int(not passed)
-              path = report_path(variant, "success" if passed else "failure", str(passed).lower(), "1", protected_losses)
+              outputs = routing_outputs(variant, "success" if passed else "failure", str(passed).lower(), "1", protected_losses)
+              path = Path(outputs["report-path"])
               report = json.loads(path.read_bytes())
               assert report["before"]["path"] == str(routing / "audit-continue.yml")
               assert report["after"]["path"] == str(routing / after_config)
@@ -633,7 +637,25 @@ jobs:
               assert page["added_receivers"] == [] and page["passed"] is passed
               assert warning["before_receivers"] == warning["after_receivers"] == ["payments-triage"]
               assert warning["removed_protected_receivers"] == [] and warning["passed"] is True
-              shutil.copyfile(path, routing / ("protected-" + variant.replace("_", "-") + ".json"))
+              xml_path = Path(outputs["junit-path"])
+              root = ElementTree.parse(xml_path).getroot()
+              assert (root.tag, root.get("tests"), root.get("failures")) == ("testsuites", "2", str(protected_losses))
+              for suite, capture in zip(root.findall("testsuite"), report["webhooks"], strict=True):
+                  alert, = capture["alerts"]
+                  case, = suite.findall("testcase")
+                  assert case.get("classname") == capture["path"]
+                  assert alert["labels"]["alertname"] in case.attrib["name"]
+                  assert (suite.get("tests"), suite.get("failures")) == ("1", str(int(not alert["passed"])))
+                  failure = case.find("failure")
+                  assert (failure is None) == alert["passed"]
+                  if alert["changed"]:
+                      evidence = case.find("system-out") if alert["passed"] else failure
+                      details = json.loads(evidence.text)
+                      for key in ("labels", "before_receivers", "after_receivers", "removed_receivers", "removed_protected_receivers"):
+                          assert details[key] == alert[key]
+              stem = "protected-" + variant.replace("_", "-")
+              shutil.copyfile(path, routing / (stem + ".json"))
+              shutil.copyfile(xml_path, routing / (stem + ".junit.xml"))
 
       - name: Identify the missing rule by name
         id: names

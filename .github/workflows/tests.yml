@@ -76,6 +76,7 @@ jobs:
           protect-receivers: |
             payments-oncall
             payments-triage
+          junit: 'true'
       - name: Accept the configuration that retains the on-call receiver
         if: matrix.version == '3.11.0'
         id: kept-oncall
@@ -105,9 +106,28 @@ jobs:
           import os
           from pathlib import Path
           import subprocess
+          from xml.etree import ElementTree
 
           def commit(ref):
               return subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
+
+          def check_junit(path, report):
+              root = ElementTree.parse(path).getroot()
+              assert (root.tag, root.get("tests"), root.get("failures")) == ("testsuites", "2", "1")
+              for suite, webhook in zip(root.findall("testsuite"), report["webhooks"], strict=True):
+                  assert suite.get("name") == webhook["path"]
+                  properties = {p.get("name"): p.get("value") for p in suite.findall("properties/property")}
+                  assert properties["fail_on"] == report["fail_on"]
+                  for role, source in (("webhook", webhook), ("before", report["before"]), ("after", report["after"])):
+                      for key in ("path", "sha256", "commit"):
+                          assert properties[f"{role}.{key}"] == source[key]
+                  case, = suite.findall("testcase")
+                  alert, = webhook["alerts"]
+                  failure = case.find("failure")
+                  assert (failure is None) == alert["passed"]
+                  if failure is not None:
+                      assert failure.get("type") == report["fail_on"]
+                      assert json.loads(failure.text)["removed_protected_receivers"] == ["payments-oncall"]
 
           base = commit("HEAD~2")
           captures = ["incidents/page.json", "incidents/warnings/payment.JSON"]
@@ -127,12 +147,14 @@ jobs:
                   assert webhook["commit"] == base and webhook["sha256"] == hashlib.sha256(content).hexdigest()
               page, warning = [webhook["alerts"][0] for webhook in report["webhooks"]]
               if env == "LOST":
+                  check_junit(outputs["junit-path"], report)
                   assert report["fail_on"] == "protected-removal" and outputs["protected-losses"] == "1"
                   assert report["protected_receivers"] == ["payments-oncall", "payments-triage"]
                   assert report["summary"]["protected_losses"] == 1
                   assert page["removed_protected_receivers"] == ["payments-oncall"]
                   assert warning["removed_protected_receivers"] == []
               else:
+                  assert not outputs.get("junit-path")
                   assert report["fail_on"] == "removal" and not outputs.get("protected-losses")
                   assert "protected_receivers" not in report
               assert page["labels"]["severity"] == "page" and page["passed"] is passed

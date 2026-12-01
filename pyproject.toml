@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "incident-to-promtool"
-version = "0.2.0"
+version = "0.3.0"
 description = "Turn captured Prometheus incidents into offline alert-rule regression tests."
 readme = "README.md"
 requires-python = ">=3.10"
-keywords = ["prometheus", "alertmanager", "promtool", "github-actions", "regression-testing", "observability", "kubernetes"]
+keywords = ["prometheus", "alertmanager", "promtool", "github-actions", "regression-testing", "observability", "kubernetes", "junit"]
 
 [project.optional-dependencies]
 kubernetes = ["PyYAML>=6,<7"]

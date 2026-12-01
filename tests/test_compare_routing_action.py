@@ -3,11 +3,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +45,7 @@ class CompareRoutingActionTests(unittest.TestCase):
         warning["alerts"][0]["labels"]["severity"] = "warning"
         (self.checkout / self.warning).write_text(json.dumps(warning), encoding="utf-8")
 
-    def run_action(self, inputs, expected_exit):
+    def run_action(self, inputs, expected_exit, *, output_destination=None):
         # Exercise the same env bindings and shell command as a consumer of the composite action.
         step, = self.metadata["runs"]["steps"]
         bindings = {"${{ github.action_path }}": str(ACTION)}
@@ -51,14 +53,30 @@ class CompareRoutingActionTests(unittest.TestCase):
             bindings["${{ inputs." + key + " }}"] = inputs.get(key, spec.get("default", ""))
         env = {**os.environ, **{key: bindings[value] for key, value in step["env"].items()},
                "RUNNER_TEMP": str(self.runner), "GITHUB_WORKSPACE": str(self.checkout),
-               "GITHUB_STEP_SUMMARY": str(self.summary), "GITHUB_OUTPUT": str(self.outputs),
+               "GITHUB_STEP_SUMMARY": str(self.summary), "GITHUB_OUTPUT": str(output_destination or self.outputs),
                "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
                "PIP_NO_INDEX": "1", "PIP_CONFIG_FILE": os.devnull, "PIP_FIND_LINKS": ""}
         self.outputs.write_text("", encoding="utf-8")
         result = subprocess.run([BASH, "-eu", "-o", "pipefail", "-c", step["run"]], cwd=self.checkout,
                                 env=env, capture_output=True, text=True, timeout=45)
         self.assertEqual(result.returncode, expected_exit, result.stderr or result.stdout)
-        return dict(line.split("=", 1) for line in self.outputs.read_text().splitlines())
+        lines = iter(self.outputs.read_text().splitlines())
+        outputs = {}
+        for line in lines:
+            name, marker, delimiter = line.partition("<<")
+            if marker and "=" not in name:
+                value = []
+                for part in lines:
+                    if part == delimiter:
+                        break
+                    value.append(part)
+                else:
+                    self.fail(f"unterminated output {name!r}")
+                outputs[name] = "\n".join(value)
+            else:
+                name, value = line.split("=", 1)
+                outputs[name] = value
+        return outputs
 
     def inputs(self, **options):
         return {"before": self.before, "after": self.after, "amtool": AMTOOL or sys.executable,
@@ -100,7 +118,42 @@ class CompareRoutingActionTests(unittest.TestCase):
         for name, output in self.metadata["outputs"].items():
             self.assertEqual(output["value"], "${{ steps." + step_id + ".outputs." + name + " }}")
         self.assertEqual(set(self.metadata["outputs"]),
-                         {"passed", "alerts", "changed", "removed-from", "protected-losses", "report-path"})
+                         {"passed", "alerts", "changed", "removed-from", "protected-losses", "report-path", "junit-path"})
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_optional_junit_uses_the_single_replay_on_both_verdicts(self):
+        self.runner = self.runner / "with a\nline break"
+        self.runner.mkdir()
+        wrapper = self.root / "counting amtool"
+        wrapper.write_text(f'#!/bin/sh\necho call >> "$0.calls"\nexec {shlex.quote(AMTOOL)} "$@"\n')
+        wrapper.chmod(0o700)
+        calls = Path(str(wrapper) + ".calls")
+        saved = set()
+        for gate, failures in (("any-change", 1), ("removal", 0)):
+            with self.subTest(gate=gate):
+                calls.write_text("")
+                outputs = self.run_action(self.inputs(junit="true", amtool=str(wrapper), **{"fail-on": gate}), failures)
+                self.assertEqual(len(calls.read_text().splitlines()), 4)  # Two distinct alerts in both configs.
+                self.assertEqual(outputs["passed"], str(not failures).lower())
+                path = Path(outputs["junit-path"])
+                self.assertEqual((path.parent, path.suffix), (self.runner, ".xml"))
+                self.assertNotIn(path, saved)
+                json_path = Path(outputs["report-path"])
+                saved.update((path, json_path))
+                report = json.loads(json_path.read_bytes())
+                document = ElementTree.parse(path).getroot()
+                self.assertEqual((document.get("tests"), document.get("failures")), ("2", str(failures)))
+                cases = document.findall("./testsuite/testcase")
+                self.assertEqual([case.find("failure") is None for case in cases],
+                                 [row["passed"] for source in report["webhooks"] for row in source["alerts"]])
+        self.assertEqual(set(self.runner.iterdir()), saved)
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_junit_output_publication_failure_cleans_up_both_files(self):
+        self.summary.write_text("Earlier job summary\n", encoding="utf-8")
+        self.assertEqual(self.run_action(self.inputs(junit="true"), 2, output_destination=self.checkout), {})
+        self.assertEqual(list(self.runner.iterdir()), [])
+        self.assertEqual(self.summary.read_text(), "Earlier job summary\n")
 
     @unittest.skipUnless(AMTOOL, "needs amtool")
     def test_protected_gate_preserves_literal_multiline_names_and_completed_reports(self):
@@ -222,6 +275,7 @@ class CompareRoutingActionTests(unittest.TestCase):
         (self.checkout / "incomplete captures").mkdir()
         shutil.copyfile(self.checkout / "bad webhook", self.checkout / "incomplete captures/broken.json")
         for invalid in ({"before": ""}, {"after": ""}, {"webhooks": " \r\n"}, {"fail-on": "invalid"},
+                        {"junit": "True"}, {"junit": ""}, {"junit": "true", "before": "missing"},
                         {"protect-receivers": "payments-oncall"}, {"fail-on": "protected-removal"},
                         {"fail-on": "protected-removal", "protect-receivers": "payments-triage\nnever-matched"},
                         {"fail-on": "protected-removal", "protect-receivers": "payments-oncall\r\n   \r\n"},

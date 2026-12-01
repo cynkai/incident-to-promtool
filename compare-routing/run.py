@@ -14,6 +14,7 @@ ACTION_DIR = Path(__file__).resolve().parent
 ACTION_ROOT = ACTION_DIR.parent
 sys.path[:0] = [str(ACTION_DIR), str(ACTION_ROOT), str(ACTION_ROOT / "scripts")]
 from action_python import check_python
+from alertmanager_routing import comparison_junit
 from routing_summary import publish_summary
 
 
@@ -42,6 +43,9 @@ def main():
     gate = os.environ.get("INCIDENT_FAIL_ON", "any-change")
     if gate not in ("any-change", "removal", "protected-removal"):
         raise ValueError("fail-on must be any-change, removal or protected-removal")
+    junit = os.environ.get("INCIDENT_JUNIT", "false")
+    if junit not in ("true", "false"):
+        raise ValueError("junit must be true or false")
     command = [str(ACTION_ROOT / "incident_to_promtool.py"), "compare-routing", "--format=json",
                f"--before={before}", f"--after={after}", f"--fail-on={gate}"]
     protected = os.environ.get("INCIDENT_PROTECT_RECEIVERS", "").replace("\r\n", "\n").split("\n")
@@ -78,11 +82,19 @@ def main():
         staging.replace(path)
         outputs = [f"passed={str(passed).lower()}"]
         outputs.extend(f"{key.replace('_', '-')}={value}" for key, value in counts.items())
-        if "\n" in str(path) or "\r" in str(path):
-            delimiter = secrets.token_hex(16)
-            outputs.extend([f"report-path<<{delimiter}", str(path), delimiter])
-        else:
-            outputs.append(f"report-path={path}")
+        paths = {"report-path": path}
+        if junit == "true":
+            with NamedTemporaryFile(dir=staging.parent, prefix="compare-routing-", suffix=".xml", delete=False) as xml:
+                junit_path = Path(xml.name)
+                cleanup.callback(junit_path.unlink, missing_ok=True)
+                xml.write(comparison_junit(report))
+            paths["junit-path"] = junit_path
+        for key, value in paths.items():
+            if "\n" in str(value) or "\r" in str(value):
+                delimiter = secrets.token_hex(16)
+                outputs.extend([f"{key}<<{delimiter}", str(value), delimiter])
+            else:
+                outputs.append(f"{key}={value}")
         report_bytes = path.stat().st_size
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as destination:
             destination.write("\n".join(outputs) + "\n")

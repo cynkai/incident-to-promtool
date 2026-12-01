@@ -1,6 +1,7 @@
 """Check captured alert labels against a local Alertmanager routing tree."""
 
 import argparse
+from collections import Counter
 from contextlib import closing
 import hashlib
 import json
@@ -11,12 +12,13 @@ import stat
 import subprocess
 import sys
 from tempfile import SpooledTemporaryFile, TemporaryDirectory
+from xml.etree import ElementTree
 
 from candidate_review_report import code
 from fixture_inputs import open_regular_input, reject_constant, unique_object
 from incident_to_promtool import (
-    committed_blob_inventory, committed_entry_metadata, git_blob_batch,
-    read_committed_file, resolve_commit, validate_committed_path,
+    XML_INVALID, committed_blob_inventory, committed_entry_metadata, git_blob_batch,
+    read_committed_file, resolve_commit, serialize_junit, validate_committed_path, write_reports,
 )
 
 
@@ -415,10 +417,65 @@ def comparison_markdown(report, *, changed_only=False):
     return "\n".join(lines)
 
 
-def add_routing_options(parser):
+def junit_json(value, *, indent=None):
+    # Preserve names in their original language. XML 1.0 excludes a few code
+    # points JSON can carry literally, so escape just those inside JSON strings.
+    document = json.dumps(value, indent=indent, ensure_ascii=False)
+    return XML_INVALID.sub(lambda match: f"\\u{ord(match[0]):04x}", document)
+
+
+def comparison_junit(report):
+    gate = report["fail_on"]
+    counts = {"tests": str(report["summary"]["alerts"]), "errors": "0", "skipped": "0",
+              "failures": str(report["summary"][ROUTING_GATE_COUNTS[gate]])}
+    root = ElementTree.Element("testsuites", name="Alertmanager routing comparison", **counts)
+    replays = Counter()
+    for webhook in report["webhooks"]:
+        path = XML_INVALID.sub("\ufffd", webhook["path"])
+        # GitLab and Jenkins identify tests by classname and name. Keep repeated
+        # captures distinct even when two filesystem paths sanitize to the same text.
+        replays[path] += 1
+        alerts = webhook["alerts"]
+        suite = ElementTree.SubElement(root, "testsuite", name=path, tests=str(len(alerts)), errors="0", skipped="0",
+                                       failures=str(sum(not row["passed"] for row in alerts)))
+        properties = ElementTree.SubElement(suite, "properties")
+        values = {"fail_on": gate}
+        for role, source in (("before", report["before"]), ("after", report["after"]), ("webhook", webhook)):
+            for key in ("path", "sha256", "commit"):
+                if key in source:
+                    values[f"{role}.{key}"] = source[key]
+        if "protected_receivers" in report:
+            values["protected_receivers"] = junit_json(report["protected_receivers"])
+        for name, value in values.items():
+            ElementTree.SubElement(properties, "property", name=name, value=XML_INVALID.sub("\ufffd", value))
+
+        for row in alerts:
+            title = f"Alert {row['index']}"
+            if replays[path] > 1:
+                title += f" (replay {replays[path]})"
+            if row["labels"].get("alertname"):
+                title += ": " + row["labels"]["alertname"]
+            case = ElementTree.SubElement(suite, "testcase", classname=path, name=XML_INVALID.sub("\ufffd", title))
+            if not row["changed"]:
+                continue
+            if row["passed"]:
+                evidence = ElementTree.SubElement(case, "system-out")
+            else:
+                if gate == "protected-removal":
+                    message = f"Lost protected receivers: {literal(row['removed_protected_receivers'])}"
+                elif gate == "removal":
+                    message = f"Lost receivers: {literal(row['removed_receivers'])}"
+                else:
+                    message = f"Added {literal(row['added_receivers'])}, removed {literal(row['removed_receivers'])}"
+                evidence = ElementTree.SubElement(case, "failure", type=gate, message=XML_INVALID.sub("\ufffd", message))
+            evidence.text = junit_json(row, indent=2)
+    return serialize_junit(root)
+
+
+def add_routing_options(parser, *, formats=("markdown", "json")):
     parser.add_argument("--amtool", default=os.environ.get("AMTOOL") or "amtool", metavar="PATH",
                         help="Alertmanager amtool executable (default: AMTOOL or amtool on PATH)")
-    parser.add_argument("--format", choices=["markdown", "json"], default="markdown", help="report format (default: markdown)")
+    parser.add_argument("--format", choices=formats, default="markdown", help="report format (default: markdown)")
 
 
 def compare_routing_main(argv) -> int:
@@ -439,7 +496,9 @@ def compare_routing_main(argv) -> int:
     parser.add_argument("--webhook-ref", metavar="REF", help="read all webhook inputs from this local Git revision")
     parser.add_argument("--repo", type=Path, default=Path("."), metavar="DIR",
                         help="repository for Git inputs, whose paths are relative to its root (default: current directory)")
-    add_routing_options(parser)
+    parser.add_argument("--junit-report", type=Path, metavar="FILE",
+                        help="write a new JUnit XML file for all alerts, including on a failed gate")
+    add_routing_options(parser, formats=("markdown", "json", "junit"))
     args = parser.parse_args(argv)
     if args.changed_only and args.format != "markdown":
         parser.error("--changed-only requires Markdown output")
@@ -448,10 +507,16 @@ def compare_routing_main(argv) -> int:
                                  repo=args.repo, before_ref=args.before_ref, after_ref=args.after_ref,
                                  webhook_ref=args.webhook_ref, webhook_dir=args.webhook_dir,
                                  protected_receivers=args.protect_receiver)
+        if args.format == "junit" or args.junit_report is not None:
+            document = comparison_junit(report)
+            if args.junit_report is not None:
+                write_reports(report, None, args.junit_report, document)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.format == "json":
+    if args.format == "junit":
+        sys.stdout.buffer.write(document)
+    elif args.format == "json":
         # POSIX paths may contain surrogate-escaped bytes. Preserve them as JSON escapes.
         print(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8", "backslashreplace").decode("utf-8"))
     else:
