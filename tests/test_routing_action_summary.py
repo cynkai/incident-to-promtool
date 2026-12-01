@@ -231,6 +231,48 @@ class RoutingActionSummaryTests(unittest.TestCase):
         for example in (reduction, overlap, loss):
             self.assertIn(f"alert {example['index']}.", preview)
 
+    def test_compact_summary_prioritizes_replaced_webhook_targets_even_when_totals_match(self):
+        gate = "webhook-target-removal"
+        alerts = [row(index, removed=["retired"]) for index in range(1, 26)]
+        receiver = 'pager|<primary>'
+        losses = [{"receiver": receiver, "before": 2, "after": 2, "removed": 1}]
+        for alert in alerts:
+            alert.update(passed=True, webhook_target_losses=[])
+        alerts.append(dict(row(26), before_receivers=[receiver], after_receivers=[receiver],
+                           passed=False, webhook_target_losses=losses))
+        data = report(alerts)
+        data.update(fail_on=gate, passed=False)
+        data["summary"]["webhook_target_failures"] = 1
+
+        for budget in (32, 2048):
+            self.path.write_bytes(b"x" * (summary.SUMMARY_BYTES - budget))
+            log = self.publish(data, summary.SUMMARY_BYTES + 1)
+            self.assertIn("1 lost at least one baseline webhook target", log)
+            document = self.path.read_bytes()
+            self.assertLessEqual(len(document), summary.SUMMARY_BYTES)
+            preview = document[summary.SUMMARY_BYTES - budget:].decode()
+            if budget == 32:
+                self.assertIn("1/26 failed", preview)
+                continue
+            first, *rest = [line for line in preview.splitlines() if line.startswith("- ")]
+            self.assertIn("alert 26.", first)
+            self.assertIn("pager&#124;&#60;primary&#62;", first)
+            self.assertIn("lost 1 baseline webhook target (2 before, 2 after)", unescape(first))
+            self.assertIn("**Pass**", rest[0])
+
+        # One example per failing gate, even when many earlier alerts lost a receiver.
+        data["fail_on"] = ["removal", gate]
+        data["summary"]["failed_alerts"] = len(alerts)
+        for alert in alerts:
+            alert.update(failed_gates=["removal"] if alert["removed_receivers"] else [gate], passed=False)
+        self.path.write_bytes(b"")
+        with patch.object(summary, "MAX_EXAMPLES", 2):
+            self.publish(data, summary.SUMMARY_BYTES + 1)
+        first, second = [line for line in self.path.read_text().splitlines() if line.startswith("- ")]
+        self.assertIn("alert 1. Failed removal", first)
+        self.assertIn("alert 26. Failed webhook-target-removal", second)
+        self.assertIn("lost 1 baseline webhook target", second)
+
     def test_compact_summary_puts_late_protected_losses_before_allowed_removals(self):
         oncall = "zz-당직"
         alerts = [row(n, removed=["retired chat"]) for n in range(1, 26)]

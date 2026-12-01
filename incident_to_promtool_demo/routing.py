@@ -17,6 +17,7 @@ INPUTS = {
     "stop.yml": "payment-routing-stop.yml",
     "retire-audit.yml": "payment-routing.yml",
     "with-webhook.yml": "payment-routing-webhook.yml",
+    "replaced-webhook.yml": "payment-routing-webhook-replaced.yml",
     "overlap.yml": "payment-routing-overlap.yml",
 }
 ONCALL = "payments-oncall"
@@ -60,6 +61,19 @@ def replay_api_snapshot(workspace, amtool):
             or report["summary"]["protected_losses"] != 1):
         raise ValueError("the prepared API snapshot did not reproduce the lost on-call page")
     return (fixture, *files)
+
+
+def replay_webhook_replacement(workspace, amtool):
+    gate = "webhook-target-removal"
+    report, files = replay_change(workspace, amtool, "webhook-replaced", "with-webhook.yml", "replaced-webhook.yml",
+                                  ["--fail-on", "integration-removal", "--fail-on", gate], 1)
+    page, warning = (capture["alerts"][0] for capture in report["webhooks"])
+    summary = report["summary"]
+    loss = {"receiver": ONCALL, "before": 1, "after": 1, "removed": 1}
+    if (page["failed_gates"] != [gate] or page["webhook_target_losses"] != [loss] or not warning["passed"]
+            or summary["webhook_target_failures"] != 1 or summary["integration_failures"] or summary["changed"]):
+        raise ValueError("the webhook replacement did not reproduce the loss of the original on-call destination")
+    return files
 
 
 def run_routing_demo(workspace, amtool, destination):
@@ -132,6 +146,10 @@ def run_routing_demo(workspace, amtool, destination):
     lines.extend(["", f"When both changes ship together, {summary['failed_alerts']} of {summary['alerts']} alerts fails. "
                   f"The payment page loses its webhook and matches `{ONCALL}` twice. The warning passes."])
     outputs.extend(files)
+    outputs.extend(replay_webhook_replacement(workspace, amtool))
+    lines.extend(["", f"Replacing the destination keeps one webhook on `{ONCALL}`. The integration count check passes. "
+                  "The webhook target check fails for the payment page because its original destination is gone. "
+                  "The warning passes."])
     outputs.extend(replay_api_snapshot(workspace, amtool))
     lines.extend(["", "### Start with an Alertmanager API snapshot", "",
                   "`retire-audit.yml` matched the recorded receivers for both alerts in `alerts.api.json`. "

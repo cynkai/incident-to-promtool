@@ -29,7 +29,7 @@ inputs:
     description: Repository used to resolve Git revisions. Working-tree paths are relative to the action's working directory.
     default: '.'
   fail-on:
-    description: Select one or more gates, one per line. Use any-change for receiver set changes, removal for receiver losses, protected-removal for named receiver losses, integration-removal for receiver losses and reduced integrations, and duplicate-match-increase for new or increased duplicate route matches.
+    description: Select one or more gates, one per line. Use any-change for receiver set changes, removal for receiver losses, protected-removal for named receiver losses, integration-removal for receiver losses and reduced integrations, duplicate-match-increase for new or increased duplicate route matches, and webhook-target-removal for lost or replaced webhook targets.
     default: any-change
   protect-receivers:
     description: Exact receiver names to protect for fail-on protected-removal, one per line. Each must match at least one alert in the baseline.
@@ -71,6 +71,9 @@ outputs:
   duplicate-match-increases:
     description: Number of alerts with an increased route match count of at least two for the same receiver. Set only for completed duplicate-match-increase comparisons.
     value: ${{ steps.compare.outputs.duplicate-match-increases }}
+  webhook-target-failures:
+    description: Number of alerts that lost at least one baseline webhook target on a previously matched receiver. Set only for completed webhook-target-removal comparisons.
+    value: ${{ steps.compare.outputs.webhook-target-failures }}
   report-path:
     description: Absolute runner path to the full compare-routing JSON report on a completed pass or failure.
     value: ${{ steps.compare.outputs.report-path }}

@@ -67,3 +67,54 @@ class RoutingIntegrationReportTests(unittest.TestCase):
             self.assertEqual(failure.get("type"), "integration-removal")
             self.assertEqual(json.loads(failure.text)["integration_reductions"][0]["after"], 1)
         self.assertIn("audit", cases[1].find("failure").get("message"))
+
+    def test_replacement_and_lost_receiver_show_only_target_counts(self):
+        pager = "pay<&pager>"
+        old_url, new_url = "https://example.invalid/old-secret", "https://example.invalid/new-secret"
+        target_file = "private-directory/notification-target"
+        route = {"receiver": pager, "matchers": ['team="payments"']}
+        audit = {"receiver": "audit", "matchers": ['team="reviews"']}
+        alerts = [{"labels": {"team": name}} for name in ("payments", "reviews", "unchanged")]
+        target_gate = "webhook-target-removal"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "capture.json").write_text(json.dumps({"alerts": alerts}))
+            for path, routes, url in (("before.yml", [route, audit], old_url), ("after.yml", [route], new_url)):
+                config = {"route": {"receiver": "default", "routes": routes}, "receivers": [
+                    {"name": "default"}, {"name": pager, "webhook_configs": [{"url": url}]},
+                    {"name": "audit", "webhook_configs": [{"url_file": target_file}] * 2},
+                ]}
+                (root / path).write_text(json.dumps(config))
+            for gates, name in (([target_gate], "single"), ([target_gate, "removal"], "combined")):
+                with self.subTest(gates=gates):
+                    flags = [arg for gate in gates for arg in ("--fail-on", gate)]
+                    xml = root / (name + ".xml")
+                    result = subprocess.run([sys.executable, CLI, "compare-routing", "capture.json", "--before",
+                                             "before.yml", "--after", "after.yml", "--amtool", AMTOOL, *flags,
+                                             "--changed-only", "--junit-report", xml], cwd=root,
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 1, result.stderr or result.stdout)
+                    document = xml.read_text()
+                    for value in (old_url, new_url, target_file):
+                        self.assertNotIn(value, result.stdout + result.stderr + document)
+                    self.assertNotIn(pager, result.stdout)
+                    markdown = unescape(result.stdout)
+                    self.assertIn("2 of 3 alerts lost at least one baseline webhook target", markdown)
+                    rows = [line for line in markdown.splitlines() if line.startswith(("| 1 |", "| 2 |", "| 3 |"))]
+                    cases = ElementTree.fromstring(document)
+                    self.assertEqual((cases.get("tests"), cases.get("failures")), ("3", "2"))
+                    failures = cases.findall(".//failure")
+                    self.assertEqual(len(rows), 2)
+                    self.assertEqual(len(failures), 2)
+                    for row, failure, receiver, before, after in zip(rows, failures, [pager, "audit"], [1, 2], [1, 0], strict=True):
+                        noun = "target" if before == 1 else "targets"
+                        detail = f'"{receiver}" lost {before} baseline webhook {noun} ({before} before, {after} after)'
+                        self.assertIn(detail, row)
+                        self.assertIn(detail, failure.get("message"))
+                        evidence = json.loads(failure.text)
+                        self.assertEqual(evidence["webhook_target_losses"],
+                                         [{"receiver": receiver, "before": before, "after": after, "removed": before}])
+                        if len(gates) > 1:
+                            self.assertEqual(evidence["failed_gates"], gates if receiver == "audit" else [target_gate])
+                        else:
+                            self.assertEqual(failure.get("type"), target_gate)

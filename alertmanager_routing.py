@@ -88,7 +88,20 @@ def alert_labels(path, alerts):
     return rows
 
 
-def receiver_integrations(config, path, *, include_parser_detail=True):
+def webhook_target_counts(entries):
+    targets = Counter()
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for field in ("url", "url_file"):
+                value = entry.get(field)
+                if isinstance(value, str) and value:
+                    targets[field, value] += 1
+    return targets
+
+
+def receiver_inventory(config, path, *, include_parser_detail=True, collect_webhook_targets=False):
     try:
         import yaml
     except ImportError as exc:
@@ -114,11 +127,19 @@ def receiver_integrations(config, path, *, include_parser_detail=True):
     if not isinstance(receivers, list) or not receivers:
         raise ValueError(f"{path}: expected a nonempty receivers list")
     integrations = {}
+    webhook_targets = {}
     for index, row in enumerate(receivers, 1):
         name = receiver_name(row.get("name") if isinstance(row, dict) else None, f"{path}: receiver {index} name")
-        # amtool validates the integration schemas. Retain only each list's type and count.
+        # amtool validates the integration schemas when it evaluates the config.
         integrations[name] = {kind: len(entries) for kind, entries in row.items()
                               if isinstance(kind, str) and kind.endswith("_configs") and isinstance(entries, list)}
+        if collect_webhook_targets:
+            webhook_targets[name] = webhook_target_counts(row.get("webhook_configs"))
+    return integrations, webhook_targets
+
+
+def receiver_integrations(config, path, *, include_parser_detail=True):
+    integrations, _ = receiver_inventory(config, path, include_parser_detail=include_parser_detail)
     return integrations
 
 
@@ -329,8 +350,20 @@ def reduced_integrations(before, after):
     return reductions
 
 
+def lost_webhook_targets(before, after):
+    """Reduce private references to counts before constructing any alert rows."""
+    losses = {}
+    for name, previous in before.items():
+        current = after.get(name, Counter())
+        removed = (previous - current).total()
+        if removed:
+            losses[name] = {"receiver": name, "before": previous.total(), "after": current.total(), "removed": removed}
+    return losses
+
+
 ROUTING_GATE_COUNTS = {"any-change": "changed", "removal": "removed_from", "protected-removal": "protected_losses",
-                       "integration-removal": "integration_failures", "duplicate-match-increase": "duplicate_match_increases"}
+                       "integration-removal": "integration_failures", "duplicate-match-increase": "duplicate_match_increases",
+                       "webhook-target-removal": "webhook_target_failures"}
 
 
 def normalize_routing_gates(fail_on):
@@ -351,6 +384,8 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
     combined = len(gates) > 1
     check_integrations = "integration-removal" in gates
     check_duplicates = "duplicate-match-increase" in gates
+    check_targets = "webhook-target-removal" in gates
+    include_diagnostics = not (check_integrations or check_targets)
     protected = {receiver_name(name, "--protect-receiver") for name in protected_receivers}
     if "protected-removal" in gates and not protected:
         raise ValueError("--fail-on protected-removal requires at least one --protect-receiver NAME")
@@ -368,11 +403,13 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
     configs = [(before, commits.get(before_ref)), (after, commits.get(after_ref))]
 
     def config_snapshot(path, contents):
-        return contents, receiver_integrations(contents, path, include_parser_detail=not check_integrations)
+        integrations, targets = receiver_inventory(contents, path, include_parser_detail=include_diagnostics,
+                                                   collect_webhook_targets=check_targets)
+        return contents, integrations, targets
 
     before_source, after_source = routing_sources(configs, repo, "Alertmanager config", config_snapshot)
-    before_info, (before_config, before_integrations) = before_source
-    after_info, (after_config, after_integrations) = after_source
+    before_info, (before_config, before_integrations, before_targets) = before_source
+    after_info, (after_config, after_integrations, after_targets) = after_source
     commit = commits.get(webhook_ref)
     include_commit = commits.get(include_webhook_ref)
     if webhook_dir is None:
@@ -399,7 +436,7 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
 
     def evaluate(info, config, integrations):
         receivers = evaluate_routes(info["path"], config, integrations.keys(), samples.values(), amtool,
-                                    include_tool_stderr=not check_integrations, include_match_counts=True)
+                                    include_tool_stderr=include_diagnostics, include_match_counts=True)
         return dict(zip(samples, receivers, strict=True))
 
     previous = evaluate(before_info, before_config, before_integrations)
@@ -417,6 +454,10 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
         summary.update(integration_reductions=0, integration_failures=0)
     if check_duplicates:
         summary["duplicate_match_increases"] = 0
+    if check_targets:
+        retained_target_losses = lost_webhook_targets(before_targets, after_targets)
+        unrouted_target_losses = lost_webhook_targets(before_targets, {})
+        summary["webhook_target_failures"] = 0
     if combined:
         summary["failed_alerts"] = 0
     results = []
@@ -446,6 +487,14 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
                 row.update(before_match_counts=before_counts, after_match_counts=after_counts,
                            duplicate_match_increases=increases)
                 violations["duplicate-match-increase"] = bool(increases)
+            if check_targets:
+                losses = []
+                for name in old_names:
+                    by_name = retained_target_losses if name in new_names else unrouted_target_losses
+                    if name in by_name:
+                        losses.append(by_name[name])
+                row["webhook_target_losses"] = losses
+                violations["webhook-target-removal"] = bool(losses)
             failed_gates = [gate for gate in gates if violations[gate]]
             if combined:
                 row["failed_gates"] = failed_gates
@@ -480,6 +529,12 @@ def match_count_change_text(change):
     return f"{literal(change['receiver'])} {change['before']} → {change['after']}"
 
 
+def webhook_target_loss_text(loss):
+    noun = "target" if loss["removed"] == 1 else "targets"
+    return (f"{literal(loss['receiver'])} lost {loss['removed']} baseline webhook {noun} "
+            f"({loss['before']} before, {loss['after']} after)")
+
+
 def routing_row_changed(row):
     return (row["changed"] or not row["passed"]
             or row.get("before_match_counts") != row.get("after_match_counts"))
@@ -499,6 +554,7 @@ def comparison_markdown(report, *, changed_only=False):
     gates = selected if combined else [selected]
     check_integrations = "integration-removal" in gates
     check_duplicates = "duplicate-match-increase" in gates
+    check_webhook_targets = "webhook-target-removal" in gates
     if combined:
         gate_verdict = (f"**{verdict}** under {', '.join(code(gate) for gate in gates)}. "
                         f"{summary['failed_alerts']} of {summary['alerts']} {noun} failed at least one gate.")
@@ -524,6 +580,9 @@ def comparison_markdown(report, *, changed_only=False):
     if check_duplicates:
         lines.extend(["", f"{summary['duplicate_match_increases']} of {summary['alerts']} {noun} matched the same receiver "
                           "on more routes than before, with at least two matches in the proposed configuration."])
+    if check_webhook_targets:
+        lines.extend(["", f"{summary['webhook_target_failures']} of {summary['alerts']} {noun} "
+                          "lost at least one baseline webhook target on a matched receiver."])
     lines.extend(["", "| Config | Source | SHA-256 |", "| --- | --- | --- |"])
     for side in ("before", "after"):
         source = report[side]
@@ -550,15 +609,15 @@ def comparison_markdown(report, *, changed_only=False):
     if protected:
         receiver_columns["removed_protected_receivers"] = "Protected receivers lost"
     columns = ["Alert", "Labels", *receiver_columns.values()]
-    changes = "changed receivers"
+    changes = "changed route match counts" if check_duplicates else "changed receivers"
     if check_integrations:
         columns.append("Integration count reductions")
         changes += " or matched a retained receiver with fewer integrations of a given type"
     if check_duplicates:
         columns.append("Increased duplicate matches")
-        changes = "changed route match counts"
-        if check_integrations:
-            changes += " or matched a retained receiver with fewer integrations of a given type"
+    if check_webhook_targets:
+        columns.append("Webhook targets lost")
+        changes += " or lost a baseline webhook target"
     columns.append("Result" if combined else "Gate")
     if combined:
         columns.append("Failed gates")
@@ -586,6 +645,9 @@ def comparison_markdown(report, *, changed_only=False):
             if check_duplicates:
                 increases = [code(match_count_change_text(item)) for item in row["duplicate_match_increases"]]
                 cells.append(", ".join(increases) or "—")
+            if check_webhook_targets:
+                losses = [code(webhook_target_loss_text(item)) for item in row["webhook_target_losses"]]
+                cells.append(", ".join(losses) or "—")
             cells.append("Pass" if row["passed"] else "Fail")
             if combined:
                 cells.append(", ".join(code(gate) for gate in row["failed_gates"]) or "—")
@@ -616,6 +678,8 @@ def routing_failure_message(row, gate):
     if gate == "duplicate-match-increase":
         changes = ", ".join(match_count_change_text(item) for item in row["duplicate_match_increases"])
         return f"Increased duplicate route matches for {changes}"
+    if gate == "webhook-target-removal":
+        return ", ".join(webhook_target_loss_text(item) for item in row["webhook_target_losses"])
     return f"Added {literal(row['added_receivers'])}, removed {literal(row['removed_receivers'])}"
 
 

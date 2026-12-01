@@ -46,7 +46,7 @@ class CompareRoutingActionTests(unittest.TestCase):
         warning["alerts"][0]["labels"]["severity"] = "warning"
         (self.checkout / self.warning).write_text(json.dumps(warning), encoding="utf-8")
 
-    def run_action(self, inputs, expected_exit, *, output_destination=None):
+    def run_action(self, inputs, expected_exit, *, output_destination=None, private_values=()):
         # Exercise the same env bindings and shell command as a consumer of the composite action.
         step, = self.metadata["runs"]["steps"]
         bindings = {"${{ github.action_path }}": str(ACTION)}
@@ -60,6 +60,8 @@ class CompareRoutingActionTests(unittest.TestCase):
         self.outputs.write_text("", encoding="utf-8")
         result = subprocess.run([BASH, "-eu", "-o", "pipefail", "-c", step["run"]], cwd=self.checkout,
                                 env=env, capture_output=True, text=True, timeout=45)
+        for value in private_values:
+            self.assertNotIn(value, result.stdout + result.stderr)
         self.assertEqual(result.returncode, expected_exit, result.stderr or result.stdout)
         lines = iter(self.outputs.read_text().splitlines())
         outputs = {}
@@ -120,15 +122,54 @@ class CompareRoutingActionTests(unittest.TestCase):
             self.assertEqual(output["value"], "${{ steps." + step_id + ".outputs." + name + " }}")
         self.assertEqual(set(self.metadata["outputs"]),
                          {"passed", "alerts", "changed", "removed-from", "protected-losses", "integration-reductions",
-                          "integration-failures", "duplicate-match-increases", "failed-alerts", "report-path", "junit-path"})
+                          "integration-failures", "duplicate-match-increases", "webhook-target-failures",
+                          "failed-alerts", "report-path", "junit-path"})
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_webhook_target_replacement_preserves_only_counts_in_logs_and_reports(self):
+        sample = (ROOT / "demo/payment-routing-webhook.yml").read_text()
+        old_url = "private-original-endpoint"
+        new_file = "private-replacement-path"
+        private = (old_url, new_file)
+        before = self.checkout / "with original.yml"
+        after = self.checkout / "edited.yml"
+        original = sample.replace("https://example.invalid/payments-oncall", f"https://example.invalid/{old_url}")
+        before.write_text(original)
+        file_entry = f"      - url_file: /example/{new_file}\n"
+        options = self.inputs(before=str(before), after=str(after), junit="true",
+                              **{"fail-on": "webhook-target-removal"})
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                contents = original[:original.index("      - url:")] if replace else original
+                after.write_text(contents + file_entry)
+                self.summary.write_text("")
+                outputs = self.run_action(options, int(replace), private_values=private)
+                report = Path(outputs.pop("report-path")).read_text()
+                xml = Path(outputs.pop("junit-path")).read_text()
+                self.assertEqual(outputs, {"passed": str(not replace).lower(), "alerts": "2", "changed": "0",
+                                           "removed-from": "0", "webhook-target-failures": str(int(replace))})
+                page, warning = [w["alerts"][0] for w in json.loads(report)["webhooks"]]
+                expected = [{"receiver": "payments-oncall", "before": 1, "after": 1, "removed": 1}]
+                self.assertEqual(page["webhook_target_losses"], expected if replace else [])
+                self.assertEqual(warning["webhook_target_losses"], [])
+                self.assertEqual(ElementTree.fromstring(xml).get("failures"), str(int(replace)))
+                for value in private:
+                    self.assertNotIn(value, report + xml + self.summary.read_text() + self.outputs.read_text())
+
+        after.write_text(original.replace(old_url, old_url + "%zz"))
+        reports = set(self.runner.iterdir())
+        self.summary.write_text("Earlier check\n")
+        self.assertEqual(self.run_action(options, 2, private_values=private), {})
+        self.assertEqual(set(self.runner.iterdir()), reports)
+        self.assertEqual(self.summary.read_text(), "Earlier check\n")
 
     @unittest.skipUnless(AMTOOL, "needs amtool")
     def test_multiline_gates_report_overlapping_failures_once_and_expose_each_selected_output(self):
         webhook_config = ROOT / "demo/payment-routing-webhook.yml"
         overlap_config = ROOT / "demo/payment-routing-overlap.yml"
-        gates = ["integration-removal", "duplicate-match-increase", "protected-removal"]
+        gates = ["integration-removal", "duplicate-match-increase", "webhook-target-removal", "protected-removal"]
         options = {"fail-on": " integration-removal \r\n\r\n duplicate-match-increase\n"
-                              "integration-removal\nprotected-removal\n",
+                              "integration-removal\nwebhook-target-removal\nprotected-removal\n",
                    "protect-receivers": "payments-oncall"}
         for before, after, failed in ((webhook_config, overlap_config, 1), (overlap_config, webhook_config, 0)):
             with self.subTest(before=before):
@@ -140,10 +181,10 @@ class CompareRoutingActionTests(unittest.TestCase):
                 self.assertEqual(outputs, {"passed": str(not failed).lower(), "alerts": "2", "changed": "0",
                                            "removed-from": "0", "failed-alerts": str(failed), "protected-losses": "0",
                                            "integration-failures": str(failed), "integration-reductions": str(failed),
-                                           "duplicate-match-increases": str(failed)})
+                                           "duplicate-match-increases": str(failed), "webhook-target-failures": str(failed)})
                 self.assertEqual((report["schema_version"], report["fail_on"]), (2, gates))
                 page, warning = [source["alerts"][0] for source in report["webhooks"]]
-                self.assertEqual(page["failed_gates"], gates[:2] if failed else [])
+                self.assertEqual(page["failed_gates"], gates[:3] if failed else [])
                 self.assertEqual(warning["failed_gates"], [])
                 self.assertEqual((junit.get("tests"), junit.get("failures")), ("2", str(failed)))
                 full = unescape(self.summary.read_text())

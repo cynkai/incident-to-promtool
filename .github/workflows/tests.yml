@@ -184,13 +184,30 @@ jobs:
             duplicate-match-increase
           amtool: ${{ runner.temp }}/amtool
           junit: 'true'
-      - name: Verify both regressions belong to one alert
+      - name: Check a webhook replacement that preserves the integration count
+        if: matrix.version == '3.11.0'
+        id: redirected-webhook
+        continue-on-error: true
+        uses: ./compare-routing
+        with:
+          before: demo/payment-routing-webhook.yml
+          after: demo/payment-routing-webhook-replaced.yml
+          webhooks: ${{ runner.temp }}/api-routing-fixture.json
+          fail-on: |
+            integration-removal
+            webhook-target-removal
+          amtool: ${{ runner.temp }}/amtool
+          junit: 'true'
+      - name: Verify which routing checks failed for the payment page
         if: matrix.version == '3.11.0'
         env:
           OUTCOME: ${{ steps.combined-routing.outcome }}
           OUTPUTS: ${{ toJSON(steps.combined-routing.outputs) }}
+          REPLACED_OUTCOME: ${{ steps.redirected-webhook.outcome }}
+          REPLACED_OUTPUTS: ${{ toJSON(steps.redirected-webhook.outputs) }}
         run: |
           test "$OUTCOME" = failure
+          test "$REPLACED_OUTCOME" = failure
           python3 - <<'PY'
           import json
           import os
@@ -206,6 +223,17 @@ jobs:
           assert page["failed_gates"] == ["integration-removal", "duplicate-match-increase"] and warning["passed"]
           xml = ElementTree.parse(outputs["junit-path"])
           assert xml.getroot().get("tests") == "2" and len(xml.findall(".//failure")) == 1
+
+          replaced = json.loads(os.environ["REPLACED_OUTPUTS"])
+          assert replaced["webhook-target-failures"] == replaced["failed-alerts"] == "1"
+          assert replaced["integration-failures"] == replaced["changed"] == "0"
+          document = Path(replaced["report-path"]).read_bytes()
+          xml = Path(replaced["junit-path"]).read_bytes()
+          assert b"example.invalid" not in document + xml
+          page, warning = json.loads(document)["webhooks"][0]["alerts"]
+          assert page["failed_gates"] == ["webhook-target-removal"] and warning["passed"]
+          assert page["webhook_target_losses"] == [{"receiver": "payments-oncall", "before": 1, "after": 1, "removed": 1}]
+          assert ElementTree.fromstring(xml).get("failures") == "1"
           PY
       - name: Run tests
         env:
@@ -399,6 +427,7 @@ jobs:
               check_case webhook-lost with-webhook.yml retire-audit.yml 1 --fail-on integration-removal
               check_case duplicate-match retire-audit.yml overlap.yml 1 --fail-on duplicate-match-increase
               check_case combined with-webhook.yml overlap.yml 1 --fail-on integration-removal --fail-on duplicate-match-increase
+              check_case webhook-replaced with-webhook.yml replaced-webhook.yml 1 --fail-on integration-removal --fail-on webhook-target-removal
               "$routing_cli" prepare-routing-capture - --input-format alertmanager-api --verify-api-receivers retire-audit.yml \
                 --keep-label alertname --keep-label severity --amtool "$RUNNER_TEMP/amtool" < alerts.api.json > ../api-capture.json
               cmp -- api-capture.json ../api-capture.json
