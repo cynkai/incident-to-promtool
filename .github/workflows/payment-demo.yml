@@ -499,6 +499,10 @@ jobs:
         run: |
           python3 scripts/demo-kubernetes-rule-names.py kubernetes-review \
             --promtool "$RUNNER_TEMP/promtool" --amtool "$RUNNER_TEMP/amtool"
+          routing=kubernetes-review/named-rules/routing
+          mkdir -p "$routing/captures/payments"
+          cp "$routing/reviewed.webhook.json" "$routing/captures/payments/page.json"
+          cp "$routing/edited.webhook.json" "$routing/captures/payments/warning.json"
 
       - name: Detect the audit route that drops the payment on-call receiver
         id: audit_stop
@@ -525,12 +529,25 @@ jobs:
           fail-on: removal
           amtool: ${{ runner.temp }}/amtool
 
+      - name: Detect the same receiver removal from a directory of captured webhooks
+        id: directory_stop
+        continue-on-error: true
+        uses: ./compare-routing
+        with:
+          before: kubernetes-review/named-rules/routing/alertmanager.yml
+          after: kubernetes-review/named-rules/routing/audit-stop.yml
+          webhook-dir: kubernetes-review/named-rules/routing/captures
+          fail-on: removal
+          amtool: ${{ runner.temp }}/amtool
+
       - name: Verify and save the routing Action reports
         env:
           STOP_OUTCOME: ${{ steps.audit_stop.outcome }}
           STOP_OUTPUTS: ${{ toJSON(steps.audit_stop.outputs) }}
           CONTINUE_OUTCOME: ${{ steps.audit_continue.outcome }}
           CONTINUE_OUTPUTS: ${{ toJSON(steps.audit_continue.outputs) }}
+          DIRECTORY_OUTCOME: ${{ steps.directory_stop.outcome }}
+          DIRECTORY_OUTPUTS: ${{ toJSON(steps.directory_stop.outputs) }}
         shell: python
         run: |
           import json
@@ -538,19 +555,32 @@ jobs:
           from pathlib import Path
           import shutil
 
-          routing = Path("kubernetes-review/named-rules/routing")
-          for variant, outcome, passed, removed in (("stop", "failure", "false", "1"), ("continue", "success", "true", "0")):
+          def report_path(variant, outcome, passed, removed):
               outputs = json.loads(os.environ[f"{variant.upper()}_OUTPUTS"])
               if (os.environ[f"{variant.upper()}_OUTCOME"], outputs["passed"], outputs["alerts"],
                   outputs["changed"], outputs["removed-from"]) != (outcome, passed, "2", "1", removed):
-                  raise SystemExit(f"Unexpected routing Action outputs for audit-{variant}.")
+                  raise SystemExit(f"Unexpected routing Action outputs for {variant}.")
+              return Path(outputs["report-path"])
+
+          routing = Path("kubernetes-review/named-rules/routing")
+          for variant, outcome, passed, removed in (("stop", "failure", "false", "1"), ("continue", "success", "true", "0")):
+              path = report_path(variant, outcome, passed, removed)
               reference = json.loads((routing / f"audit-{variant}.json").read_bytes())
               for source in (reference["before"], reference["after"], *reference["webhooks"]):
                   source["path"] = str(routing / source["path"])
-              path = Path(outputs["report-path"])
               if json.loads(path.read_bytes()) != reference:
                   raise SystemExit(f"The routing Action report differs from the CLI for audit-{variant}.")
               shutil.copyfile(path, routing / f"action-{variant}.json")
+
+          path = report_path("directory", "failure", "false", "1")
+          reference = json.loads((routing / "action-stop.json").read_bytes())
+          captures = routing / "captures"
+          reference["webhook_directory"] = {"path": str(captures), "files": 2}
+          for source, filename in zip(reference["webhooks"], ("page.json", "warning.json"), strict=True):
+              source["path"] = str(captures / "payments" / filename)
+          if json.loads(path.read_bytes()) != reference:
+              raise SystemExit("Directory discovery changed the receiver-removal evidence.")
+          shutil.copyfile(path, routing / "directory-stop.json")
 
       - name: Identify the missing rule by name
         id: names

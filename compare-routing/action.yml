@@ -8,8 +8,11 @@ inputs:
     description: Path to the proposed Alertmanager configuration.
     required: true
   webhooks:
-    description: Paths to captured Alertmanager webhook JSON files, one per line in replay order.
-    required: true
+    description: Paths to captured Alertmanager webhook JSON files, one per line in replay order. Supply either webhooks or webhook-dir.
+    required: false
+  webhook-dir:
+    description: Directory of captured webhook JSON files to discover recursively in path order. With webhook-ref, discovery uses that Git revision.
+    required: false
   before-ref:
     description: Local Git revision containing the baseline configuration. Its path is relative to the repository root.
     required: false
@@ -58,6 +61,7 @@ runs:
         INCIDENT_BEFORE: ${{ inputs.before }}
         INCIDENT_AFTER: ${{ inputs.after }}
         INCIDENT_WEBHOOKS: ${{ inputs.webhooks }}
+        INCIDENT_WEBHOOK_DIR: ${{ inputs.webhook-dir }}
         INCIDENT_BEFORE_REF: ${{ inputs.before-ref }}
         INCIDENT_AFTER_REF: ${{ inputs.after-ref }}
         INCIDENT_WEBHOOK_REF: ${{ inputs.webhook-ref }}

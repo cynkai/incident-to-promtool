@@ -7,13 +7,17 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import SpooledTemporaryFile, TemporaryDirectory
 
 from candidate_review_report import code
 from fixture_inputs import open_regular_input, reject_constant, unique_object
-from incident_to_promtool import read_committed_file, resolve_commit
+from incident_to_promtool import (
+    committed_blob_inventory, committed_entry_metadata, git_blob_batch,
+    read_committed_file, resolve_commit, validate_committed_path,
+)
 
 
 def read_input(path):
@@ -171,6 +175,13 @@ def routing_markdown(report):
     return "\n".join(lines)
 
 
+def routing_source(path, commit, contents, parse):
+    info = {"path": path, "sha256": hashlib.sha256(contents).hexdigest()}
+    if commit is not None:
+        info["commit"] = commit
+    return info, parse(path, contents)
+
+
 def routing_sources(sources, repo, kind, parse):
     """Read each distinct source once, preserving each input's original path label."""
     by_path = {}
@@ -179,30 +190,119 @@ def routing_sources(sources, repo, kind, parse):
         key = (path, commit)
         if key not in by_path:
             contents = read_input(path) if commit is None else read_committed_file(repo, commit, path, kind)
-            by_path[key] = hashlib.sha256(contents).hexdigest(), parse(path, contents)
-        digest, data = by_path[key]
-        info = {"path": path, "sha256": digest}
-        if commit is not None:
-            info["commit"] = commit
-        yield info, data
+            by_path[key] = routing_source(path, commit, contents, parse)
+        yield by_path[key]
+
+
+def plain_directory(entry):
+    # Windows directory junctions also redirect traversal.
+    return stat.S_ISDIR(entry.st_mode) and not (getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def local_webhook_at(path, dir_fd):
+    name = path if dir_fd is None else path.name
+    expected = os.lstat(name, dir_fd=dir_fd)
+    if not stat.S_ISREG(expected.st_mode):
+        return None
+
+    def open_child(filename, flags):
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        return os.open(filename, flags, dir_fd=dir_fd)
+
+    try:
+        with open(name, "rb", opener=open_child) as source:
+            if not os.path.samestat(expected, os.fstat(source.fileno())):
+                raise ValueError(f"webhook file {str(path)!r} changed during directory discovery")
+            return routing_source(str(path), None, source.read(), webhook_labels)
+    except OSError as exc:
+        raise ValueError(f"could not read webhook {path}: {exc}") from exc
+
+
+def local_directory_webhooks(directory):
+    root = Path(directory)
+    if ".git" in root.absolute().parts:
+        raise ValueError(f"webhook directory {directory!r} is inside Git metadata")
+    if not all(plain_directory(path.lstat()) for path in (root, *root.parents)):
+        raise ValueError(f"webhook directory {directory!r} must be a directory without symlinks")
+
+    def raise_walk_error(exc):
+        raise exc
+
+    # fwalk pins each scanned directory while its children are opened. Fall back to
+    # the path-based walk on platforms without directory descriptors.
+    if hasattr(os, "fwalk"):
+        walk = os.fwalk(root, onerror=raise_walk_error)
+    else:
+        walk = ((*row, None) for row in os.walk(root, onerror=raise_walk_error))
+    captures = []
+    for parent, dirs, files, dir_fd in walk:
+        parent = Path(parent)
+        base = parent if dir_fd is None else Path(".")
+        dirs[:] = [name for name in dirs if name != ".git" and plain_directory(os.lstat(base / name, dir_fd=dir_fd))]
+        for name in files:
+            if os.fsencode(name).lower().endswith(b".json"):
+                capture = local_webhook_at(parent / name, dir_fd)
+                if capture is not None:
+                    captures.append(capture)
+    return sorted(captures, key=lambda capture: os.fsencode(capture[0]["path"]))
+
+
+def committed_directory_webhooks(repo, commit, directory):
+    if directory != ".":
+        validate_committed_path(directory, "webhook directory")
+    inventory = committed_blob_inventory(repo, commit, directory, b".json")
+    if not inventory and directory != ".":
+        metadata = committed_entry_metadata(repo, commit, directory)
+        if metadata is None or metadata.split()[1] != b"tree":
+            raise ValueError(f"webhook directory {directory!r} is not a directory at Git commit {commit}")
+    captures = []
+    with git_blob_batch(repo) as copy_blob:
+        for name, metadata in sorted(inventory.items()):
+            mode, _, oid = metadata.split()
+            if mode not in (b"100644", b"100755"):
+                continue
+            path = os.fsdecode(name)
+            with SpooledTemporaryFile(max_size=1024 * 1024) as data:
+                copy_blob(oid.decode("ascii"), data)
+                data.seek(0)
+                captures.append(routing_source(path, commit, data.read(), webhook_labels))
+    return captures
 
 
 def config_snapshot(path, contents):
     return contents, declared_receivers(contents, path)
 
 
-def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", before_ref=None, after_ref=None, webhook_ref=None):
+def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", before_ref=None, after_ref=None,
+                    webhook_ref=None, webhook_dir=None):
     if fail_on not in ("any-change", "removal"):
         raise ValueError("fail_on must be any-change or removal")
+    webhooks = tuple(webhooks)
+    if webhook_dir is None and not webhooks:
+        raise ValueError("supply at least one Alertmanager webhook or --webhook-dir")
+    if webhook_dir is not None and webhooks:
+        raise ValueError("supply either webhook files or --webhook-dir")
     commits = {ref: resolve_commit(repo, ref) for ref in dict.fromkeys((before_ref, after_ref, webhook_ref)) if ref is not None}
     configs = [(before, commits.get(before_ref)), (after, commits.get(after_ref))]
     before_source, after_source = routing_sources(configs, repo, "Alertmanager config", config_snapshot)
     before_info, (before_config, before_names) = before_source
     after_info, (after_config, after_names) = after_source
-    files = ((path, commits.get(webhook_ref)) for path in webhooks)
-    captures = list(routing_sources(files, repo, "Alertmanager webhook", webhook_labels))
-    if not captures:
-        raise ValueError("supply at least one Alertmanager webhook")
+    commit = commits.get(webhook_ref)
+    if webhook_dir is None:
+        files = ((path, commit) for path in webhooks)
+        captures = list(routing_sources(files, repo, "Alertmanager webhook", webhook_labels))
+    else:
+        directory = os.fspath(webhook_dir)
+        if not directory:
+            raise ValueError("--webhook-dir requires a nonempty directory path")
+        if commit is None:
+            directory = str(Path(directory))
+            captures = local_directory_webhooks(directory)
+        else:
+            directory = directory.removesuffix("/")
+            captures = committed_directory_webhooks(repo, commit, directory)
+        if not captures:
+            raise ValueError(f"webhook directory {directory!r} contains no regular JSON files")
 
     # Keep the first example of each label set for amtool and retain every original row for the report.
     samples = {}
@@ -232,9 +332,14 @@ def compare_routing(webhooks, before, after, fail_on, amtool, *, repo=".", befor
             summary["removed_from"] += bool(removed)
         summary["alerts"] += len(rows)
         results.append({**source, "alerts": rows})
-    return {"schema_version": 1, "fail_on": fail_on,
-            "passed": summary["changed" if fail_on == "any-change" else "removed_from"] == 0,
-            "before": before_info, "after": after_info, "summary": summary, "webhooks": results}
+    report = {"schema_version": 1, "fail_on": fail_on,
+              "passed": summary["changed" if fail_on == "any-change" else "removed_from"] == 0,
+              "before": before_info, "after": after_info, "summary": summary, "webhooks": results}
+    if webhook_dir is not None:
+        report["webhook_directory"] = {"path": directory, "files": len(captures)}
+        if commit is not None:
+            report["webhook_directory"]["commit"] = commit
+    return report
 
 
 def comparison_markdown(report, *, changed_only=False):
@@ -253,6 +358,10 @@ def comparison_markdown(report, *, changed_only=False):
     for side in ("before", "after"):
         source = report[side]
         lines.append(f"| {side.title()} | {source_label(source)} | {code(source['sha256'])} |")
+    if "webhook_directory" in report:
+        directory = report["webhook_directory"]
+        noun = "file" if directory["files"] == 1 else "files"
+        lines.extend(["", f"Read {directory['files']} webhook {noun} from {source_label(directory)}."])
     if changed_only:
         lines.extend(["", "Showing changed alert rows. The gate and totals cover every captured alert."])
     for source in report["webhooks"]:
@@ -283,7 +392,9 @@ def add_routing_options(parser):
 def compare_routing_main(argv) -> int:
     parser = argparse.ArgumentParser(prog="incident-to-promtool compare-routing",
                                      description="Compare Alertmanager receiver changes across captured webhooks.")
-    parser.add_argument("webhooks", nargs="+", metavar="WEBHOOK.json", help="captured webhook JSON (one or more)")
+    parser.add_argument("webhooks", nargs="*", metavar="WEBHOOK.json", help="captured webhook JSON (one or more)")
+    parser.add_argument("--webhook-dir", metavar="DIR",
+                        help="recursively select regular .json files, case-insensitive; skip symlinks and .git directories")
     parser.add_argument("--before", required=True, metavar="FILE", help="baseline Alertmanager config")
     parser.add_argument("--after", required=True, metavar="FILE", help="proposed Alertmanager config")
     parser.add_argument("--fail-on", choices=["any-change", "removal"], default="any-change",
@@ -300,7 +411,8 @@ def compare_routing_main(argv) -> int:
         parser.error("--changed-only requires Markdown output")
     try:
         report = compare_routing(args.webhooks, args.before, args.after, args.fail_on, args.amtool,
-                                 repo=args.repo, before_ref=args.before_ref, after_ref=args.after_ref, webhook_ref=args.webhook_ref)
+                                 repo=args.repo, before_ref=args.before_ref, after_ref=args.after_ref,
+                                 webhook_ref=args.webhook_ref, webhook_dir=args.webhook_dir)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

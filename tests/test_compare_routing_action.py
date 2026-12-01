@@ -106,40 +106,90 @@ class CompareRoutingActionTests(unittest.TestCase):
         repo = self.checkout / "configuration repo"
         repo.mkdir()
         config = "routes.yml"
+        directory = "--historical captures"
+        page = directory + "/" + self.page
+        warning = directory + "/nested/" + self.warning
+        (repo / directory / "nested").mkdir(parents=True)
 
         def git(*args):
             return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                                             "-c", "commit.gpgsign=false", *args], cwd=repo, text=True).strip()
 
         git("init", "--quiet")
-        for path, target in ((self.before, config), (self.page, self.page), (self.warning, self.warning)):
+        for path, target in ((self.before, config), (self.page, page), (self.warning, warning)):
             shutil.copyfile(self.checkout / path, repo / target)
-        git("add", "--", config, self.page, self.warning)
+        git("add", "--", config, directory)
         git("commit", "-qm", "Baseline and historical captures")
         base = git("rev-parse", "HEAD")
         shutil.copyfile(self.checkout / self.after, repo / config)
-        (repo / self.page).write_text("new capture pending", encoding="utf-8")
+        (repo / page).unlink()
+        (repo / warning).write_text("new capture pending", encoding="utf-8")
         git("commit", "-qam", "Add audit routing")
         head = git("rev-parse", "HEAD")
         (repo / config).unlink()
-        outputs = self.run_action(self.inputs(**{
-            "repo": repo.name, "before": config, "after": config, "before-ref": base,
-            "after-ref": head, "webhook-ref": base, "fail-on": "removal",
-        }), 0)
-        report = json.loads(Path(outputs["report-path"]).read_bytes())
-        self.assertEqual((report["before"]["commit"], report["after"]["commit"]), (base, head))
-        for capture in report["webhooks"]:
-            digest = hashlib.sha256((self.checkout / capture["path"]).read_bytes()).hexdigest()
-            self.assertEqual((capture["commit"], capture["sha256"]), (base, digest))
-        self.assertEqual(report["webhooks"][0]["alerts"][0]["added_receivers"], ["payments-audit"])
+        (repo / directory / "untracked.json").write_text("untracked capture", encoding="utf-8")
+        options = {"repo": repo.name, "before": config, "after": config, "before-ref": base,
+                   "after-ref": head, "webhook-ref": base, "fail-on": "removal"}
+        for selection in ({"webhooks": f"{page}\n{warning}"}, {"webhooks": "", "webhook-dir": directory}):
+            with self.subTest(selection=selection):
+                outputs = self.run_action(self.inputs(**options, **selection), 0)
+                report = json.loads(Path(outputs.pop("report-path")).read_bytes())
+                self.assertEqual(outputs, {"passed": "true", "alerts": "2", "changed": "1", "removed-from": "0"})
+                self.assertEqual((report["before"]["commit"], report["after"]["commit"]), (base, head))
+                self.assertEqual([capture["path"] for capture in report["webhooks"]], [page, warning])
+                for capture in report["webhooks"]:
+                    digest = hashlib.sha256((self.checkout / Path(capture["path"]).name).read_bytes()).hexdigest()
+                    self.assertEqual((capture["commit"], capture["sha256"]), (base, digest))
+                self.assertEqual(report["webhooks"][0]["alerts"][0]["added_receivers"], ["payments-audit"])
+                if "webhook-dir" in selection:
+                    self.assertEqual(report["webhook_directory"], {"path": directory, "files": 2, "commit": base})
+                else:
+                    self.assertNotIn("webhook_directory", report)
         self.assertFalse((repo / config).exists())
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_working_directory_selection_keeps_failing_report(self):
+        for key in ("webhooks", "webhook-dir"):
+            self.assertFalse(self.metadata["inputs"][key]["required"])
+        directory = Path("--local incident captures")
+        (self.checkout / directory).mkdir()
+        shutil.copyfile(self.checkout / self.page, self.checkout / directory / self.page)
+        outputs = self.run_action(self.inputs(webhooks="", **{"webhook-dir": str(directory)}), 1)
+        report = json.loads(Path(outputs.pop("report-path")).read_bytes())
+        self.assertEqual(outputs, {"passed": "false", "alerts": "1", "changed": "1", "removed-from": "0"})
+        self.assertEqual(report["webhook_directory"], {"path": str(directory), "files": 1})
+        self.assertEqual(report["webhooks"][0]["path"], str(directory / self.page))
+
+    @unittest.skipUnless(AMTOOL, "needs amtool")
+    def test_capture_directory_containing_runner_outputs(self):
+        capture = self.runner / self.page
+        shutil.copyfile(self.checkout / self.page, capture)
+        options = self.inputs(webhooks="", **{"webhook-dir": str(self.runner), "fail-on": "removal"})
+        outputs = self.run_action(options, 0)
+        path = Path(outputs["report-path"])
+        self.assertEqual(path.suffix, ".json")
+        report = json.loads(path.read_bytes())
+        self.assertEqual([source["path"] for source in report["webhooks"]], [str(capture)])
+        self.assertEqual(set(self.runner.iterdir()), {capture, path})
+
+        # A report left in the corpus by a previous step is an ordinary invalid input.
+        summary = self.summary.read_text()
+        self.assertEqual(self.run_action(options, 2), {})
+        self.assertEqual(self.summary.read_text(), summary)
+        self.assertEqual(set(self.runner.iterdir()), {capture, path})
+        self.assertEqual(json.loads(path.read_bytes()), report)
 
     def test_setup_and_input_errors_publish_no_verdict_or_report(self):
         self.summary.write_text("Earlier job summary\n", encoding="utf-8")
         (self.checkout / "bad webhook").write_text('{"truncatedAlerts":1,"alerts":[]}', encoding="utf-8")
         (self.checkout / "broken routes.yml").write_text("route: [", encoding="utf-8")
+        (self.checkout / "valid captures").mkdir()
+        shutil.copyfile(self.checkout / self.page, self.checkout / "valid captures/page.json")
+        (self.checkout / "incomplete captures").mkdir()
+        shutil.copyfile(self.checkout / "bad webhook", self.checkout / "incomplete captures/broken.json")
         for invalid in ({"before": ""}, {"after": ""}, {"webhooks": " \r\n"}, {"fail-on": "invalid"},
-                        {"after": "broken routes.yml"},
+                        {"webhook-dir": "valid captures"}, {"webhooks": "", "webhook-dir": "incomplete captures"},
+                        {"webhooks": "", "webhook-dir": "missing directory"}, {"after": "broken routes.yml"},
                         {"webhooks": self.page + "\nbad webhook"}, {"amtool": str(self.root / "missing binary")},
                         {"amtool": "", "amtool-version": "unsupported-offline-test-version"}):
             with self.subTest(invalid=invalid):

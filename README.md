@@ -253,18 +253,20 @@ By default, **any change** to an alert's receiver set exits **1**. Use `--fail-o
 
 To read a config or capture from Git, add `--before-ref REF`, `--after-ref REF` or `--webhook-ref REF`. Paths paired with a ref are relative to the repository root. Other paths are read from the current directory, so you can compare a committed baseline against a local edit. Use `--repo DIR` for a different repository. Add `--changed-only` to show just the changed alert rows in Markdown while keeping each capture’s SHA-256 and the original alert indexes. The gate and totals still cover every alert. Use `--format json` when you need every alert row, input digest and resolved commit in a machine-readable report.
 
-To reproduce the table, open `named-rules/routing/` in the **Payment replay demo** Kubernetes artifact and run the following commands. The first exits **1** and the second exits **0**. [Open the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
+To reproduce the table, open `named-rules/routing/` in the **Payment replay demo** Kubernetes artifact. Its `captures/payments/` directory contains a page and a warning. The first command exits **1** when the page loses `payments-oncall`. The second exits **0** because both original receivers still match. [Open the workflow](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)
 
 ```sh
-incident-to-promtool compare-routing reviewed.webhook.json edited.webhook.json \
+incident-to-promtool compare-routing --webhook-dir captures \
   --before alertmanager.yml --after audit-stop.yml --fail-on removal
-incident-to-promtool compare-routing reviewed.webhook.json edited.webhook.json \
+incident-to-promtool compare-routing --webhook-dir captures \
   --before alertmanager.yml --after audit-continue.yml --fail-on removal
 ```
 
+Point `--webhook-dir` at a directory dedicated to captured webhooks. It selects regular `.json` files recursively in bytewise path order, including names ending in `.JSON`, and skips symlinks and `.git` directories. An empty directory or a malformed capture exits **2** without a partial report. The JSON report records the directory path, file count and, with `--webhook-ref`, the resolved commit in `webhook_directory`. Each entry in `webhooks` includes its own path and SHA-256.
+
 ### Run the receiver check on pull requests
 
-Add this workflow to the repository that owns your Alertmanager config. Replace `alertmanager.yml` and the two webhook paths with your own. It compares the PR's base and head configs using captures from the base commit. If a proposed route drops a previously matched receiver, the check fails and the job summary identifies the affected alerts. [Example receiver diff](demo/kubernetes/payment-routing-comparison.md)
+Add this workflow to the repository that owns your Alertmanager config. Replace `alertmanager.yml` and `incidents` with your config and capture directory. The check compares the PR's base and head configurations. It reads both the file list and the webhook contents from the base commit, so a capture deleted by the PR still exercises the proposed routes. If a route drops a previously matched receiver, the job summary identifies the affected alerts. [Example receiver diff](demo/kubernetes/payment-routing-comparison.md)
 
 ```yaml
 name: Check alert receivers
@@ -279,16 +281,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@main
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.1.0
         id: routes
         with:
           before: alertmanager.yml
           before-ref: ${{ github.event.pull_request.base.sha }}
           after: alertmanager.yml
           after-ref: ${{ github.event.pull_request.head.sha }}
-          webhooks: |
-            incidents/page.json
-            incidents/warning.json
+          webhook-dir: incidents
           webhook-ref: ${{ github.event.pull_request.base.sha }}
           fail-on: removal
       - name: Save receiver report
@@ -298,6 +298,10 @@ jobs:
           name: receiver-report
           path: ${{ steps.routes.outputs.report-path }}
 ```
+
+The example pins the Action to version `v0.1.0`. Use `@v0.1` to follow patch releases in the 0.1 series.
+
+To replay selected captures in a specific order, replace `webhook-dir` with the multiline `webhooks` input and list one file per line. Omit `webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
 The default `fail-on: any-change` also flags additions. Completed comparisons expose `passed`, `alerts`, `changed`, `removed-from` and `report-path`. The counts refer to individual alerts. For example, a single alert that loses two receivers increments `removed-from` by one. Large job summaries show up to 20 changed alerts with receiver losses first. The JSON includes every captured alert, its labels, and the receiver sets before and after the change. The upload step keeps that evidence for either verdict. [Action inputs and outputs](compare-routing/action.yml)
 
@@ -1555,7 +1559,7 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 
 웹훅의 각 경보가 새 Alertmanager 설정에서 어느 수신자로 연결되는지는 `check-routing`으로 검사합니다. 예를 들어 결제 경보의 `severity`를 `page`에서 `warning`으로 바꾸면 최초 발화는 여전히 5분 30초지만, 예제 설정에서 수신자는 `payments-oncall`에서 `payments-triage`로 바뀝니다. [로컬에서 수신자 검사 실행](#check-which-alertmanager-receiver-matches)
 
-라우팅 설정 자체를 바꾸는 PR에서는 `compare-routing` Action으로 같은 웹훅을 두 커밋에 재생할 수 있습니다. `fail-on: removal`을 쓰면 감사용 수신자를 추가하는 변경은 통과하고 기존 당직 수신자가 빠지면 실패합니다. 작업 요약에서 해당 경보를 확인하거나 JSON 보고서를 내려받을 수 있습니다. [결제 예제](#compare-alertmanager-routes-before-merging) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
+라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `fail-on: removal`을 쓰면 감사용 수신자를 추가하는 변경은 통과하고 기존 당직 수신자가 빠지면 실패합니다. 작업 요약에서 해당 경보를 확인하거나 JSON 보고서를 내려받을 수 있습니다. [결제 예제](#compare-alertmanager-routes-before-merging) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
 
 결제 예제는 조용한 시점을 수동으로 지정하고, 장애 시작 5분 시점의 발화 기대값은 합성 웹훅에서 읽습니다.
 

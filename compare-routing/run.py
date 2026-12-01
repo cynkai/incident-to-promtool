@@ -33,8 +33,12 @@ def main():
     before = os.environ.get("INCIDENT_BEFORE")
     after = os.environ.get("INCIDENT_AFTER")
     webhooks = [line.removesuffix("\r") for line in os.environ.get("INCIDENT_WEBHOOKS", "").split("\n") if line.strip()]
-    if not before or not after or not webhooks:
-        raise ValueError("provide before, after and at least one webhook path")
+    directory = os.environ.get("INCIDENT_WEBHOOK_DIR")
+    if not before or not after:
+        raise ValueError("provide before and after Alertmanager configurations")
+    if bool(webhooks) == bool(directory):
+        raise ValueError("provide exactly one of webhooks and webhook-dir")
+    selection = [f"--webhook-dir={directory}"] if directory else ["--", *webhooks]
     gate = os.environ.get("INCIDENT_FAIL_ON", "any-change")
     if gate not in ("any-change", "removal"):
         raise ValueError("fail-on must be any-change or removal")
@@ -47,15 +51,15 @@ def main():
 
     with ExitStack() as cleanup:
         with NamedTemporaryFile(dir=os.environ["RUNNER_TEMP"], prefix="compare-routing-",
-                                suffix=".json", delete=False) as output:
-            path = Path(output.name).absolute()
-            cleanup.callback(path.unlink, missing_ok=True)
+                                suffix=".tmp", delete=False) as output:
+            staging = Path(output.name).absolute()
+            cleanup.callback(staging.unlink, missing_ok=True)
             with action_amtool() as amtool, check_python("Routing comparisons") as python:
-                run = subprocess.run([*python, *command, f"--amtool={amtool}", "--", *webhooks], stdout=output)
+                run = subprocess.run([*python, *command, f"--amtool={amtool}", *selection], stdout=output)
 
         if run.returncode not in (0, 1):
             return 2
-        report = json.loads(path.read_bytes())
+        report = json.loads(staging.read_bytes())
         passed = run.returncode == 0
         if not isinstance(report, dict) or report.get("passed") is not passed or report.get("fail_on") != gate:
             raise ValueError("the comparison did not produce a completed routing verdict")
@@ -63,6 +67,11 @@ def main():
         counts = {key: summary[key] for key in ("alerts", "changed", "removed_from")}
         if any(type(value) is not int or value < 0 for value in counts.values()):
             raise ValueError("the comparison did not produce valid alert counts")
+        # Reserve the public name only after input discovery and report validation.
+        with NamedTemporaryFile(dir=staging.parent, prefix="compare-routing-", suffix=".json", delete=False) as final:
+            path = Path(final.name)
+            cleanup.callback(path.unlink, missing_ok=True)
+        staging.replace(path)
         outputs = [f"passed={str(passed).lower()}", f"alerts={counts['alerts']}", f"changed={counts['changed']}",
                    f"removed-from={counts['removed_from']}"]
         if "\n" in str(path) or "\r" in str(path):

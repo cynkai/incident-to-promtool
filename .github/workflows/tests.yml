@@ -47,15 +47,19 @@ jobs:
           git config user.name 'Integration Test'
           git config user.email 'test@example.invalid'
           cp "$GITHUB_WORKSPACE/demo/payment-routing.yml" alertmanager.yml
-          cp "$GITHUB_WORKSPACE/demo/alertmanager.webhook.json" page.json
-          git add -- alertmanager.yml page.json
-          git commit --quiet -m 'Save the original payment page and routes'
+          mkdir -p incidents/warnings
+          cp "$GITHUB_WORKSPACE/demo/alertmanager.webhook.json" incidents/page.json
+          sed 's/"severity": "page"/"severity": "warning"/' incidents/page.json > incidents/warnings/payment.JSON
+          git add -- alertmanager.yml incidents
+          git commit --quiet -m 'Save the original payment page, warning and routes'
           sed '/^ *continue: true$/d' "$GITHUB_WORKSPACE/demo/payment-routing-audit.yml" > alertmanager.yml
-          sed -i 's/"severity": "page"/"severity": "warning"/' page.json
-          git commit --quiet -am 'Add an audit route and change the captured severity'
+          git rm --quiet -- incidents/page.json
+          printf 'null\n' > incidents/added-at-head.json
+          git add -- alertmanager.yml incidents/added-at-head.json
+          git commit --quiet -m 'Add the audit route and replace the original page capture'
           cp "$GITHUB_WORKSPACE/demo/payment-routing-audit.yml" alertmanager.yml
           git commit --quiet -am 'Continue to the on-call receiver'
-      - name: Detect a lost receiver using the base commit's webhook
+      - name: Detect a lost receiver using the base commit's webhook directory
         if: matrix.version == '3.11.0'
         id: lost-oncall
         continue-on-error: true
@@ -66,7 +70,7 @@ jobs:
           before-ref: HEAD~2
           after: alertmanager.yml
           after-ref: HEAD~1
-          webhooks: page.json
+          webhook-dir: incidents
           webhook-ref: HEAD~2
           fail-on: removal
       - name: Accept the configuration that retains the on-call receiver
@@ -79,7 +83,7 @@ jobs:
           before-ref: HEAD~2
           after: alertmanager.yml
           after-ref: HEAD
-          webhooks: page.json
+          webhook-dir: incidents
           webhook-ref: HEAD~2
           fail-on: removal
           amtool: ${{ runner.temp }}/amtool
@@ -93,6 +97,7 @@ jobs:
           test "$LOST_OUTCOME" = failure
           cd "$RUNNER_TEMP/routing-pr"
           python3 - <<'PY'
+          import hashlib
           import json
           import os
           from pathlib import Path
@@ -101,20 +106,27 @@ jobs:
           def commit(ref):
               return subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
 
-          assert json.loads(Path("page.json").read_bytes())["alerts"][0]["labels"]["severity"] == "warning"
           base = commit("HEAD~2")
+          captures = ["incidents/page.json", "incidents/warnings/payment.JSON"]
+          assert not Path(captures[0]).exists() and Path("incidents/added-at-head.json").exists()
           for env, ref, passed in (("LOST", "HEAD~1", False), ("KEPT", "HEAD", True)):
               outputs = json.loads(os.environ[env])
               removed = [] if passed else ["payments-oncall"]
               assert outputs["passed"] == str(passed).lower()
-              assert (outputs["alerts"], outputs["changed"], outputs["removed-from"]) == ("1", "1", str(len(removed)))
+              assert (outputs["alerts"], outputs["changed"], outputs["removed-from"]) == ("2", "1", str(len(removed)))
               report = json.loads(Path(outputs["report-path"]).read_bytes())
               assert report["passed"] is passed and report["fail_on"] == "removal"
               assert report["before"]["commit"] == base and report["after"]["commit"] == commit(ref)
-              webhook, = report["webhooks"]
-              alert, = webhook["alerts"]
-              assert webhook["commit"] == base and alert["labels"]["severity"] == "page"
-              assert alert["added_receivers"] == ["payments-audit"] and alert["removed_receivers"] == removed
+              assert report["webhook_directory"] == {"path": "incidents", "files": 2, "commit": base}
+              assert [webhook["path"] for webhook in report["webhooks"]] == captures
+              for webhook in report["webhooks"]:
+                  content = subprocess.check_output(["git", "show", base + ":" + webhook["path"]])
+                  assert webhook["commit"] == base and webhook["sha256"] == hashlib.sha256(content).hexdigest()
+              page, warning = [webhook["alerts"][0] for webhook in report["webhooks"]]
+              assert page["labels"]["severity"] == "page" and page["passed"] is passed
+              assert page["added_receivers"] == ["payments-audit"] and page["removed_receivers"] == removed
+              assert warning["labels"]["severity"] == "warning" and warning["changed"] is False
+              assert warning["before_receivers"] == warning["after_receivers"] == ["payments-triage"]
           PY
       - name: Run tests
         env:

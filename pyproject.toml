@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Turn captured Prometheus incidents into offline alert-rule regression tests."
 readme = "README.md"
 requires-python = ">=3.10"
+keywords = ["prometheus", "alertmanager", "promtool", "github-actions", "regression-testing", "observability", "kubernetes"]
 
 [project.optional-dependencies]
 kubernetes = ["PyYAML>=6,<7"]

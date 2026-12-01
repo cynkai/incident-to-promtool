@@ -993,13 +993,13 @@ def committed_bundle_entries(repo, commit, paths):
     return entries
 
 
-def committed_bundle_inventory(repo, commit, directory):
+def committed_blob_inventory(repo, commit, directory, suffix):
     scope = [] if directory == "." else [directory + "/"]
     listing = git_output(repo, "ls-tree", "-r", "--full-tree", "-z", commit, "--", *scope)
     inventory = {}
     for entry in listing.split(b"\0"):
         metadata, _, name = entry.partition(b"\t")
-        if name[-4:].lower() == b".zip" and metadata.split()[1] == b"blob":
+        if name.lower().endswith(suffix) and metadata.split()[1] == b"blob":
             inventory[name] = metadata
     return inventory
 
@@ -1008,7 +1008,7 @@ def discover_verification_bundles(repo, commit, directory, base_commit, policy_p
     directory = directory.removesuffix("/")
     if directory != ".":
         validate_committed_path(directory, "bundle directory")
-    current = committed_bundle_inventory(repo, commit, directory)
+    current = committed_blob_inventory(repo, commit, directory, b".zip")
     if not current:
         if directory != ".":
             entry = committed_entry_metadata(repo, commit, directory)
@@ -1027,7 +1027,7 @@ def discover_verification_bundles(repo, commit, directory, base_commit, policy_p
                 committed_entry_metadata(repo, base_commit, policy) != committed_entry_metadata(repo, commit, policy)
             )
         if not selection.get("policy_changed"):
-            previous = current if base_commit == commit else committed_bundle_inventory(repo, base_commit, directory)
+            previous = current if base_commit == commit else committed_blob_inventory(repo, base_commit, directory, b".zip")
 
     paths, selected = [], {}
     for name in sorted(current):
