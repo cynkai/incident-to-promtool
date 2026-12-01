@@ -220,6 +220,17 @@ class RoutingActionSummaryTests(unittest.TestCase):
         self.assertLessEqual(len(text), summary.SUMMARY_BYTES)
         self.assertIn(b"4/5 failed", text[-32:])
 
+        # The repeated integration failure must leave room for the other failing gates.
+        alerts.insert(2, dict(reduction, index=6))
+        data["summary"].update(alerts=6, failed_alerts=5, integration_reductions=3, integration_failures=4)
+        self.path.write_bytes(b"")
+        with patch.object(summary, "MAX_EXAMPLES", 3):
+            self.publish(data, summary.SUMMARY_BYTES + 1)
+        preview = self.path.read_text()
+        self.assertNotIn("alert 6.", preview)
+        for example in (reduction, overlap, loss):
+            self.assertIn(f"alert {example['index']}.", preview)
+
     def test_compact_summary_puts_late_protected_losses_before_allowed_removals(self):
         oncall = "zz-당직"
         alerts = [row(n, removed=["retired chat"]) for n in range(1, 26)]

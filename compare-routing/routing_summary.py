@@ -18,20 +18,39 @@ MAX_EXAMPLES = 20
 
 
 def changed_alerts(report):
-    # Show gate-specific failures before other receiver removals and allowed changes.
-    combined = isinstance(report["fail_on"], list)
-    highest_priority = 1 if combined or report["fail_on"] in ("any-change", "removal") else 2
-    for priority in range(highest_priority, -1, -1):
+    def rows():
         for webhook in report["webhooks"]:
             for alert in webhook["alerts"]:
-                if combined:
-                    rank = int(not alert["passed"])
-                else:
-                    detail = (alert.get("removed_protected_receivers") or alert.get("integration_reductions")
-                              or alert.get("duplicate_match_increases"))
-                    rank = 2 if detail else int(bool(alert["removed_receivers"]))
-                if rank == priority and routing_row_changed(alert):
+                yield webhook, alert
+
+    if isinstance(report["fail_on"], list):
+        # Reserve one example of each failed gate before a common failure fills the preview.
+        unseen = {gate for gate in report["fail_on"] if report["summary"][ROUTING_GATE_COUNTS[gate]]}
+        representatives = set()
+        if unseen:
+            for position, (webhook, alert) in enumerate(rows()):
+                if not unseen.isdisjoint(alert["failed_gates"]):
+                    unseen.difference_update(alert["failed_gates"])
+                    representatives.add(position)
                     yield webhook, alert
+                    if not unseen:
+                        break
+            for position, (webhook, alert) in enumerate(rows()):
+                if not alert["passed"] and position not in representatives:
+                    yield webhook, alert
+        for webhook, alert in rows():
+            if alert["passed"] and routing_row_changed(alert):
+                yield webhook, alert
+        return
+
+    highest_priority = 1 if report["fail_on"] in ("any-change", "removal") else 2
+    for priority in range(highest_priority, -1, -1):
+        for webhook, alert in rows():
+            detail = (alert.get("removed_protected_receivers") or alert.get("integration_reductions")
+                      or alert.get("duplicate_match_increases"))
+            rank = 2 if detail else int(bool(alert["removed_receivers"]))
+            if rank == priority and routing_row_changed(alert):
+                yield webhook, alert
 
 
 def preview_receivers(names):
@@ -137,11 +156,10 @@ def compact_summary(report, verdict, budget):
             if protected and failed_alerts is None:
                 name = receiver_names([excerpt(protected[0], 32)])
                 detail = f"Lost {name} (protected)."
-            entry = (f"\n- **Fail** · {code(excerpt(path, 40))}{revision}, alert {row['index']}. "
-                     f"{detail.rstrip()}\n").encode()
+            prefix = f"\n- **Fail** · {code(excerpt(path, 40))}{revision}, alert {row['index']}. "
+            entry = (prefix + detail.rstrip() + "\n").encode()
             if gate_detail and len(entry) > remaining:
-                entry = (f"\n- **Fail** · {code(excerpt(path, 40))}{revision}, alert {row['index']}. "
-                         f"{gate_detail.rstrip()}\n").encode()
+                entry = (prefix + gate_detail.rstrip() + "\n").encode()
         if len(entry) <= remaining:
             body.extend(entry)
             shown += 1
