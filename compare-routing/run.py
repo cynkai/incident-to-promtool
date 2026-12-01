@@ -39,6 +39,8 @@ def main():
         raise ValueError("provide before and after Alertmanager configurations")
     if bool(webhooks) == bool(directory):
         raise ValueError("provide exactly one of webhooks and webhook-dir")
+    if os.environ.get("INCIDENT_INCLUDE_WEBHOOK_REF") and not (directory and os.environ.get("INCIDENT_WEBHOOK_REF")):
+        raise ValueError("include-webhook-ref requires webhook-dir and webhook-ref")
     selection = [f"--webhook-dir={directory}"] if directory else ["--", *webhooks]
     gate = os.environ.get("INCIDENT_FAIL_ON", "any-change")
     if gate not in ("any-change", "removal", "protected-removal"):
@@ -50,7 +52,7 @@ def main():
                f"--before={before}", f"--after={after}", f"--fail-on={gate}"]
     protected = os.environ.get("INCIDENT_PROTECT_RECEIVERS", "").replace("\r\n", "\n").split("\n")
     command.extend(f"--protect-receiver={name}" for name in protected if name)
-    for option in ("before-ref", "after-ref", "webhook-ref", "repo"):
+    for option in ("before-ref", "after-ref", "webhook-ref", "include-webhook-ref", "repo"):
         value = os.environ.get("INCIDENT_" + option.upper().replace("-", "_"))
         if value:
             command.append(f"--{option}={value}")

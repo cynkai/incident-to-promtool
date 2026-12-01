@@ -48,6 +48,19 @@ class RoutingActionSummaryTests(unittest.TestCase):
         self.assertIn("Failed", self.publish(data, 600))
         self.assertEqual(self.path.read_text(), comparison_markdown(data) + "\n")
 
+    def test_compact_summary_identifies_revisions_of_the_same_capture(self):
+        data = report([row(1, removed=["pager"]), row(1, added=["audit"])])
+        source = data["webhooks"][0]
+        base, head = "a" * 40, "b" * 40
+        data["webhook_directory"] = {"path": ".", "files": 2, "commit": base, "include_commit": head, "included_files": 1}
+        data["webhooks"] = [dict(source, commit=commit, alerts=[alert])
+                            for commit, alert in zip((base, head), source["alerts"])]
+        self.publish(data, summary.SUMMARY_BYTES + 1)
+        lines = [line for line in self.path.read_text().splitlines() if line.startswith("- ")]
+        self.assertEqual(len(lines), 2)
+        self.assertIn(base[:12], lines[0])
+        self.assertIn(head[:12], lines[1])
+
     def test_compact_summary_prioritizes_lost_receivers_and_preserves_all_input_rows(self):
         alerts = [row(1)] + [row(n, added=["audit copy"]) for n in range(2, 32)]
         removed = ["당직|<주>", "ops", "team", "users"]

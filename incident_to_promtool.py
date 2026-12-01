@@ -3560,6 +3560,10 @@ def main():
         return pack_inputs_main(sys.argv[2:])
     if sys.argv[1:2] == ["plan-capture"]:
         return plan_capture_main(sys.argv[2:])
+    if sys.argv[1:2] == ["prepare-routing-capture"]:
+        from routing_capture import prepare_routing_capture_main
+
+        return prepare_routing_capture_main(sys.argv[2:])
     if sys.argv[1:2] == ["check-routing"]:
         from alertmanager_routing import check_routing_main
 
@@ -3590,6 +3594,7 @@ def main():
         return export_rules_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
         description=__doc__, epilog="Try demo --help to replay a payment incident or test alert timing settings. "
+        "Use prepare-routing-capture --help to extract alert labels for routing replay. "
         "See bundle --help for portable captures, verify-bundle --help for archive checks, "
         "verify-inputs --help to check local replay inputs, pack-inputs --help to archive them, "
         "plan-capture --help for metric selectors, "

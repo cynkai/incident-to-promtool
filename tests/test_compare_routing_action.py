@@ -234,6 +234,43 @@ class CompareRoutingActionTests(unittest.TestCase):
                     self.assertNotIn("webhook_directory", report)
         self.assertFalse((repo / config).exists())
 
+    @unittest.skipUnless(AMTOOL and shutil.which("git"), "needs amtool and git")
+    def test_include_webhook_ref_replays_modified_capture_and_publishes_both_revisions(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                            "-c", "commit.gpgsign=false", *args], cwd=self.checkout, text=True).strip()
+
+        directory = "saved captures"
+        relative = directory + "/payment.json"
+        capture = self.checkout / relative
+        capture.parent.mkdir()
+        git("init", "--quiet")
+        shutil.copyfile(self.checkout / self.warning, capture)
+        git("add", "--", relative)
+        git("commit", "-qm", "Save the warning")
+        base = git("rev-parse", "HEAD")
+        shutil.copyfile(self.checkout / self.page, capture)
+        git("commit", "-qam", "Replace the warning with a page")
+        head = git("rev-parse", "HEAD")
+        capture.write_text("uncommitted changes must not be read")
+
+        options = self.inputs(webhooks="", junit="true", **{"webhook-dir": directory, "webhook-ref": base})
+        pinned = self.run_action(options, 0)
+        self.assertEqual((pinned["passed"], pinned["alerts"]), ("true", "1"))
+        outputs = self.run_action({**options, "include-webhook-ref": head}, 1)
+        self.assertEqual((outputs["passed"], outputs["alerts"], outputs["changed"]), ("false", "2", "1"))
+        report = json.loads(Path(outputs["report-path"]).read_bytes())
+        self.assertEqual([(w["path"], w["commit"], w["alerts"][0]["passed"]) for w in report["webhooks"]],
+                         [(relative, base, True), (relative, head, False)])
+        suites = ElementTree.parse(outputs["junit-path"]).getroot().findall("testsuite")
+        self.assertEqual([(s.find("properties/property[@name='webhook.commit']").get("value"), s.get("failures"))
+                          for s in suites], [(base, "0"), (head, "1")])
+
+        git("commit", "-qam", "Commit an invalid replacement")
+        saved = set(self.runner.iterdir())
+        self.assertEqual(self.run_action({**options, "include-webhook-ref": "HEAD"}, 2), {})
+        self.assertEqual(set(self.runner.iterdir()), saved)
+
     @unittest.skipUnless(AMTOOL, "needs amtool")
     def test_working_directory_selection_keeps_failing_report(self):
         for key in ("webhooks", "webhook-dir"):

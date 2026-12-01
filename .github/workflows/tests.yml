@@ -351,6 +351,15 @@ jobs:
             webhook="$GITHUB_WORKSPACE/demo/alertmanager.webhook.json"
             original="$GITHUB_WORKSPACE/demo/payment-routing.yml"
             with_audit="$GITHUB_WORKSPACE/demo/payment-routing-audit.yml"
+            prepare=("$routing_cli" prepare-routing-capture "$webhook" --verify-config "$original"
+                     --verify-config "$with_audit" --amtool "$RUNNER_TEMP/amtool")
+            "${prepare[@]}" --keep-label alertname --keep-label severity --output prepared.json
+            "$routing_cli" check-routing prepared.json --config "$original" --amtool "$RUNNER_TEMP/amtool" \
+              --expect-receiver payments-oncall > /dev/null
+            status=0
+            "${prepare[@]}" --keep-label alertname --output missing-severity.json || status=$?
+            test "$status" -eq 1
+            test ! -e missing-severity.json
             routing=("$routing_cli" check-routing "$webhook" --config "$original" --amtool "$RUNNER_TEMP/amtool" --format json)
             "${routing[@]}" --expect-receiver payments-oncall > routing-pass.json
             status=0
@@ -367,6 +376,9 @@ jobs:
             "$smoke/routing-venv/bin/python" -I - <<'PY'
           import json
           from pathlib import Path
+
+          prepared = json.loads(Path("prepared.json").read_bytes())
+          assert prepared == {"version": "4", "alerts": [{"labels": {"alertname": "PaymentErrorsHigh", "severity": "page"}}]}
 
           for path, expected, passed in (("routing-pass.json", "payments-oncall", True),
                                          ("routing-fail.json", "payments-triage", False)):
@@ -400,6 +412,15 @@ jobs:
             checkout="$GITHUB_WORKSPACE"
             unset GITHUB_WORKSPACE GITHUB_ACTION_PATH PYTHONPATH PROMTOOL
             export PATH="$RUNNER_TEMP:$PATH"
+            PATH='' "$cli" prepare-routing-capture - < "$checkout/demo/alertmanager.webhook.json" > "$smoke/labels-only.json"
+            "$smoke/venv/bin/python" -I - "$checkout/demo/alertmanager.webhook.json" "$smoke/labels-only.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          source, capture = (json.loads(Path(path).read_bytes()) for path in sys.argv[1:])
+          assert capture == {"version": "4", "alerts": [{"labels": row["labels"]} for row in source["alerts"]]}
+          PY
             "$cli" demo > "$smoke/default.md"
             test -z "$(ls -A)"
             "$cli" demo --recovery --output-dir "queue recovery" > "$smoke/recovery.md"

@@ -20,7 +20,10 @@ inputs:
     description: Local Git revision containing the proposed configuration. Its path is relative to the repository root.
     required: false
   webhook-ref:
-    description: Local Git revision containing all webhook inputs. Their paths are relative to the repository root.
+    description: Local Git revision containing the baseline webhook inputs. Their paths are relative to the repository root.
+    required: false
+  include-webhook-ref:
+    description: Also replay new or edited captures from this local Git revision, preserving every baseline capture. Requires webhook-dir and webhook-ref.
     required: false
   repo:
     description: Repository used to resolve Git revisions. Working-tree paths are relative to the action's working directory.
@@ -77,6 +80,7 @@ runs:
         INCIDENT_BEFORE_REF: ${{ inputs.before-ref }}
         INCIDENT_AFTER_REF: ${{ inputs.after-ref }}
         INCIDENT_WEBHOOK_REF: ${{ inputs.webhook-ref }}
+        INCIDENT_INCLUDE_WEBHOOK_REF: ${{ inputs.include-webhook-ref }}
         INCIDENT_REPO: ${{ inputs.repo }}
         INCIDENT_FAIL_ON: ${{ inputs.fail-on }}
         INCIDENT_PROTECT_RECEIVERS: ${{ inputs.protect-receivers }}

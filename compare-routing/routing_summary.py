@@ -22,7 +22,7 @@ def changed_alerts(report):
             for alert in webhook["alerts"]:
                 rank = 2 if alert.get("removed_protected_receivers") else int(bool(alert["removed_receivers"]))
                 if alert["changed"] and rank == priority:
-                    yield webhook["path"], alert
+                    yield webhook, alert
 
 
 def preview_receivers(names):
@@ -59,20 +59,24 @@ def compact_summary(report, verdict, budget):
         return b""
 
     shown = 0
-    for path, row in islice(changed_alerts(report), MAX_EXAMPLES):
+    two_revisions = "include_commit" in report.get("webhook_directory", {})
+    for source, row in islice(changed_alerts(report), MAX_EXAMPLES):
+        path = source["path"]
+        revision = f" at {code(source['commit'][:12])}" if two_revisions else ""
         result = "Pass" if row["passed"] else "Fail"
         protected = row.get("removed_protected_receivers")
         # If every protected example exceeded the budget, keep the verdict and count.
         if protected_losses and not shown and not protected:
             break
         protected_detail = f"Lost {preview_receivers(protected)} (protected). " if protected else ""
-        entry = (f"\n- **{result}** · {code(excerpt(path, 160))}, alert {row['index']}. {protected_detail}"
+        entry = (f"\n- **{result}** · {code(excerpt(path, 160))}{revision}, alert {row['index']}. {protected_detail}"
                  f"Removed {preview_receivers(row['removed_receivers'])}. "
                  f"Added {preview_receivers(row['added_receivers'])}.\n").encode()
         remaining = budget - len(body) - reserved
         if protected and len(entry) > remaining:
             name = receiver_names([excerpt(protected[0], 32)])
-            entry = (f"\n- **Fail** · {code(excerpt(path, 40))}, alert {row['index']}. Lost {name} (protected).\n").encode()
+            entry = (f"\n- **Fail** · {code(excerpt(path, 40))}{revision}, alert {row['index']}. "
+                     f"Lost {name} (protected).\n").encode()
         if len(entry) <= remaining:
             body.extend(entry)
             shown += 1
