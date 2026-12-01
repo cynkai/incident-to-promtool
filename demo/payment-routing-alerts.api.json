@@ -1,0 +1,24 @@
+[
+  {
+    "labels": {"alertname": "PaymentErrorsHigh", "severity": "page", "cluster": "demo-cluster"},
+    "annotations": {"summary": "Payment service is returning HTTP 500 responses"},
+    "startsAt": "2025-01-01T00:07:00Z",
+    "endsAt": "2025-01-01T00:15:00Z",
+    "updatedAt": "2025-01-01T00:10:00Z",
+    "generatorURL": "https://prometheus.example.invalid/alerts",
+    "fingerprint": "2726c090b95c553a",
+    "receivers": [{"name": "payments-oncall"}],
+    "status": {"state": "active", "silencedBy": [], "inhibitedBy": []}
+  },
+  {
+    "labels": {"alertname": "PaymentErrorsHigh", "severity": "warning", "cluster": "demo-cluster"},
+    "annotations": {"summary": "Payment errors exceed the warning threshold"},
+    "startsAt": "2025-01-01T00:05:00Z",
+    "endsAt": "2025-01-01T00:15:00Z",
+    "updatedAt": "2025-01-01T00:10:00Z",
+    "generatorURL": "https://prometheus.example.invalid/alerts",
+    "fingerprint": "0fe40c113d985640",
+    "receivers": [{"name": "payments-triage"}],
+    "status": {"state": "active", "silencedBy": [], "inhibitedBy": []}
+  }
+]

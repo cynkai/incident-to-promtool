@@ -3594,7 +3594,7 @@ def main():
         return export_rules_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
         description=__doc__, epilog="Try demo --help to replay a payment incident or test alert timing settings. "
-        "Use prepare-routing-capture --help to extract alert labels for routing replay. "
+        "Use prepare-routing-capture --help to replay alert labels from a webhook or an Alertmanager API export. "
         "See bundle --help for portable captures, verify-bundle --help for archive checks, "
         "verify-inputs --help to check local replay inputs, pack-inputs --help to archive them, "
         "plan-capture --help for metric selectors, "

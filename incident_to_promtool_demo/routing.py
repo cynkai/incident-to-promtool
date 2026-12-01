@@ -12,6 +12,7 @@ from .export_example import export_example
 INPUTS = {
     "page.webhook.json": "alertmanager.webhook.json",
     "warning.webhook.json": "payment-warning.webhook.json",
+    "alerts.api.json": "payment-routing-alerts.api.json",
     "baseline.yml": "payment-routing-audit.yml",
     "stop.yml": "payment-routing-stop.yml",
     "retire-audit.yml": "payment-routing.yml",
@@ -23,11 +24,12 @@ AUDIT = "payments-audit"
 TRIAGE = "payments-triage"
 
 
-def replay_change(workspace, amtool, stem, before, after, gate_options, expected_exit):
+def replay_change(workspace, amtool, stem, before, after, gate_options, expected_exit,
+                  *, captures=("page.webhook.json", "warning.webhook.json")):
     machine, junit = f"{stem}.json", f"{stem}.junit.xml"
     with (workspace / machine).open("wb") as output:
         result = run_demo_cli(workspace, [
-            "compare-routing", "page.webhook.json", "warning.webhook.json",
+            "compare-routing", *captures,
             "--before", before, "--after", after, *gate_options,
             "--format", "json", "--junit-report", junit, "--amtool", amtool,
         ], stdout=output)
@@ -38,6 +40,26 @@ def replay_change(workspace, amtool, stem, before, after, gate_options, expected
     if not (workspace / junit).stat().st_size:
         raise ValueError(f"empty routing test report for {stem}")
     return json.loads((workspace / machine).read_bytes()), (machine, junit)
+
+
+def replay_api_snapshot(workspace, amtool):
+    fixture = "api-capture.json"
+    prepared = run_demo_cli(workspace, [
+        "prepare-routing-capture", "alerts.api.json", "--input-format", "alertmanager-api",
+        "--verify-api-receivers", "retire-audit.yml", "--keep-label", "alertname", "--keep-label", "severity",
+        "--amtool", amtool, "--output", fixture,
+    ], stdout=None)
+    if prepared.returncode:
+        raise ValueError("could not prepare a routing fixture matching the API snapshot's receivers")
+    report, files = replay_change(workspace, amtool, "api-replay", "retire-audit.yml", "stop.yml",
+                                  ["--fail-on", "protected-removal", "--protect-receiver", ONCALL], 1,
+                                  captures=(fixture,))
+    page, warning = report["webhooks"][0]["alerts"]
+    if (page["removed_protected_receivers"] != [ONCALL] or page["after_receivers"] != [AUDIT]
+            or not warning["passed"] or warning["after_receivers"] != [TRIAGE]
+            or report["summary"]["protected_losses"] != 1):
+        raise ValueError("the prepared API snapshot did not reproduce the lost on-call page")
+    return (fixture, *files)
 
 
 def run_routing_demo(workspace, amtool, destination):
@@ -110,6 +132,11 @@ def run_routing_demo(workspace, amtool, destination):
     lines.extend(["", f"When both changes ship together, {summary['failed_alerts']} of {summary['alerts']} alerts fails. "
                   f"The payment page loses its webhook and matches `{ONCALL}` twice. The warning passes."])
     outputs.extend(files)
+    outputs.extend(replay_api_snapshot(workspace, amtool))
+    lines.extend(["", "### Start with an Alertmanager API snapshot", "",
+                  "`retire-audit.yml` matched the recorded receivers for both alerts in `alerts.api.json`. "
+                  "The prepared fixture, `api-capture.json`, keeps only `alertname` and `severity`. "
+                  f"Replaying it against `stop.yml` sends the page only to `{AUDIT}` and the warning to `{TRIAGE}`."])
     markdown = ("\n".join(lines) + "\n").encode("utf-8")
     if destination is not None:
         (workspace / "review.md").write_bytes(markdown)

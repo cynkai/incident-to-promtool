@@ -162,6 +162,14 @@ jobs:
               assert warning["labels"]["severity"] == "warning" and warning["changed"] is False
               assert warning["before_receivers"] == warning["after_receivers"] == ["payments-triage"]
           PY
+      - name: Prepare a routing fixture from an Alertmanager API export
+        if: matrix.version == '3.11.0'
+        run: |
+          "$RUNNER_TEMP/test-venv/bin/python" incident_to_promtool.py prepare-routing-capture - \
+            --input-format alertmanager-api --verify-api-receivers demo/payment-routing-webhook.yml \
+            --verify-config demo/payment-routing-overlap.yml --verify-match-counts \
+            --keep-label alertname --keep-label severity --keep-label cluster --amtool "$RUNNER_TEMP/amtool" \
+            --output "$RUNNER_TEMP/api-routing-fixture.json" < demo/payment-routing-alerts.api.json
       - name: Check the payment webhook and duplicate on-call routes together
         if: matrix.version == '3.11.0'
         id: combined-routing
@@ -170,9 +178,7 @@ jobs:
         with:
           before: demo/payment-routing-webhook.yml
           after: demo/payment-routing-overlap.yml
-          webhooks: |
-            demo/alertmanager.webhook.json
-            demo/payment-warning.webhook.json
+          webhooks: ${{ runner.temp }}/api-routing-fixture.json
           fail-on: |
             integration-removal
             duplicate-match-increase
@@ -195,7 +201,8 @@ jobs:
           assert outputs["alerts"] == "2" and outputs["changed"] == "0"
           assert outputs["failed-alerts"] == outputs["integration-failures"] == outputs["duplicate-match-increases"] == "1"
           report = json.loads(Path(outputs["report-path"]).read_bytes())
-          page, warning = (hook["alerts"][0] for hook in report["webhooks"])
+          capture, = report["webhooks"]
+          page, warning = capture["alerts"]
           assert page["failed_gates"] == ["integration-removal", "duplicate-match-increase"] and warning["passed"]
           xml = ElementTree.parse(outputs["junit-path"])
           assert xml.getroot().get("tests") == "2" and len(xml.findall(".//failure")) == 1
@@ -392,6 +399,9 @@ jobs:
               check_case webhook-lost with-webhook.yml retire-audit.yml 1 --fail-on integration-removal
               check_case duplicate-match retire-audit.yml overlap.yml 1 --fail-on duplicate-match-increase
               check_case combined with-webhook.yml overlap.yml 1 --fail-on integration-removal --fail-on duplicate-match-increase
+              "$routing_cli" prepare-routing-capture - --input-format alertmanager-api --verify-api-receivers retire-audit.yml \
+                --keep-label alertname --keep-label severity --amtool "$RUNNER_TEMP/amtool" < alerts.api.json > ../api-capture.json
+              cmp -- api-capture.json ../api-capture.json
               strict_capture=("$routing_cli" prepare-routing-capture page.webhook.json
                               --verify-config overlap.yml --amtool "$RUNNER_TEMP/amtool"
                               --verify-match-counts --keep-label alertname --keep-label severity)

@@ -49,19 +49,26 @@ def receiver_name(value, label):
     return name
 
 
-def webhook_labels(path, contents=None):
+def read_routing_json(path, contents, kind):
     try:
         if contents is None:
             contents = read_input(path)
-        payload = json.loads(contents, object_pairs_hook=unique_object, parse_constant=reject_constant)
+        return json.loads(contents, object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (ValueError, RecursionError) as exc:
-        raise ValueError(f"could not read Alertmanager webhook {path}: {exc}") from exc
+        raise ValueError(f"could not read {kind} {path}: {exc}") from exc
+
+
+def webhook_labels(path, contents=None):
+    payload = read_routing_json(path, contents, "Alertmanager webhook")
     if not isinstance(payload, dict) or payload.get("version", "4") != "4":
         raise ValueError(f"{path}: expected an Alertmanager webhook object (version '4' when supplied)")
     truncated = payload.get("truncatedAlerts", 0)
     if type(truncated) is not int or truncated != 0:
         raise ValueError(f"{path}: truncatedAlerts must be zero to check every alert")
-    alerts = payload.get("alerts")
+    return alert_labels(path, payload.get("alerts"))
+
+
+def alert_labels(path, alerts):
     if not isinstance(alerts, list) or not alerts:
         raise ValueError(f"{path}: expected a nonempty alerts array")
     rows = []
@@ -112,8 +119,8 @@ def receiver_integrations(config, path, *, include_parser_detail=True):
     return integrations
 
 
-def declared_receivers(config, path):
-    return set(receiver_integrations(config, path))
+def declared_receivers(config, path, *, include_parser_detail=True):
+    return set(receiver_integrations(config, path, include_parser_detail=include_parser_detail))
 
 
 def literal(value):
