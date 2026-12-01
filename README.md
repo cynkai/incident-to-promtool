@@ -2,21 +2,23 @@
 
 Replay past incidents before merging changes to Prometheus alert rules or Alertmanager routes. See when an alert would fire and clear, and which receivers would get the page.
 
-| What are you changing? | Start here |
-| --- | --- |
-| A rule's firing delay | [See whether a payment alert fires within seven minutes](#install-the-cli-from-github) |
-| An Alertmanager route | [Replay the payment example](#try-the-alertmanager-routing-demo) or [use alerts from your own Alertmanager](#capture-alerts-from-a-running-alertmanager) |
+[English quickstart](#quickstart) · [한국어 사용 가이드](#결제-장애-예제-실행)
+
+| What are you changing? | Read a sample report | Run the replay |
+| --- | --- | --- |
+| A Prometheus alert rule | [See which rule meets the seven-minute deadline](demo/payment-rule-review.md) | [Run the payment rule demo](#install-the-cli-from-github) |
+| An Alertmanager route | [See which change drops the on-call page](demo/payment-routing-review.md) | [Run the routing demo](#try-the-alertmanager-routing-demo) or [use your own alerts](#capture-alerts-from-a-running-alertmanager) |
 
 ## Quickstart
 
 ### Install the CLI from GitHub
 
-With Python 3.10+, Git, and `promtool` 3.9+ on your `PATH`, run these commands from any directory. The installation includes the synthetic incident data and alert rules, so the demos run offline.
+With Python 3.10+ and `promtool` 3.9+ on your `PATH`, run these commands from any directory. The package includes the synthetic incident data and alert rules for offline replay. The official Prometheus release bundles `promtool`. [Get promtool](https://github.com/prometheus/prometheus/releases/tag/v3.11.0)
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'git+https://github.com/cynkai/incident-to-promtool.git'
+python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'
 incident-to-promtool demo --output-dir payment-demo
 ```
 
@@ -63,7 +65,7 @@ Replay a payment page and a warning before changing who handles them. The exampl
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.11.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -97,7 +99,7 @@ Open `combined.json` or `combined.junit.xml` to see both failures on the payment
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ git+https://github.com/cynkai/incident-to-promtool.git'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
   --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
   --output-dir queue-review --save-passing --include-evidence
@@ -192,7 +194,7 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 ```yaml
 - name: Verify reviewed payment rule
-  uses: cynkai/incident-to-promtool/check-current@main
+  uses: cynkai/incident-to-promtool/check-current@v0.12.0
   with:
     archive: review/holdout-passing.zip
     rules: rules/payment-queue.yml
@@ -251,7 +253,7 @@ incident-to-promtool check-routing demo/alertmanager.webhook.json \
   --config demo/payment-routing.yml --expect-receiver payments-oncall
 ```
 
-To test a routing change on a pull request, supply your own webhook, proposed Alertmanager YAML and expected receiver. For routes that use `continue: true`, repeat `--expect-receiver` for every intended receiver. Each alert must match exactly that set. Exit code **0** means all alerts matched, **1** means at least one matched a different set, and **2** means the check could not run. Add `--format json` for per-alert labels, selected receivers and verdicts, or `--amtool PATH` to select a binary.
+To test a routing change on a pull request, supply your own webhook, proposed Alertmanager YAML and expected receiver. For routes that use `continue: true`, repeat `--expect-receiver` for every intended receiver. Each alert must match exactly that set. Exit code **0** means all alerts matched, **1** means at least one matched a different set, and **2** means the check could not run or write its report. Add `--format json` for per-alert labels, selected receivers and verdicts, or `--amtool PATH` to select a binary.
 
 The Kubernetes payment demo also exercises a **rule** change against the *same* routing configuration. Two `promtool test rules` checks confirm the labels and annotations at 7m on the recorded samples. The demo then passes those labels, including `alertname`, to `amtool`.
 
@@ -347,7 +349,7 @@ The payment demo compares two alerts. The original configuration routes the page
 | Stops at audit | `payments-audit` | `payments-oncall` | Unchanged | Fail |
 | Continues to the next route | `payments-audit` | None | Unchanged | Pass |
 
-By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. To require only specific receivers to keep their alerts, use `--fail-on protected-removal`. Use `--fail-on integration-removal` to check integration counts, or `--fail-on webhook-target-removal` to keep existing webhook destinations. Use `--fail-on resolved-webhook-loss` to keep recovery notifications on their existing webhook destinations. Use `--fail-on duplicate-match-increase` to catch more routes selecting the same receiver for one alert. All modes exit **0** when the check passes and **2** when an input or the routing engine fails. A receiver rename counts as a removal and an addition.
+By default, **any change** to an alert's receiver set exits **1**. Use `--fail-on removal` to allow new receivers while requiring every previously matched receiver to remain. To require only specific receivers to keep their alerts, use `--fail-on protected-removal`. Use `--fail-on integration-removal` to check integration counts, or `--fail-on webhook-target-removal` to keep existing webhook destinations. Use `--fail-on resolved-webhook-loss` to keep recovery notifications on their existing webhook destinations. Use `--fail-on duplicate-match-increase` to catch more routes selecting the same receiver for one alert. All modes exit **0** when the check passes and **2** when an input, the routing engine or a report write fails. A receiver rename counts as a removal and an addition.
 
 To read a config or capture from Git, add `--before-ref REF`, `--after-ref REF` or `--webhook-ref REF`. Paths paired with a ref are relative to the repository root. Other paths are read from the current directory, so you can compare a committed baseline against a local edit. Use `--repo DIR` for a different repository. Add `--changed-only` to show just the changed alert rows in Markdown while keeping each capture’s SHA-256 and the original alert indexes. The gate and totals still cover every alert. Use `--format json` when you need every alert row, input digest and resolved commit in a machine-readable report.
 
@@ -483,9 +485,10 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.11.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.12.0
         id: routes
         with:
           before: alertmanager.yml
@@ -511,9 +514,21 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.11.0`. Use `@v0.11` to follow patch releases in the 0.11 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.12.0`. Use `@v0.12` to follow patch releases in the 0.12 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
+
+On a failed comparison, open GitHub Checks to see up to ten error annotations. Each identifies one failed alert by capture path and alert index and names the gates it failed. An annotation links to the candidate configuration file when its contents in the runner workspace match the bytes used in the comparison. Otherwise the message identifies the candidate without a file link. The job log counts additional failures, and the `receiver-report` artifact contains the full JSON and JUnit results for every alert. To turn off per-alert annotations, set `annotations: 'false'` on the routing step.
+
+To reproduce this workflow locally, fetch the PR commits into your config repository. Set `BASE_SHA` and `HEAD_SHA` to `before.commit` and `after.commit` from the JSON report and run the same gates.
+
+```sh
+incident-to-promtool compare-routing --before alertmanager.yml --before-ref "$BASE_SHA" \
+  --after alertmanager.yml --after-ref "$HEAD_SHA" \
+  --webhook-dir incidents --webhook-ref "$BASE_SHA" --include-webhook-ref "$HEAD_SHA" \
+  --fail-on protected-removal --protect-receiver payments-oncall \
+  --fail-on duplicate-match-increase --changed-only
+```
 
 List one gate per line under `fail-on`, or use a single value. With multiple distinct gates, `steps.routes.outputs.failed-alerts` counts each failed alert once. Include `protect-receivers` whenever you select `protected-removal`, with one receiver per line. To cover every receiver, use `removal` for losses or the default `any-change` for additions and losses. Completed comparisons expose `passed`, `alerts`, `changed`, `removed-from` and `report-path`. In protected mode, `protected-losses` counts the alerts that lost at least one protected receiver. A page that loses two protected receivers counts once. Large job summaries show up to 20 changed alerts. With multiple gates, the preview gives an example of each failed gate first, as space permits. The upload step keeps the full JSON for either verdict. [Action inputs and outputs](compare-routing/action.yml)
 
@@ -602,7 +617,7 @@ Use the same archive in CI after rendering the manifests.
 
 ```yaml
 - name: Check rendered payment alert
-  uses: cynkai/incident-to-promtool/check-current@main
+  uses: cynkai/incident-to-promtool/check-current@v0.12.0
   with:
     archive: review/passing-rules.zip
     rules: rendered/payment.yaml
@@ -635,7 +650,7 @@ A Kubernetes `v1/List` or `PrometheusRuleList` with `items: []` supplies zero ru
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
-git clone https://github.com/cynkai/incident-to-promtool.git
+git clone --branch v0.12.0 https://github.com/cynkai/incident-to-promtool.git
 cd incident-to-promtool
 bash scripts/demo.sh
 ```
@@ -656,7 +671,7 @@ Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a 
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ git+https://github.com/cynkai/incident-to-promtool.git'`.
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'`.
 
 장애 구간의 시계열과 팀이 정한 알람 기대 동작으로 `promtool` 테스트 파일을 만듭니다. 같은 데이터에서 기존 룰과 수정 룰을 비교해 PR에 붙일 Markdown 리포트를 만들고, 테스트 파일을 커밋해 이후 변경에도 같은 검사를 실행할 수 있습니다.
 
@@ -800,7 +815,7 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ git+https://github.com/cynkai/incident-to-promtool.git'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'
 incident-to-promtool demo --flapping --output-dir queue-sweep
 cd queue-sweep
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
@@ -1125,7 +1140,7 @@ jobs:
           persist-credentials: false
       - name: Compare alert rules
         id: compare
-        uses: cynkai/incident-to-promtool@main
+        uses: cynkai/incident-to-promtool@v0.12.0
         with:
           fixtures: |
             tests/fixtures/payment.test.yml
@@ -1293,7 +1308,7 @@ python3 incident_to_promtool.py compare \
 ```yaml
 - name: Compare alert rules and timing policy
   id: compare
-  uses: cynkai/incident-to-promtool@main
+  uses: cynkai/incident-to-promtool@v0.12.0
   with:
     fixtures: |
       tests/fixtures/payment-timeout.test.yml
@@ -1321,7 +1336,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - id: verify
-        uses: cynkai/incident-to-promtool/verify-bundle@main
+        uses: cynkai/incident-to-promtool/verify-bundle@v0.12.0
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
@@ -1355,7 +1370,7 @@ jobs:
 ```yaml
 - name: Compare alert rules from bundles
   id: compare
-  uses: cynkai/incident-to-promtool@main
+  uses: cynkai/incident-to-promtool@v0.12.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -1762,7 +1777,7 @@ GitHub Actions는 `before-ref`에서 ZIP과 정책을 읽습니다. 아래 예�
 ```yaml
 - name: Compare alert rules and bundle coverage policy
   id: compare
-  uses: cynkai/incident-to-promtool@main
+  uses: cynkai/incident-to-promtool@v0.12.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -1838,6 +1853,8 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 운영 웹훅을 저장소에 추가할 때는 `prepare-routing-capture`로 경보별 라벨만 담은 JSON을 만들 수 있습니다. 기본값은 모든 라벨 값을 그대로 보존하므로 커밋할 값을 먼저 확인하세요. 결제 예제는 `--keep-label`로 `alertname`과 `severity`만 남기고, `--verify-config`로 지정한 두 설정에서 각 경보가 원본과 같은 수신자에게 연결되는지 검사합니다. [운영 웹훅을 라우팅 테스트로 만드는 예제](#prepare-a-webhook-for-routing-tests)
 
 라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `include-webhook-ref`에 PR의 최신 커밋을 추가하면 이번에 새로 넣거나 고친 캡처까지 두 라우팅 설정으로 검사합니다. `fail-on: protected-removal`과 `protect-receivers`로 결제 당직 수신자를 지정하면 감사용 수신자를 정리하는 변경은 통과하고, 기존 결제 호출에서 당직 수신자가 빠지면 실패합니다. 기준 캡처에서 당직 수신자를 한 번도 거치지 않았다면 도구가 해당 이름을 알려줍니다. GitLab이나 Jenkins에서는 `--junit-report`로 각 경보를 테스트 케이스로 확인할 수 있습니다. [JUnit 적용 예제](#publish-routing-results-as-junit) · [결제 예제](#protect-an-on-call-receiver) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
+
+라우팅 검사가 실패하면 GitHub Checks에서 최대 10개 경보의 캡처 경로, 경보 번호, 실패한 검사 이름을 볼 수 있습니다. 전체 경보는 JSON 보고서에 남습니다. 로컬에서 같은 실패를 재현할 때는 보고서의 `before.commit`과 `after.commit`을 사용하세요. [같은 커밋으로 재현하기](#run-the-receiver-check-on-pull-requests)
 
 수신자 이름이 그대로여도 결제 당직용 웹훅이 설정에서 빠질 수 있습니다. `--fail-on integration-removal`은 캡처한 경보가 기존 수신자를 잃거나, 계속 매칭되는 수신자에서 같은 종류의 알림 연동 수가 줄면 실패합니다. 결제 예제에서는 당직 수신자의 `webhook_configs`가 1개에서 0개로 줄어 호출만 실패하고 일반 경고는 통과합니다. [결제 웹훅 삭제 재현](#catch-a-removed-notification-integration)
 

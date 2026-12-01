@@ -43,6 +43,8 @@ class RoutingDemoTests(unittest.TestCase):
     def test_demo_without_promtool_exports_relocatable_routing_comparisons(self):
         binary = os.path.relpath(Path(AMTOOL).resolve(), self.work)
         markdown = self.cli("demo", "--routing", amtool=binary)
+        recorded = (CLI.parent / "demo/payment-routing-review.md").read_text(encoding="utf-8")
+        self.assertEqual(markdown.decode("utf-8"), recorded)
         self.assertEqual(list(self.work.iterdir()), [])
         for receiver in ("payments-oncall", "payments-audit", "payments-triage"):
             self.assertIn(receiver.encode(), markdown)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "incident-to-promtool"
-version = "0.11.0"
-description = "Turn captured Prometheus incidents into offline alert-rule regression tests."
+version = "0.12.0"
+description = "Replay past incidents to test Prometheus alert rules and Alertmanager routes offline."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

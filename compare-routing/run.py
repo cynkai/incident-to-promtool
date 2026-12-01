@@ -13,8 +13,10 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 ACTION_DIR = Path(__file__).resolve().parent
 ACTION_ROOT = ACTION_DIR.parent
 sys.path[:0] = [str(ACTION_DIR), str(ACTION_ROOT), str(ACTION_ROOT / "scripts")]
+from action_annotations import emit_error
 from action_python import check_python
 from alertmanager_routing import comparison_junit, normalize_routing_gates
+from routing_annotations import routing_annotations
 from routing_summary import publish_summary
 
 
@@ -47,6 +49,9 @@ def main():
     junit = os.environ.get("INCIDENT_JUNIT", "false")
     if junit not in ("true", "false"):
         raise ValueError("junit must be true or false")
+    annotations = os.environ.get("INCIDENT_ANNOTATIONS", "true").strip().lower()
+    if annotations not in ("true", "false"):
+        raise ValueError("annotations must be true or false")
     command = [str(ACTION_ROOT / "incident_to_promtool.py"), "compare-routing", "--format=json",
                f"--before={before}", f"--after={after}"]
     command.extend(f"--fail-on={gate}" for gate in gates)
@@ -66,7 +71,7 @@ def main():
                 run = subprocess.run([*python, *command, f"--amtool={amtool}", *selection], stdout=output)
 
         if run.returncode not in (0, 1):
-            return 2
+            return 2, None
         report = json.loads(staging.read_bytes())
         passed = run.returncode == 0
         expected_gates = gates[0] if len(gates) == 1 else list(gates)
@@ -113,7 +118,8 @@ def main():
             destination.write("\n".join(outputs) + "\n")
         cleanup.pop_all()
         publish_summary(report, report_bytes=report_bytes)
-        return run.returncode
+        findings = routing_annotations(report) if not passed and annotations == "true" else None
+        return run.returncode, findings
 
 
 if __name__ == "__main__":
@@ -121,9 +127,16 @@ if __name__ == "__main__":
     token = secrets.token_hex(16)
     print(f"::stop-commands::{token}", flush=True)
     try:
-        sys.exit(main())
+        status, findings = main()
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr, flush=True)
         sys.exit(2)
     finally:
         print(f"::{token}::", flush=True)
+    if findings:
+        messages, location, omitted = findings
+        for message in messages:
+            emit_error("Alertmanager routing failed", message, location)
+        if omitted:
+            print(f"See the report-path output for all failed alerts ({omitted} beyond the annotation limit).", flush=True)
+    sys.exit(status)

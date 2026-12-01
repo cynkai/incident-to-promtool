@@ -40,6 +40,7 @@ class InstalledDemoTests(unittest.TestCase):
     def test_default_demo_writes_only_the_comparison_to_stdout(self):
         result = self.cli("demo")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, (CLI.parent / "demo/payment-rule-review.md").read_text(encoding="utf-8"))
         self.assertTrue(result.stdout.startswith("## Prometheus alert comparison"), result.stdout)
         self.assertIn("## Prometheus alert firing timeline", result.stdout)
         self.assertIn("PaymentErrorsHigh", result.stdout)

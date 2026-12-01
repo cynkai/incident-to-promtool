@@ -7,7 +7,7 @@ import sys
 
 from alertmanager_routing import (
     alert_labels, declared_receivers, evaluate_routes, literal, read_input, read_routing_json,
-    receiver_name, utf8_string, webhook_labels,
+    receiver_name, utf8_string, webhook_labels, write_routing_stdout,
 )
 from incident_to_promtool import json_document, write_new_json
 
@@ -109,9 +109,7 @@ def prepare_routing_capture_main(argv) -> int:
                 return 1
         capture = {"version": "4", "alerts": [{"labels": labels} for labels in prepared]}
         if args.output is None:
-            # Close our own buffer so a failed pipe or full disk is reported exactly once.
-            with open(sys.stdout.fileno(), "wb", closefd=False) as destination:
-                destination.write(json_document(capture))
+            write_routing_stdout(json_document(capture))
         else:
             write_new_json(args.output, capture)
     except FileExistsError:

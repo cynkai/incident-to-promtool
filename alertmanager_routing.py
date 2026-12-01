@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import closing
 import hashlib
+from io import UnsupportedOperation
 import json
 import os
 from pathlib import Path
@@ -758,6 +759,24 @@ def add_routing_options(parser, *, formats=("markdown", "json")):
     parser.add_argument("--format", choices=formats, default="markdown", help="report format (default: markdown)")
 
 
+def write_routing_stdout(document):
+    # Close our own buffer inside the CLI's error handler, including for short reports.
+    # Leaving a failed flush to interpreter shutdown can replace the routing exit status.
+    if isinstance(document, str):
+        try:
+            descriptor = sys.stdout.fileno()
+        except (AttributeError, UnsupportedOperation):
+            # A caller may have redirected stdout to an in-memory text stream.
+            sys.stdout.write(document)
+            sys.stdout.flush()
+            return
+        destination = open(descriptor, "w", encoding=sys.stdout.encoding, errors=sys.stdout.errors, closefd=False)
+    else:
+        destination = open(sys.stdout.fileno(), "wb", closefd=False)
+    with destination:
+        destination.write(document)
+
+
 def compare_routing_main(argv) -> int:
     parser = argparse.ArgumentParser(prog="incident-to-promtool compare-routing",
                                      description="Compare Alertmanager receiver changes across captured webhooks.")
@@ -793,16 +812,16 @@ def compare_routing_main(argv) -> int:
             document = comparison_junit(report)
             if args.junit_report is not None:
                 write_reports(report, None, args.junit_report, document)
+        if args.format == "json":
+            # POSIX paths may contain surrogate-escaped bytes. Preserve them as JSON escapes.
+            text = json.dumps(report, ensure_ascii=False, indent=2)
+            document = text.encode("utf-8", "backslashreplace").decode("utf-8") + "\n"
+        elif args.format == "markdown":
+            document = comparison_markdown(report, changed_only=args.changed_only) + "\n"
+        write_routing_stdout(document)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.format == "junit":
-        sys.stdout.buffer.write(document)
-    elif args.format == "json":
-        # POSIX paths may contain surrogate-escaped bytes. Preserve them as JSON escapes.
-        print(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8", "backslashreplace").decode("utf-8"))
-    else:
-        print(comparison_markdown(report, changed_only=args.changed_only))
     return 0 if report["passed"] else 1
 
 
@@ -817,8 +836,9 @@ def check_routing_main(argv) -> int:
     args = parser.parse_args(argv)
     try:
         report = check_routing(args.webhook, args.config, args.expect_receiver, args.amtool)
+        document = json.dumps(report, ensure_ascii=False, indent=2) if args.format == "json" else routing_markdown(report)
+        write_routing_stdout(document + "\n")
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(report, ensure_ascii=False, indent=2) if args.format == "json" else routing_markdown(report))
     return 0 if report["passed"] else 1
