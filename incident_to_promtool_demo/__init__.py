@@ -17,12 +17,12 @@ def sample_files():
     return Path(__file__).resolve().parents[1] / "demo"
 
 
-def run_demo_cli(workspace, arguments, *, stdout, check=False):
+def run_demo_cli(workspace, arguments, *, stdout, stderr=None, check=False):
     # The child and promtool run from a different directory than the caller.
     scratch = str(workspace.resolve())
     return subprocess.run(
         [sys.executable, str(Path(cli.__file__).resolve()), *arguments], cwd=workspace,
-        env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch), stdout=stdout, check=check,
+        env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch), stdout=stdout, stderr=stderr, check=check,
     )
 
 

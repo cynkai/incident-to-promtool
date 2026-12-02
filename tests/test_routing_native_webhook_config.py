@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -18,9 +19,9 @@ AMTOOL = shutil.which(os.environ.get("AMTOOL", ""))
 HAS_ENGINE = ALERTMANAGER and AMTOOL and importlib.util.find_spec("yaml")
 
 
-def rendered_receivers(root):
-    import yaml
-
+@contextmanager
+def running_alertmanager(root):
+    """Launch the selected official binary on an ephemeral loopback port with before.yml."""
     log = root / "server.log"
     command = [ALERTMANAGER, "--cluster.listen-address=", "--web.listen-address=127.0.0.1:0", "--log.format=json",
                "--config.file=before.yml", "--storage.path=state"]
@@ -33,13 +34,16 @@ def rendered_receivers(root):
                 # Both supported releases log the port assigned by the kernel.
                 address = re.search(rb'"address":"(127\.0\.0\.1:\d+)"', log.read_bytes())
                 if address:
+                    url = "http://" + address[1].decode()
                     try:
-                        with http.open("http://" + address[1].decode() + "/api/v2/status", timeout=1) as response:
-                            return yaml.safe_load(json.load(response)["config"]["original"])["receivers"]
+                        with http.open(url + "/-/ready", timeout=1):
+                            break
                     except OSError:
                         pass  # The listener can start before the configuration is available.
                 time.sleep(0.05)
-            raise AssertionError("Alertmanager did not expose its configuration:\n" + log.read_text(errors="replace"))
+            else:
+                raise AssertionError("Alertmanager did not become ready:\n" + log.read_text(errors="replace"))
+            yield http, url
         finally:
             server.terminate()
             try:
@@ -47,6 +51,14 @@ def rendered_receivers(root):
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
+
+
+def rendered_receivers(root):
+    import yaml
+
+    with running_alertmanager(root) as (http, url):
+        with http.open(url + "/api/v2/status", timeout=2) as response:
+            return yaml.safe_load(json.load(response)["config"]["original"])["receivers"]
 
 
 @unittest.skipUnless(HAS_ENGINE, "needs ALERTMANAGER, AMTOOL and PyYAML")

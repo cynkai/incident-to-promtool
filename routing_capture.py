@@ -3,13 +3,14 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import sys
 
 from alertmanager_routing import (
     alert_labels, declared_receivers, evaluate_routes, literal, read_input, read_routing_json,
-    receiver_name, utf8_string, webhook_labels, write_routing_stdout,
+    read_webhook, receiver_name, utf8_string, write_routing_stdout,
 )
-from incident_to_promtool import json_document, write_new_json
+from incident_to_promtool import json_document, read_committed_file, resolve_commit, write_new_json
 
 
 def grafana_webhook_labels(path, contents):
@@ -42,18 +43,38 @@ class ReceiverMismatch(ValueError):
     """A completed routing check found a difference."""
 
 
+# Alertmanager template.Data applies Go regexp.QuoteMeta to the webhook receiver.
+WEBHOOK_QUOTE_META = str.maketrans({c: "\\" + c for c in r"\.+*?()|[]{}^$"})
+
+
+def recorded_webhook_receiver(path, value):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{path}: webhook receiver verification requires a nonempty receiver string")
+    wire = receiver_name(value, f"{path}: webhook receiver")
+    raw = re.sub(r"\\(.)", r"\1", wire)
+    if raw.translate(WEBHOOK_QUOTE_META) != wire:
+        raise ValueError(f"{path}: invalid escaping in the native Alertmanager webhook receiver field")
+    return raw
+
+
 class CaptureRoutes:
     """Native routing decisions for one immutable verification configuration."""
 
-    def __init__(self, path, original, recorded, amtool, match_counts):
+    def __init__(self, path, contents, original, recorded, amtool, match_counts):
         self.path = path
-        self.contents = read_input(path)
-        self.declared = declared_receivers(self.contents, path, include_parser_detail=False)
+        self.contents = contents
+        self.declared = declared_receivers(contents, path, include_parser_detail=False)
         self.amtool = amtool
         self.match_counts = match_counts
         self.baseline = {}
         self.expected = self.evaluate(original, self.baseline)
-        if recorded is not None:
+        if isinstance(recorded, str):
+            # A delivery identifies its one receiver; continue routes can match others.
+            for index, actual in enumerate(self.expected, 1):
+                if recorded not in actual:
+                    raise ReceiverMismatch(f"{path}, alert {index}: webhook recorded receiver {literal(recorded)}, "
+                                           f"but the original labels matched {literal(sorted(actual))} in this configuration")
+        elif recorded is not None:
             for index, (actual, names) in enumerate(zip(self.expected, recorded, strict=True), 1):
                 if sorted(actual) != names:
                     raise ReceiverMismatch(f"{path}, alert {index}: API recorded receivers {literal(names)}, "
@@ -84,7 +105,17 @@ class CaptureRoutes:
         return None
 
 
-def prepare_labels(alerts, keep_labels, configs, amtool, *, minimize, verify_match_counts):
+def verification_routes(configs, repo, original, amtool, match_counts):
+    for (path, commit), recorded in configs.items():
+        if commit is None:
+            contents = read_input(path)
+        else:
+            contents = read_committed_file(repo, commit, path, "Alertmanager config")
+            path = f"{path} at {commit}"
+        yield CaptureRoutes(path, contents, original, recorded, amtool, match_counts)
+
+
+def prepare_labels(alerts, keep_labels, configs, amtool, *, repo, minimize, verify_match_counts):
     if not configs and not keep_labels:
         return alerts
     names = {name for labels in alerts for name in labels}
@@ -103,15 +134,14 @@ def prepare_labels(alerts, keep_labels, configs, amtool, *, minimize, verify_mat
         return [{name: value for name, value in labels.items() if name in keep} for labels in alerts]
     original = [tuple(labels.items()) for labels in alerts]
     pinned = [tuple(item for item in row if item[0] in keep) for row in original]
+    routes = verification_routes(configs, repo, original, amtool, minimize or verify_match_counts)
     if not minimize:
-        for path, recorded in configs.items():
-            config = CaptureRoutes(path, original, recorded, amtool, verify_match_counts)
+        for config in routes:
             if difference := config.mismatch(pinned, original):
                 raise ReceiverMismatch(difference)
         return [dict(row) for row in pinned]
 
-    routes = [CaptureRoutes(path, original, recorded, amtool, match_counts=True) for path, recorded in configs.items()]
-    minimized = minimize_labels(original, pinned, names - keep, routes)
+    minimized = minimize_labels(original, pinned, names - keep, list(routes))
     return [dict(row) for row in minimized]
 
 
@@ -158,6 +188,12 @@ def prepare_routing_capture_main(argv) -> int:
                         help="check every alert keeps its receivers under this Alertmanager config (repeatable)")
     parser.add_argument("--verify-api-receivers", type=Path, action="append", default=[], metavar="FILE",
                         help="also require this config to match the receiver names recorded on every API alert (repeatable)")
+    parser.add_argument("--verify-webhook-receiver", type=Path, action="append", default=[], metavar="FILE",
+                        help="also require every original alert to match the native webhook's recorded receiver in this config (repeatable)")
+    parser.add_argument("--verify-webhook-receiver-at", nargs=2, action="append", default=[], metavar=("REF", "FILE"),
+                        help="verify the webhook receiver using a repository-root-relative config at a local Git revision (repeatable)")
+    parser.add_argument("--repo", type=Path, default=Path("."), metavar="DIR",
+                        help="Git repository used for --verify-webhook-receiver-at (default: current directory)")
     parser.add_argument("--verify-match-counts", action="store_true",
                         help="require label selection to preserve route match counts in every verification config")
     parser.add_argument("--amtool", default=os.environ.get("AMTOOL") or "amtool", metavar="PATH",
@@ -165,26 +201,41 @@ def prepare_routing_capture_main(argv) -> int:
     args = parser.parse_args(argv)
     if args.verify_api_receivers and args.input_format != "alertmanager-api":
         parser.error("--verify-api-receivers requires --input-format alertmanager-api")
-    if args.verify_match_counts and not (args.verify_config or args.verify_api_receivers):
-        parser.error("--verify-match-counts requires --verify-config or --verify-api-receivers")
-    if args.minimize_labels and not (args.verify_config or args.verify_api_receivers):
-        parser.error("--minimize-labels requires --verify-config or --verify-api-receivers")
+    verify_delivery = args.verify_webhook_receiver or args.verify_webhook_receiver_at
+    if verify_delivery and args.input_format != "webhook":
+        option = "--verify-webhook-receiver" if args.verify_webhook_receiver else "--verify-webhook-receiver-at"
+        parser.error(f"{option} requires --input-format webhook")
+    if not (args.verify_config or args.verify_api_receivers or verify_delivery):
+        if args.verify_match_counts:
+            parser.error("--verify-match-counts requires --verify-config, --verify-api-receivers, --verify-webhook-receiver or --verify-webhook-receiver-at")
+        if args.minimize_labels:
+            parser.error("--minimize-labels requires --verify-config, --verify-api-receivers, --verify-webhook-receiver or --verify-webhook-receiver-at")
     try:
         contents = sys.stdin.buffer.read() if args.source == "-" else None
-        configs = {}
+        recorded = None
+        recorded_paths = ()
         if args.input_format == "alertmanager-api":
             alerts = read_routing_json(args.source, contents, "Alertmanager API alert list")
             original = alert_labels(args.source, alerts)
             if args.verify_api_receivers:
                 recorded = api_receiver_sets(args.source, alerts)
-                configs = dict.fromkeys(args.verify_api_receivers, recorded)
+                recorded_paths = args.verify_api_receivers
         elif args.input_format == "grafana-webhook":
             original = grafana_webhook_labels(args.source, contents)
         else:
-            original = webhook_labels(args.source, contents)
+            original, receiver = read_webhook(args.source, contents)
+            if verify_delivery:
+                recorded = recorded_webhook_receiver(args.source, receiver)
+                recorded_paths = args.verify_webhook_receiver
+        configs = {(path, None): recorded for path in recorded_paths}
+        commits = {}
+        for ref, path in args.verify_webhook_receiver_at:
+            if ref not in commits:
+                commits[ref] = resolve_commit(args.repo, ref)
+            configs[path, commits[ref]] = recorded
         for path in args.verify_config:
-            configs.setdefault(path, None)
-        prepared = prepare_labels(original, args.keep_label, configs, args.amtool,
+            configs.setdefault((path, None), None)
+        prepared = prepare_labels(original, args.keep_label, configs, args.amtool, repo=args.repo,
                                   minimize=args.minimize_labels, verify_match_counts=args.verify_match_counts)
         capture = {"version": "4", "alerts": [{"labels": labels} for labels in prepared]}
         if args.output is None:

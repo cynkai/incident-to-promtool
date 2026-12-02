@@ -62,6 +62,7 @@ class RoutingDemoTests(unittest.TestCase):
             "api-replay.junit.xml", "replaced-webhook.yml", "webhook-replaced.json", "webhook-replaced.junit.xml",
             "firing-only.yml", "resolved-webhook-lost.json", "resolved-webhook-lost.junit.xml",
             "grafana.webhook.json", "grafana-capture.json", "grafana-replay.json", "grafana-replay.junit.xml",
+            "oncall-delivery.webhook.json", "delivery-capture.json", "delivery-replay.json", "delivery-replay.junit.xml",
         })
         self.assertEqual((saved / "review.md").read_bytes(), markdown)
 
@@ -165,6 +166,27 @@ class RoutingDemoTests(unittest.TestCase):
         self.assertEqual(replay, (saved / "grafana-replay.json").read_bytes())
         self.assertEqual((saved / "grafana-rerun.xml").read_bytes(), (saved / "grafana-replay.junit.xml").read_bytes())
         self.assertEqual(json.loads(replay)["summary"]["duplicate_match_increases"], 1)
+
+        prepare = ["prepare-routing-capture", "oncall-delivery.webhook.json", "--keep-label", "alertname",
+                   "--keep-label", "severity"]
+        prepared = self.cli(*prepare, "--verify-webhook-receiver", "baseline.yml", "--verify-config", "stop.yml",
+                            cwd=saved, amtool=str(Path(AMTOOL).resolve()))
+        self.assertEqual(prepared, (saved / "delivery-capture.json").read_bytes())
+        page = {"labels": {"alertname": "PaymentErrorsHigh", "severity": "page"}}
+        self.assertEqual(json.loads(prepared), {"version": "4", "alerts": [page, page]})
+        self.cli(*prepare, "--verify-webhook-receiver", "stop.yml", "--output", "unverified.json",
+                 cwd=saved, amtool=str(Path(AMTOOL).resolve()), status=1)
+        self.assertFalse((saved / "unverified.json").exists())
+        replay = self.cli("compare-routing", "delivery-capture.json", "--before", "baseline.yml", "--after", "stop.yml",
+                          "--fail-on", "protected-removal", "--protect-receiver", "payments-oncall",
+                          "--format", "json", "--junit-report", "delivery-rerun.xml",
+                          cwd=saved, amtool=str(Path(AMTOOL).resolve()), status=1)
+        self.assertEqual(replay, (saved / "delivery-replay.json").read_bytes())
+        xml = (saved / "delivery-replay.junit.xml").read_bytes()
+        self.assertEqual((saved / "delivery-rerun.xml").read_bytes(), xml)
+        cases = ElementTree.fromstring(xml).findall(".//testcase")
+        self.assertEqual(len(cases), 2)
+        self.assertTrue(all(case.find("failure") is not None for case in cases))
 
     def test_bad_invocations_preserve_destination(self):
         old = self.work / "previous run"

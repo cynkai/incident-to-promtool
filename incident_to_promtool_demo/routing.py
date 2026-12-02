@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 from alertmanager_routing import ROUTING_GATE_COUNTS
@@ -16,6 +17,7 @@ INPUTS = {
     "warning.webhook.json": "payment-warning.webhook.json",
     "alerts.api.json": "payment-routing-alerts.api.json",
     "grafana.webhook.json": "payment-grafana.webhook.json",
+    "oncall-delivery.webhook.json": "payment-oncall-delivery.webhook.json",
     "baseline.yml": "payment-routing-audit.yml",
     "stop.yml": "payment-routing-stop.yml",
     "retire-audit.yml": "payment-routing.yml",
@@ -117,6 +119,31 @@ def replay_webhook_settings(workspace, amtool):
     return outputs
 
 
+def replay_delivery_webhook(workspace, amtool):
+    fixture = "delivery-capture.json"
+    prepare = ["prepare-routing-capture", "oncall-delivery.webhook.json",
+               "--keep-label", "alertname", "--keep-label", "severity", "--amtool", amtool]
+    prepared = run_demo_cli(workspace, [*prepare, "--verify-webhook-receiver", "baseline.yml",
+                                        "--verify-config", "stop.yml", "--output", fixture], stdout=None)
+    if prepared.returncode:
+        raise ValueError("could not prepare the two alerts sent to the payment on-call receiver")
+    rejected = "unverified-capture.json"
+    wrong = run_demo_cli(workspace, [*prepare, "--verify-webhook-receiver", "stop.yml", "--output", rejected],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if wrong.returncode != 1 or wrong.stdout or (workspace / rejected).exists():
+        raise ValueError("expected the audit-only configuration to fail the webhook receiver check. "
+                         + wrong.stderr.decode(errors="replace").strip())
+    report, files = replay_change(workspace, amtool, "delivery-replay", "baseline.yml", "stop.yml",
+                                  ["--fail-on", "protected-removal", "--protect-receiver", ONCALL], 1,
+                                  captures=(fixture,))
+    alerts = report["webhooks"][0]["alerts"]
+    if (len(alerts) != 2 or report["summary"]["protected_losses"] != 2
+            or any(alert["before_receivers"] != [AUDIT, ONCALL] or alert["after_receivers"] != [AUDIT]
+                   or alert["removed_protected_receivers"] != [ONCALL] for alert in alerts)):
+        raise ValueError("the prepared delivery did not reproduce the on-call receiver loss for both alerts")
+    return fixture, *files
+
+
 def run_routing_demo(workspace, amtool, destination):
     executable = shutil.which(amtool)
     if not executable:
@@ -201,6 +228,14 @@ def run_routing_demo(workspace, amtool, destination):
     files, evidence = replay_grafana_webhook(workspace, amtool)
     outputs.extend(files)
     lines.extend(["", "### Reduce a Grafana webhook to routing labels", "", evidence])
+    outputs.extend(replay_delivery_webhook(workspace, amtool))
+    lines.extend(["", "### Check the receiver recorded in a delivered webhook", "",
+                  f"`oncall-delivery.webhook.json` records two alerts sent to `{ONCALL}`. "
+                  f"`baseline.yml` matches both alerts to `{AUDIT}` and `{ONCALL}`, "
+                  f"so it passes the recorded receiver check. Trying `stop.yml` as the historical baseline fails "
+                  f"because both alerts match only `{AUDIT}`. No fixture is written for that attempt.", "",
+                  f"`delivery-capture.json` keeps both alerts. When `stop.yml` is the proposed change, "
+                  f"both lose `{ONCALL}`. See `delivery-replay.json` for each alert’s receiver sets."])
     markdown = ("\n".join(lines) + "\n").encode("utf-8")
     if destination is not None:
         (workspace / "review.md").write_bytes(markdown)

@@ -59,7 +59,7 @@ def read_routing_json(path, contents, kind):
         raise ValueError(f"could not read {kind} {path}: {exc}") from exc
 
 
-def webhook_labels(path, contents=None):
+def read_webhook(path, contents=None):
     payload = read_routing_json(path, contents, "Alertmanager webhook")
     if isinstance(payload, list):
         raise ValueError(f"{path}: expected an Alertmanager webhook object, received a JSON array. "
@@ -73,7 +73,12 @@ def webhook_labels(path, contents=None):
     truncated = payload.get("truncatedAlerts", 0)
     if type(truncated) is not int or truncated != 0:
         raise ValueError(f"{path}: truncatedAlerts must be zero to check every alert")
-    return alert_labels(path, payload.get("alerts"))
+    return alert_labels(path, payload.get("alerts")), payload.get("receiver")
+
+
+def webhook_labels(path, contents=None):
+    labels, _ = read_webhook(path, contents)
+    return labels
 
 
 def alert_labels(path, alerts):

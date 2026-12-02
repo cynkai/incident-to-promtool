@@ -92,14 +92,45 @@ jobs:
           webhook-ref: HEAD~2
           fail-on: removal
           amtool: ${{ runner.temp }}/amtool
+      - name: Check a grouped webhook against the deployed routing commit
+        if: matrix.version == '3.11.0'
+        run: |
+          prepare=("$RUNNER_TEMP/test-venv/bin/python" incident_to_promtool.py prepare-routing-capture
+                   demo/payment-oncall-delivery.webhook.json --repo "$RUNNER_TEMP/routing-pr"
+                   --verify-config demo/payment-routing-stop.yml --minimize-labels --amtool "$RUNNER_TEMP/amtool")
+          "${prepare[@]}" --verify-webhook-receiver-at HEAD~2 alertmanager.yml \
+            --output "$RUNNER_TEMP/delivered-pages.json"
+          status=0
+          "${prepare[@]}" --verify-webhook-receiver-at HEAD~1 alertmanager.yml \
+            --output "$RUNNER_TEMP/wrong-deployment.json" || status=$?
+          test "$status" = 1
+          test ! -e "$RUNNER_TEMP/wrong-deployment.json"
+      - name: Surface both lost pages from the verified delivery
+        if: matrix.version == '3.11.0'
+        id: delivery-loss
+        continue-on-error: true
+        uses: ./compare-routing
+        with:
+          before: demo/payment-routing-audit.yml
+          after: demo/payment-routing-stop.yml
+          webhooks: ${{ runner.temp }}/delivered-pages.json
+          fail-on: protected-removal
+          protect-receivers: payments-oncall
+          amtool: ${{ runner.temp }}/amtool
       - name: Verify routing action results and source revisions
         if: matrix.version == '3.11.0'
         env:
           LOST: ${{ toJSON(steps.lost-oncall.outputs) }}
           LOST_OUTCOME: ${{ steps.lost-oncall.outcome }}
           KEPT: ${{ toJSON(steps.kept-oncall.outputs) }}
+          DELIVERY_OUTCOME: ${{ steps.delivery-loss.outcome }}
+          DELIVERED: ${{ steps.delivery-loss.outputs.alerts }}
+          LOST_PAGES: ${{ steps.delivery-loss.outputs.protected-losses }}
         run: |
           test "$LOST_OUTCOME" = failure
+          test "$DELIVERY_OUTCOME" = failure
+          test "$DELIVERED" = 2
+          test "$LOST_PAGES" = 2
           cd "$RUNNER_TEMP/routing-pr"
           python3 - <<'PY'
           import hashlib

@@ -29,3 +29,9 @@ Setting `send_resolved: false` keeps the firing notification on the same `paymen
 ### Reduce a Grafana webhook to routing labels
 
 `grafana-capture.json` retains `alertname`, `cluster`, `severity` from `grafana.webhook.json` and drops `pod`, `tenant`. The payment page matches `payments-oncall` once under `retire-audit.yml` and twice under `overlap.yml`. The warning still matches `payments-triage` once. See `grafana-replay.json` for both alerts.
+
+### Check the receiver recorded in a delivered webhook
+
+`oncall-delivery.webhook.json` records two alerts sent to `payments-oncall`. `baseline.yml` matches both alerts to `payments-audit` and `payments-oncall`, so it passes the recorded receiver check. Trying `stop.yml` as the historical baseline fails because both alerts match only `payments-audit`. No fixture is written for that attempt.
+
+`delivery-capture.json` keeps both alerts. When `stop.yml` is the proposed change, both lose `payments-oncall`. See `delivery-replay.json` for each alert’s receiver sets.

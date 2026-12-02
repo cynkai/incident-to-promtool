@@ -1,0 +1,31 @@
+{
+  "version": "4",
+  "groupKey": "{}:{alertname=\"PaymentErrorsHigh\"}",
+  "truncatedAlerts": 0,
+  "status": "firing",
+  "receiver": "payments-oncall",
+  "groupLabels": {"alertname": "PaymentErrorsHigh"},
+  "commonLabels": {"alertname": "PaymentErrorsHigh", "severity": "page"},
+  "commonAnnotations": {"summary": "Payment service is returning HTTP 500 responses"},
+  "externalURL": "https://alertmanager.example.invalid",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {"alertname": "PaymentErrorsHigh", "severity": "page", "instance": "checkout-1"},
+      "annotations": {"summary": "Payment service is returning HTTP 500 responses"},
+      "startsAt": "2025-01-01T00:07:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "https://prometheus.example.invalid/alerts",
+      "fingerprint": "b2a01c4e8615109b"
+    },
+    {
+      "status": "firing",
+      "labels": {"alertname": "PaymentErrorsHigh", "severity": "page", "instance": "checkout-2"},
+      "annotations": {"summary": "Payment service is returning HTTP 500 responses"},
+      "startsAt": "2025-01-01T00:08:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "https://prometheus.example.invalid/alerts",
+      "fingerprint": "8b1a0de524a95347"
+    }
+  ]
+}
