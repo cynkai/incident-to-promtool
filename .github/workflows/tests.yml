@@ -171,6 +171,14 @@ jobs:
             --verify-config demo/payment-routing-overlap.yml --verify-match-counts \
             --keep-label alertname --keep-label severity --keep-label cluster --amtool "$RUNNER_TEMP/amtool" \
             --output "$RUNNER_TEMP/api-routing-fixture.json" < demo/payment-routing-alerts.api.json
+      - name: Prepare the same routing fixture from a default Grafana notification
+        if: matrix.version == '3.11.0'
+        run: |
+          "$RUNNER_TEMP/test-venv/bin/python" incident_to_promtool.py prepare-routing-capture - \
+            --input-format grafana-webhook --minimize-labels --verify-config demo/payment-routing-webhook.yml \
+            --verify-config demo/payment-routing-overlap.yml --amtool "$RUNNER_TEMP/amtool" \
+            --output "$RUNNER_TEMP/grafana-routing-fixture.json" < demo/payment-grafana.webhook.json
+          cmp -- "$RUNNER_TEMP/api-routing-fixture.json" "$RUNNER_TEMP/grafana-routing-fixture.json"
       - name: Check the payment webhook and duplicate on-call routes together
         if: matrix.version == '3.11.0'
         id: combined-routing
@@ -179,7 +187,7 @@ jobs:
         with:
           before: demo/payment-routing-webhook.yml
           after: demo/payment-routing-overlap.yml
-          webhooks: ${{ runner.temp }}/api-routing-fixture.json
+          webhooks: ${{ runner.temp }}/grafana-routing-fixture.json
           fail-on: |
             integration-removal
             duplicate-match-increase

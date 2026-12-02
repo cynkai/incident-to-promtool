@@ -12,6 +12,17 @@ from alertmanager_routing import (
 from incident_to_promtool import json_document, write_new_json
 
 
+def grafana_webhook_labels(path, contents):
+    payload = read_routing_json(path, contents, "Grafana webhook")
+    if not isinstance(payload, dict) or payload.get("version") != "1":
+        raise ValueError(f"{path}: expected a default Grafana webhook object with version '1'")
+    # The default contact-point payload includes the count even when all alerts fit.
+    truncated = payload.get("truncatedAlerts")
+    if type(truncated) is not int or truncated != 0:
+        raise ValueError(f"{path}: Grafana truncatedAlerts must be the integer 0 to check every alert")
+    return alert_labels(path, payload.get("alerts"))
+
+
 def api_receiver_sets(path, alerts):
     recorded = []
     for index, alert in enumerate(alerts, 1):
@@ -27,53 +38,122 @@ def api_receiver_sets(path, alerts):
     return recorded
 
 
-def select_labels(alerts, keep_labels):
-    if not keep_labels:
+class ReceiverMismatch(ValueError):
+    """A completed routing check found a difference."""
+
+
+class CaptureRoutes:
+    """Native routing decisions for one immutable verification configuration."""
+
+    def __init__(self, path, original, recorded, amtool, match_counts):
+        self.path = path
+        self.contents = read_input(path)
+        self.declared = declared_receivers(self.contents, path, include_parser_detail=False)
+        self.amtool = amtool
+        self.match_counts = match_counts
+        self.baseline = {}
+        self.expected = self.evaluate(original, self.baseline)
+        if recorded is not None:
+            for index, (actual, names) in enumerate(zip(self.expected, recorded, strict=True), 1):
+                if sorted(actual) != names:
+                    raise ReceiverMismatch(f"{path}, alert {index}: API recorded receivers {literal(names)}, "
+                                           f"but the original labels matched {literal(sorted(actual))} in this configuration")
+
+    def evaluate(self, rows, known):
+        samples = {}
+        for index, labels in enumerate(rows, 1):
+            if labels not in known and labels not in samples:
+                samples[labels] = (dict(labels), f"alert {index}")
+        if samples:
+            evaluated = evaluate_routes(self.path, self.contents, self.declared, samples.values(), self.amtool,
+                                        include_tool_stderr=False, include_match_counts=self.match_counts)
+            known.update(zip(samples, evaluated, strict=True))
+        return [known[labels] for labels in rows]
+
+    def mismatch(self, trial, accepted):
+        # The last accepted projection has the same decisions as the original rows.
+        # Reuse both, without retaining every intermediate combination of label values.
+        known = self.baseline.copy()
+        known.update(zip(accepted, self.expected, strict=True))
+        results = self.evaluate(trial, known)
+        for index, (previous, current) in enumerate(zip(self.expected, results, strict=True), 1):
+            if previous != current:
+                measured = "receiver match counts" if self.match_counts else "receiver set"
+                return (f"{self.path}, alert {index}: {measured} changed from {literal(previous)} "
+                        f"to {literal(current)} after label selection")
+        return None
+
+
+def prepare_labels(alerts, keep_labels, configs, amtool, *, minimize, verify_match_counts):
+    if not configs and not keep_labels:
         return alerts
+    names = {name for labels in alerts for name in labels}
     keep = {utf8_string(name, "--keep-label") for name in keep_labels}
     if "" in keep:
         raise ValueError("--keep-label requires a nonempty label name")
-    missing = keep.difference(name for labels in alerts for name in labels)
+    missing = keep - names
     if missing:
         raise ValueError(f"--keep-label names absent from every alert: {literal(sorted(missing))}")
-    return [{name: value for name, value in labels.items() if name in keep} for labels in alerts]
+    if minimize:
+        keep.add("alertname")
+    elif not keep:
+        keep = names
+
+    if not configs:
+        return [{name: value for name, value in labels.items() if name in keep} for labels in alerts]
+    original = [tuple(labels.items()) for labels in alerts]
+    pinned = [tuple(item for item in row if item[0] in keep) for row in original]
+    if not minimize:
+        for path, recorded in configs.items():
+            config = CaptureRoutes(path, original, recorded, amtool, verify_match_counts)
+            if difference := config.mismatch(pinned, original):
+                raise ReceiverMismatch(difference)
+        return [dict(row) for row in pinned]
+
+    routes = [CaptureRoutes(path, original, recorded, amtool, match_counts=True) for path, recorded in configs.items()]
+    minimized = minimize_labels(original, pinned, names - keep, routes)
+    return [dict(row) for row in minimized]
 
 
-def receiver_mismatch(original, prepared, configs, amtool, *, verify_match_counts=False):
-    # Evaluate each distinct label set once per config, including sets shared by both forms.
-    samples = {}
-    for index, pair in enumerate(zip(original, prepared, strict=True), 1):
-        for labels in pair:
-            samples.setdefault(tuple(labels.items()), (labels, f"alert {index}"))
-
-    for path, recorded in configs.items():
-        config = read_input(path)
-        declared = declared_receivers(config, path, include_parser_detail=False)
-        evaluated = evaluate_routes(path, config, declared, samples.values(), amtool,
-                                    include_tool_stderr=False, include_match_counts=verify_match_counts)
-        receivers = dict(zip(samples, evaluated, strict=True))
-        for index, (before, after) in enumerate(zip(original, prepared, strict=True), 1):
-            previous = receivers[tuple(before.items())]
-            current = receivers[tuple(after.items())]
-            if recorded is not None and sorted(previous) != recorded[index - 1]:
-                return (f"{path}, alert {index}: API recorded receivers {literal(recorded[index - 1])}, "
-                        f"but the original labels matched {literal(sorted(previous))} in this configuration")
-            if previous != current:
-                measured = "receiver match counts" if verify_match_counts else "receiver set"
-                return (f"{path}, alert {index}: {measured} changed from {literal(previous)} "
-                        f"to {literal(current)} after label selection")
-    return None
+def minimize_labels(original, pinned, remaining, routes):
+    """Drop blocks of label names until another pass preserves no further deletion."""
+    if not any(config.mismatch(pinned, original) for config in routes):
+        return pinned
+    accepted = original
+    while len(remaining) > 1:
+        start = sorted(remaining)
+        groups = [start]
+        while groups:
+            group = groups.pop()
+            # Removing every remaining name would repeat the failed pins-only trial.
+            if len(group) < len(remaining):
+                dropped = set(group)
+                trial = [tuple(item for item in row if item[0] not in dropped) for row in accepted]
+                if not any(config.mismatch(trial, accepted) for config in routes):
+                    accepted = trial
+                    remaining.difference_update(dropped)
+                    continue
+            if len(group) > 1:
+                middle = len(group) // 2
+                groups.extend((group[middle:], group[:middle]))
+        # Removing a later label can make a formerly required label removable.
+        if len(remaining) == len(start):
+            break
+    return accepted
 
 
 def prepare_routing_capture_main(argv) -> int:
     parser = argparse.ArgumentParser(prog="incident-to-promtool prepare-routing-capture",
-                                     description="Prepare a routing fixture from an Alertmanager webhook or API alert list.")
+                                     description="Prepare a routing fixture from an Alertmanager webhook, API alert list or Grafana webhook.")
     parser.add_argument("source", metavar="INPUT", help="capture JSON file, or - to read standard input")
-    parser.add_argument("--input-format", choices=("webhook", "alertmanager-api"), default="webhook",
-                        help="input shape: a webhook (default) or the JSON array from Alertmanager GET /api/v2/alerts")
+    parser.add_argument("--input-format", choices=("webhook", "alertmanager-api", "grafana-webhook"), default="webhook",
+                        help="an Alertmanager webhook (default), Alertmanager GET /api/v2/alerts JSON array, "
+                             "or Grafana default version 1 webhook")
     parser.add_argument("--output", type=Path, metavar="FILE", help="write a new capture file (default: standard output)")
     parser.add_argument("--keep-label", action="append", default=[], metavar="NAME",
-                        help="keep this exact label name when present (repeatable; default: keep every label)")
+                        help="keep this name when present (repeatable). With --minimize-labels it is pinned alongside alertname")
+    parser.add_argument("--minimize-labels", action="store_true",
+                        help="drop label names while preserving per-receiver match counts in every verification config")
     parser.add_argument("--verify-config", type=Path, action="append", default=[], metavar="FILE",
                         help="check every alert keeps its receivers under this Alertmanager config (repeatable)")
     parser.add_argument("--verify-api-receivers", type=Path, action="append", default=[], metavar="FILE",
@@ -87,6 +167,8 @@ def prepare_routing_capture_main(argv) -> int:
         parser.error("--verify-api-receivers requires --input-format alertmanager-api")
     if args.verify_match_counts and not (args.verify_config or args.verify_api_receivers):
         parser.error("--verify-match-counts requires --verify-config or --verify-api-receivers")
+    if args.minimize_labels and not (args.verify_config or args.verify_api_receivers):
+        parser.error("--minimize-labels requires --verify-config or --verify-api-receivers")
     try:
         contents = sys.stdin.buffer.read() if args.source == "-" else None
         configs = {}
@@ -96,22 +178,22 @@ def prepare_routing_capture_main(argv) -> int:
             if args.verify_api_receivers:
                 recorded = api_receiver_sets(args.source, alerts)
                 configs = dict.fromkeys(args.verify_api_receivers, recorded)
+        elif args.input_format == "grafana-webhook":
+            original = grafana_webhook_labels(args.source, contents)
         else:
             original = webhook_labels(args.source, contents)
         for path in args.verify_config:
             configs.setdefault(path, None)
-        prepared = select_labels(original, args.keep_label)
-        if configs:
-            mismatch = receiver_mismatch(original, prepared, configs, args.amtool,
-                                         verify_match_counts=args.verify_match_counts)
-            if mismatch:
-                print(f"error: {mismatch}", file=sys.stderr)
-                return 1
+        prepared = prepare_labels(original, args.keep_label, configs, args.amtool,
+                                  minimize=args.minimize_labels, verify_match_counts=args.verify_match_counts)
         capture = {"version": "4", "alerts": [{"labels": labels} for labels in prepared]}
         if args.output is None:
             write_routing_stdout(json_document(capture))
         else:
             write_new_json(args.output, capture)
+    except ReceiverMismatch as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     except FileExistsError:
         print(f"error: output file already exists: {args.output}", file=sys.stderr)
         return 2

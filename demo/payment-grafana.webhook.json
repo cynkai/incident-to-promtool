@@ -1,0 +1,57 @@
+{
+  "receiver": "routing-capture",
+  "status": "firing",
+  "orgId": 1,
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "PaymentErrorsHigh",
+        "severity": "page",
+        "cluster": "demo-cluster",
+        "pod": "checkout-api-1",
+        "tenant": "example-shop"
+      },
+      "annotations": {"summary": "Checkout requests are failing for example-shop"},
+      "startsAt": "2025-01-01T00:07:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "https://grafana.example.invalid/alerting/grafana/payment-errors/view",
+      "fingerprint": "2726c090b95c553a",
+      "silenceURL": "https://grafana.example.invalid/alerting/silence/new?alertmanager=grafana",
+      "dashboardURL": "https://grafana.example.invalid/d/payments",
+      "panelURL": "https://grafana.example.invalid/d/payments?viewPanel=4",
+      "values": {"B": 12},
+      "valueString": "B=12"
+    },
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "PaymentErrorsHigh",
+        "severity": "warning",
+        "cluster": "demo-cluster",
+        "pod": "checkout-api-2",
+        "tenant": "example-books"
+      },
+      "annotations": {"summary": "Checkout errors exceed the warning threshold for example-books"},
+      "startsAt": "2025-01-01T00:05:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "https://grafana.example.invalid/alerting/grafana/payment-warning/view",
+      "fingerprint": "0fe40c113d985640",
+      "silenceURL": "https://grafana.example.invalid/alerting/silence/new?alertmanager=grafana",
+      "dashboardURL": "https://grafana.example.invalid/d/payments",
+      "panelURL": "https://grafana.example.invalid/d/payments?viewPanel=4",
+      "values": {"B": 3},
+      "valueString": "B=3"
+    }
+  ],
+  "groupLabels": {"cluster": "demo-cluster"},
+  "commonLabels": {"alertname": "PaymentErrorsHigh", "cluster": "demo-cluster"},
+  "commonAnnotations": {},
+  "externalURL": "https://grafana.example.invalid/",
+  "version": "1",
+  "groupKey": "{}:{cluster=\"demo-cluster\"}",
+  "truncatedAlerts": 0,
+  "title": "[FIRING:2] demo-cluster (PaymentErrorsHigh)",
+  "state": "alerting",
+  "message": "Two checkout instances reported errors."
+}

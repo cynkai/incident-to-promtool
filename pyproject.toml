@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "incident-to-promtool"
-version = "0.12.0"
+version = "0.13.0"
 description = "Replay past incidents to test Prometheus alert rules and Alertmanager routes offline."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-keywords = ["prometheus", "alertmanager", "promtool", "github-actions", "regression-testing", "observability", "kubernetes", "junit"]
+keywords = ["prometheus", "alertmanager", "grafana", "promtool", "github-actions", "regression-testing", "observability", "kubernetes", "junit"]
 
 [project.optional-dependencies]
 kubernetes = ["PyYAML>=6,<7"]
@@ -40,7 +40,7 @@ include-package-data = false
 [tool.setuptools.package-data]
 "incident_to_promtool_demo.samples" = [
     "demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml",
-    "alertmanager.webhook.json", "payment-warning.webhook.json", "payment-routing-alerts.api.json",
+    "alertmanager.webhook.json", "payment-warning.webhook.json", "payment-routing-alerts.api.json", "payment-grafana.webhook.json",
     "payment-routing-audit.yml", "payment-routing-stop.yml", "payment-routing.yml", "payment-routing-webhook.yml",
     "payment-routing-overlap.yml", "payment-routing-webhook-replaced.yml", "payment-routing-webhook-firing-only.yml",
 ]

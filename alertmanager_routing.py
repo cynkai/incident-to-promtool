@@ -64,6 +64,10 @@ def webhook_labels(path, contents=None):
     if isinstance(payload, list):
         raise ValueError(f"{path}: expected an Alertmanager webhook object, received a JSON array. "
                          "For an Alertmanager API export, use prepare-routing-capture with --input-format alertmanager-api.")
+    if (isinstance(payload, dict) and payload.get("version") == "1"
+            and isinstance(payload.get("alerts"), list) and "truncatedAlerts" in payload):
+        raise ValueError(f"{path}: to replay a Grafana v1 webhook, run "
+                         "incident-to-promtool prepare-routing-capture INPUT.json --input-format grafana-webhook")
     if not isinstance(payload, dict) or payload.get("version", "4") != "4":
         raise ValueError(f"{path}: expected an Alertmanager webhook object (version '4' when supplied)")
     truncated = payload.get("truncatedAlerts", 0)

@@ -25,3 +25,7 @@ Setting `send_resolved: false` keeps the firing notification on the same `paymen
 ### Start with an Alertmanager API snapshot
 
 `retire-audit.yml` matched the recorded receivers for both alerts in `alerts.api.json`. The prepared fixture, `api-capture.json`, keeps only `alertname` and `severity`. Replaying it against `stop.yml` sends the page only to `payments-audit` and the warning to `payments-triage`.
+
+### Reduce a Grafana webhook to routing labels
+
+`grafana-capture.json` retains `alertname`, `cluster`, `severity` from `grafana.webhook.json` and drops `pod`, `tenant`. The payment page matches `payments-oncall` once under `retire-audit.yml` and twice under `overlap.yml`. The warning still matches `payments-triage` once. See `grafana-replay.json` for both alerts.

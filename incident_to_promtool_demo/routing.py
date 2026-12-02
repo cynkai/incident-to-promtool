@@ -15,6 +15,7 @@ INPUTS = {
     "page.webhook.json": "alertmanager.webhook.json",
     "warning.webhook.json": "payment-warning.webhook.json",
     "alerts.api.json": "payment-routing-alerts.api.json",
+    "grafana.webhook.json": "payment-grafana.webhook.json",
     "baseline.yml": "payment-routing-audit.yml",
     "stop.yml": "payment-routing-stop.yml",
     "retire-audit.yml": "payment-routing.yml",
@@ -64,6 +65,35 @@ def replay_api_snapshot(workspace, amtool):
             or report["summary"]["protected_losses"] != 1):
         raise ValueError("the prepared API snapshot did not reproduce the lost on-call page")
     return (fixture, *files)
+
+
+def replay_grafana_webhook(workspace, amtool):
+    webhook, fixture = "grafana.webhook.json", "grafana-capture.json"
+    prepared = run_demo_cli(workspace, [
+        "prepare-routing-capture", webhook, "--input-format", "grafana-webhook", "--minimize-labels",
+        "--verify-config", "retire-audit.yml", "--verify-config", "overlap.yml",
+        "--amtool", amtool, "--output", fixture,
+    ], stdout=None)
+    if prepared.returncode:
+        raise ValueError("could not prepare the Grafana webhook for routing replay")
+    original = json.loads((workspace / webhook).read_bytes())["alerts"]
+    capture = json.loads((workspace / fixture).read_bytes())["alerts"]
+    original_keys = {name for alert in original for name in alert["labels"]}
+    kept_keys = {name for alert in capture for name in alert["labels"]}
+    dropped = original_keys - kept_keys
+    report, files = replay_change(workspace, amtool, "grafana-replay", "retire-audit.yml", "overlap.yml",
+                                  ["--fail-on", "duplicate-match-increase"], 1, captures=(fixture,))
+    page, warning = report["webhooks"][0]["alerts"]
+    if (page["duplicate_match_increases"] != [{"receiver": ONCALL, "before": 1, "after": 2}]
+            or not warning["passed"] or warning["before_match_counts"] != {TRIAGE: 1}
+            or warning["after_match_counts"] != {TRIAGE: 1}):
+        raise ValueError("the prepared Grafana webhook did not reproduce the duplicate on-call route")
+    kept_names = ", ".join(f"`{key}`" for key in sorted(kept_keys))
+    dropped_names = ", ".join(f"`{key}`" for key in sorted(dropped))
+    evidence = (f"`{fixture}` retains {kept_names} from `{webhook}` and drops {dropped_names}. "
+                f"The payment page matches `{ONCALL}` once under `retire-audit.yml` and twice under `overlap.yml`. "
+                f"The warning still matches `{TRIAGE}` once. See `grafana-replay.json` for both alerts.")
+    return (fixture, *files), evidence
 
 
 def replay_webhook_settings(workspace, amtool):
@@ -168,6 +198,9 @@ def run_routing_demo(workspace, amtool, destination):
                   "`retire-audit.yml` matched the recorded receivers for both alerts in `alerts.api.json`. "
                   "The prepared fixture, `api-capture.json`, keeps only `alertname` and `severity`. "
                   f"Replaying it against `stop.yml` sends the page only to `{AUDIT}` and the warning to `{TRIAGE}`."])
+    files, evidence = replay_grafana_webhook(workspace, amtool)
+    outputs.extend(files)
+    lines.extend(["", "### Reduce a Grafana webhook to routing labels", "", evidence])
     markdown = ("\n".join(lines) + "\n").encode("utf-8")
     if destination is not None:
         (workspace / "review.md").write_bytes(markdown)

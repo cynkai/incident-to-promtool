@@ -7,7 +7,7 @@ Replay past incidents before merging changes to Prometheus alert rules or Alertm
 | What are you changing? | Read a sample report | Run the replay |
 | --- | --- | --- |
 | A Prometheus alert rule | [See which rule meets the seven-minute deadline](demo/payment-rule-review.md) | [Run the payment rule demo](#install-the-cli-from-github) |
-| An Alertmanager route | [See which change drops the on-call page](demo/payment-routing-review.md) | [Run the routing demo](#try-the-alertmanager-routing-demo) or [use your own alerts](#capture-alerts-from-a-running-alertmanager) |
+| An Alertmanager route | [See which change drops the on-call page](demo/payment-routing-review.md) | [Run the routing demo](#try-the-alertmanager-routing-demo) or import alerts from [Alertmanager](#capture-alerts-from-a-running-alertmanager) or [Grafana](#replay-a-grafana-webhook) |
 
 ## Quickstart
 
@@ -18,7 +18,7 @@ With Python 3.10+ and `promtool` 3.9+ on your `PATH`, run these commands from an
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'
+python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.13.0.zip'
 incident-to-promtool demo --output-dir payment-demo
 ```
 
@@ -65,7 +65,7 @@ Replay a payment page and a warning before changing who handles them. The exampl
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.13.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -99,7 +99,7 @@ Open `combined.json` or `combined.junit.xml` to see both failures on the payment
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.13.0.zip'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
   --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
   --output-dir queue-review --save-passing --include-evidence
@@ -194,7 +194,7 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 ```yaml
 - name: Verify reviewed payment rule
-  uses: cynkai/incident-to-promtool/check-current@v0.12.0
+  uses: cynkai/incident-to-promtool/check-current@v0.13.0
   with:
     archive: review/holdout-passing.zip
     rules: rules/payment-queue.yml
@@ -290,7 +290,7 @@ The query reads a snapshot of active alerts and excludes silenced, inhibited and
 
 `--verify-api-receivers` checks that your local configuration selects the distinct receiver names recorded for each alert. It also checks that your label selection preserves those matches. These names describe routing decisions. Delivery depends on the running notification pipeline. Add `--verify-match-counts` to preserve local route-match counts when dropping labels, or add `--verify-config proposed.yml` if a proposed route uses additional labels. Both configurations then check the selection on the original snapshot.
 
-To import labels alone, omit the verification options. API input must be a nonempty array of alerts with string-valued `labels` objects. Receiver verification also requires a nonempty `receivers` list with names on every alert. The fixture keeps the original alert order and repeated alerts. By default all label values are copied verbatim. Review them before committing. The command exits **0** on success, **1** for a receiver or projection mismatch, and **2** for an invalid input, including an empty query result. Without `--input-format`, the command expects a webhook.
+To import labels alone, omit the verification options. API input must be a nonempty array of alerts with string-valued `labels` objects. Receiver verification also requires a nonempty `receivers` list with names on every alert. The fixture keeps the original alert order and repeated alerts. By default all label values are copied verbatim. Review them before committing. The command exits **0** on success, **1** for a receiver or projection mismatch, and **2** for an invalid input, including an empty query result. Without `--input-format`, the command expects an Alertmanager webhook.
 
 Commit the prepared fixture under `incidents/` and the PR workflow can use it to check future changes offline. [Set up the multi-gate GitHub Action](#run-the-receiver-check-on-pull-requests)
 
@@ -304,6 +304,26 @@ cmp replayed-api.json api-capture.json
 incident-to-promtool compare-routing replayed-api.json --before retire-audit.yml --after stop.yml \
   --fail-on protected-removal --protect-receiver payments-oncall
 ```
+
+### Replay a Grafana webhook
+
+Save the JSON body sent by a Grafana Alerting Webhook contact point. Use `--input-format grafana-webhook` for the default payload with string `"version": "1"`, integer `"truncatedAlerts": 0` and a nonempty `alerts` array. If the contact point uses a custom payload template, check that it still emits these fields and each alert's string-valued `labels`. The output is an Alertmanager v4 fixture containing only the selected labels. [Grafana's default webhook payload](https://github.com/grafana/grafana/blob/c741e02ed61391d52e60b9f931581c029662b591/docs/sources/alerting/configure-notifications/manage-contact-points/integrations/webhook-notifier.md#default-json-payload)
+
+From the exported `routing-replay/` directory, prepare the sample notification and test the proposed route with the resulting fixture. For your own incident, substitute your saved webhook and the baseline and proposed Alertmanager configs. [Sample notification](demo/payment-grafana.webhook.json) · [Get the routing demo files](#try-the-alertmanager-routing-demo)
+
+```sh
+incident-to-promtool prepare-routing-capture grafana.webhook.json --input-format grafana-webhook \
+  --minimize-labels --verify-config retire-audit.yml --verify-config overlap.yml \
+  --output replayed-grafana.json
+incident-to-promtool compare-routing replayed-grafana.json \
+  --before retire-audit.yml --after overlap.yml --fail-on duplicate-match-increase
+```
+
+The resulting fixture matches the demo's `grafana-capture.json`. It drops `pod` and `tenant` and retains `alertname`, `severity` and `cluster`. The comparison exits **1**. The proposed config matches the payment page to `payments-oncall` twice, up from once. Dropping `cluster` would hide the second match. The warning still matches `payments-triage` once.
+
+`--minimize-labels` works with Grafana webhooks, Alertmanager webhooks and Alertmanager API snapshots. It uses `amtool` to preserve every alert's match count for each receiver in every supplied configuration. Supply at least one `--verify-config`, or use `--verify-api-receivers` with an Alertmanager API snapshot. The command keeps `alertname` wherever present. Repeat `--keep-label NAME` to pin additional names you need for later tests. Without minimization, `--keep-label` selects exactly the names you list.
+
+Minimization tests groups of label names in a deterministic order. A label needed by one alert is retained wherever it appears in the capture. Other selections can reproduce the same matches for these alerts and configurations. Review the retained values before committing the fixture and rerun from the original notification when a future route uses a discarded label.
 
 ### Prepare a webhook for routing tests
 
@@ -488,7 +508,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.12.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.13.0
         id: routes
         with:
           before: alertmanager.yml
@@ -514,7 +534,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.12.0`. Use `@v0.12` to follow patch releases in the 0.12 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.13.0`. Use `@v0.13` to follow patch releases in the 0.13 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -617,7 +637,7 @@ Use the same archive in CI after rendering the manifests.
 
 ```yaml
 - name: Check rendered payment alert
-  uses: cynkai/incident-to-promtool/check-current@v0.12.0
+  uses: cynkai/incident-to-promtool/check-current@v0.13.0
   with:
     archive: review/passing-rules.zip
     rules: rendered/payment.yaml
@@ -650,7 +670,7 @@ A Kubernetes `v1/List` or `PrometheusRuleList` with `items: []` supplies zero ru
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
-git clone --branch v0.12.0 https://github.com/cynkai/incident-to-promtool.git
+git clone --branch v0.13.0 https://github.com/cynkai/incident-to-promtool.git
 cd incident-to-promtool
 bash scripts/demo.sh
 ```
@@ -671,7 +691,7 @@ Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a 
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'`.
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.13.0.zip'`.
 
 장애 구간의 시계열과 팀이 정한 알람 기대 동작으로 `promtool` 테스트 파일을 만듭니다. 같은 데이터에서 기존 룰과 수정 룰을 비교해 PR에 붙일 Markdown 리포트를 만들고, 테스트 파일을 커밋해 이후 변경에도 같은 검사를 실행할 수 있습니다.
 
@@ -815,7 +835,7 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.12.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.13.0.zip'
 incident-to-promtool demo --flapping --output-dir queue-sweep
 cd queue-sweep
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
@@ -1140,7 +1160,7 @@ jobs:
           persist-credentials: false
       - name: Compare alert rules
         id: compare
-        uses: cynkai/incident-to-promtool@v0.12.0
+        uses: cynkai/incident-to-promtool@v0.13.0
         with:
           fixtures: |
             tests/fixtures/payment.test.yml
@@ -1308,7 +1328,7 @@ python3 incident_to_promtool.py compare \
 ```yaml
 - name: Compare alert rules and timing policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.12.0
+  uses: cynkai/incident-to-promtool@v0.13.0
   with:
     fixtures: |
       tests/fixtures/payment-timeout.test.yml
@@ -1336,7 +1356,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - id: verify
-        uses: cynkai/incident-to-promtool/verify-bundle@v0.12.0
+        uses: cynkai/incident-to-promtool/verify-bundle@v0.13.0
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
@@ -1370,7 +1390,7 @@ jobs:
 ```yaml
 - name: Compare alert rules from bundles
   id: compare
-  uses: cynkai/incident-to-promtool@v0.12.0
+  uses: cynkai/incident-to-promtool@v0.13.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -1777,7 +1797,7 @@ GitHub Actions는 `before-ref`에서 ZIP과 정책을 읽습니다. 아래 예�
 ```yaml
 - name: Compare alert rules and bundle coverage policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.12.0
+  uses: cynkai/incident-to-promtool@v0.13.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -1851,6 +1871,8 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 저장한 웹훅이 없어도 `amtool alert query -o json`으로 현재 경보를 가져와 재생할 수 있습니다. `--verify-api-receivers`를 지정하면 현재 설정이 고른 수신자와 API가 경보별로 기록한 수신자가 일치하는지도 확인합니다. [운영 경보를 PR 검사에 연결하기](#capture-alerts-from-a-running-alertmanager)
 
 운영 웹훅을 저장소에 추가할 때는 `prepare-routing-capture`로 경보별 라벨만 담은 JSON을 만들 수 있습니다. 기본값은 모든 라벨 값을 그대로 보존하므로 커밋할 값을 먼저 확인하세요. 결제 예제는 `--keep-label`로 `alertname`과 `severity`만 남기고, `--verify-config`로 지정한 두 설정에서 각 경보가 원본과 같은 수신자에게 연결되는지 검사합니다. [운영 웹훅을 라우팅 테스트로 만드는 예제](#prepare-a-webhook-for-routing-tests)
+
+Grafana Alerting의 기본 웹훅은 `--input-format grafana-webhook`으로 읽습니다. `version`이 문자열 `"1"`이고 `truncatedAlerts`가 정수 `0`인 전체 알림을 사용하세요. `--minimize-labels`와 함께 기준·후보 설정을 각각 `--verify-config`로 지정하면 모든 경보의 수신자별 경로 매칭 횟수를 보존합니다. 결제 예제는 `pod`와 `tenant`를 제거하고, 온콜 경로가 한 번에서 두 번으로 늘어나는 현상을 재현하는 데 필요한 `cluster`를 남깁니다. `alertname`은 원본에 있으면 보존하며, 나중에도 필요한 라벨은 `--keep-label`로 지정할 수 있습니다. 커밋 전에는 남은 라벨 값도 확인하세요. [Grafana 웹훅으로 라우팅 변경 검사하기](#replay-a-grafana-webhook)
 
 라우팅 설정을 바꾸는 PR에서는 `compare-routing` Action의 `webhook-dir`에 장애 웹훅을 모아 둔 폴더를 지정하세요. `webhook-ref`를 PR의 기준 커밋으로 고정하면 PR에서 삭제하거나 수정한 웹훅도 원래 내용으로 재생합니다. `include-webhook-ref`에 PR의 최신 커밋을 추가하면 이번에 새로 넣거나 고친 캡처까지 두 라우팅 설정으로 검사합니다. `fail-on: protected-removal`과 `protect-receivers`로 결제 당직 수신자를 지정하면 감사용 수신자를 정리하는 변경은 통과하고, 기존 결제 호출에서 당직 수신자가 빠지면 실패합니다. 기준 캡처에서 당직 수신자를 한 번도 거치지 않았다면 도구가 해당 이름을 알려줍니다. GitLab이나 Jenkins에서는 `--junit-report`로 각 경보를 테스트 케이스로 확인할 수 있습니다. [JUnit 적용 예제](#publish-routing-results-as-junit) · [결제 예제](#protect-an-on-call-receiver) · [PR에 적용할 워크플로](#run-the-receiver-check-on-pull-requests)
 

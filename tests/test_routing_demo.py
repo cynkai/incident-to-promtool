@@ -61,6 +61,7 @@ class RoutingDemoTests(unittest.TestCase):
             "combined.json", "combined.junit.xml", "alerts.api.json", "api-capture.json", "api-replay.json",
             "api-replay.junit.xml", "replaced-webhook.yml", "webhook-replaced.json", "webhook-replaced.junit.xml",
             "firing-only.yml", "resolved-webhook-lost.json", "resolved-webhook-lost.junit.xml",
+            "grafana.webhook.json", "grafana-capture.json", "grafana-replay.json", "grafana-replay.junit.xml",
         })
         self.assertEqual((saved / "review.md").read_bytes(), markdown)
 
@@ -149,6 +150,21 @@ class RoutingDemoTests(unittest.TestCase):
         self.assertEqual(page["removed_protected_receivers"], ["payments-oncall"])
         self.assertTrue(warning["passed"])
         self.assertIn(b"alerts.api.json", markdown)
+
+        prepared = self.cli("prepare-routing-capture", "grafana.webhook.json", "--input-format", "grafana-webhook",
+                            "--minimize-labels", "--verify-config", "retire-audit.yml", "--verify-config", "overlap.yml",
+                            cwd=saved, amtool=str(Path(AMTOOL).resolve()))
+        self.assertEqual(prepared, (saved / "grafana-capture.json").read_bytes())
+        self.assertEqual(json.loads(prepared), {"version": "4", "alerts": [
+            {"labels": {"alertname": "PaymentErrorsHigh", "cluster": "demo-cluster", "severity": severity}}
+            for severity in ("page", "warning")
+        ]})
+        replay = self.cli("compare-routing", "grafana-capture.json", "--before", "retire-audit.yml",
+                          "--after", "overlap.yml", "--fail-on", "duplicate-match-increase", "--format", "json",
+                          "--junit-report", "grafana-rerun.xml", cwd=saved, amtool=str(Path(AMTOOL).resolve()), status=1)
+        self.assertEqual(replay, (saved / "grafana-replay.json").read_bytes())
+        self.assertEqual((saved / "grafana-rerun.xml").read_bytes(), (saved / "grafana-replay.junit.xml").read_bytes())
+        self.assertEqual(json.loads(replay)["summary"]["duplicate_match_increases"], 1)
 
     def test_bad_invocations_preserve_destination(self):
         old = self.work / "previous run"
