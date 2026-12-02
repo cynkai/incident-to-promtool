@@ -66,7 +66,7 @@ class PlanCaptureTests(unittest.TestCase):
                     expr: {json.dumps(expression)}
         """)
 
-    def plan(self, files, alertnames, responses):
+    def plan(self, files, alertnames, responses, *options):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -97,7 +97,8 @@ class PlanCaptureTests(unittest.TestCase):
             try:
                 host, port = server.server_address
                 env = {**os.environ, "NO_PROXY": host, "no_proxy": host, "PROMETHEUS_BEARER_TOKEN": "local-plan-token"}
-                command = [sys.executable, CLI, "plan-capture", *files, "--prometheus-url", f"http://{host}:{port}/prom"]
+                command = [sys.executable, CLI, "plan-capture", *files, "--prometheus-url", f"http://{host}:{port}/prom",
+                           *options]
                 for name in alertnames:
                     command.extend(("--alertname", name))
                 result = subprocess.run(
@@ -203,6 +204,52 @@ class PlanCaptureTests(unittest.TestCase):
         result, requests = self.plan([path], ["Check", "Missing"], {"up": selector("up")})
 
         self.assert_plan_failed(result, r"(?i)missing")
+        self.assertEqual(requests, [])
+
+    def test_optional_group_dependencies_trace_each_producer_by_file_and_group(self):
+        primary = self.write_rules("a.yml", """
+            groups:
+              - name: shared
+                rules:
+                  - {record: mid, expr: raw}
+                  - {record: result, expr: mid}
+              - name: paging
+                rules:
+                  - {alert: Page, expr: 'result + result offset 1m'}
+                  - {alert: Unselected, expr: ignored}
+        """).name
+        secondary = self.write_rules("b.yml", """
+            groups:
+              - name: shared
+                rules: [{record: result, expr: mid}]
+        """).name
+        responses = {"result + result offset 1m": binary("+", selector("result"), selector("result", offset=60_000)),
+                     "mid": selector("mid"), "raw": selector("raw")}
+        baseline, _ = self.plan([primary, secondary], ["Page"], responses)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        for files in ([primary, secondary], [secondary, primary]):
+            result, requests = self.plan(files, ["Page"], responses, "--show-group-dependencies")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertCountEqual((form["query"][0] for _, _, form, _ in requests), responses)
+            report = json.loads(result.stdout)
+            self.assertEqual(report.pop("group_dependencies"), [
+                {"metric": "mid", "producer": {"file": "a.yml", "group": "shared"},
+                 "consumer": {"file": "b.yml", "group": "shared", "kind": "record", "name": "result"}},
+                {"metric": "result", "producer": {"file": "a.yml", "group": "shared"},
+                 "consumer": {"file": "a.yml", "group": "paging", "kind": "alert", "name": "Page"}},
+                {"metric": "result", "producer": {"file": "b.yml", "group": "shared"},
+                 "consumer": {"file": "a.yml", "group": "paging", "kind": "alert", "name": "Page"}},
+            ])
+            self.assertEqual(json.dumps(report, ensure_ascii=False, indent=2) + "\n", baseline.stdout)
+
+    def test_group_names_are_only_required_when_showing_group_dependencies(self):
+        rule = self.write_rules("unnamed.yml", "groups: [{rules: [{alert: Page, expr: raw}]}]")
+        responses = {"raw": selector("raw")}
+        baseline, _ = self.plan([rule], ["Page"], responses)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        self.assertNotIn("group_dependencies", json.loads(baseline.stdout))
+        result, requests = self.plan([rule], ["Page"], responses, "--show-group-dependencies")
+        self.assert_plan_failed(result, r"unnamed.yml, group 1.*nonempty name")
         self.assertEqual(requests, [])
 
     def test_plans_quoted_utf8_names_in_recording_rules_and_raw_matrix_selectors(self):

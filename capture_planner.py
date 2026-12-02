@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 
 from prometheus_rules import (
-    can_use_metric_prefix, iter_native_rules, promql_label_name, promql_string_literal, utf8_text, valid_prometheus_name,
+    can_use_metric_prefix, iter_rule_definitions, promql_label_name, promql_string_literal, utf8_text, valid_prometheus_name,
 )
 
 
@@ -17,16 +17,23 @@ GENERATED_METRICS = {"ALERTS", "ALERTS_FOR_STATE"}
 class Rule:
     location: str
     expression: object
+    file: str
+    group: str | None
+    kind: str
+    name: str
 
 
-def _read_rules(sources):
+def _read_rules(sources, *, require_group_names):
     dependency_error = ("Capture planning requires PyYAML 6. Install the planner extra "
                         "with python3 -m pip install 'incident-to-promtool[planner]' "
                         "or install 'PyYAML>=6,<7' for a source checkout.")
     alerts, recordings = defaultdict(list), defaultdict(list)
-    for kind, name, location, expression in iter_native_rules(sources, dependency_error=dependency_error):
-        index = alerts if kind == "alert" else recordings
-        index[name].append(Rule(f"{location} ({kind} {name!r})", expression))
+    for source, contents in sources:
+        definitions = iter_rule_definitions([(source, contents)], dependency_error=dependency_error,
+                                            require_group_names=require_group_names)
+        for group, kind, name, location, rule in definitions:
+            index = alerts if kind == "alert" else recordings
+            index[name].append(Rule(f"{location} ({kind} {name!r})", rule.get("expr"), source, group, kind, name))
     return alerts, recordings
 
 
@@ -114,19 +121,20 @@ def _format_selector(metric, matchers, prefixed):
     return (metric if prefixed else "") + "{" + body + "}"
 
 
-def plan_capture(sources: list[tuple[str, bytes]], alertnames, parse_expression) -> dict:
+def plan_capture(sources: list[tuple[str, bytes]], alertnames, parse_expression, *, show_group_dependencies=False) -> dict:
     """Find raw selectors needed by the selected alerts and their recording rules."""
     alertnames = list(alertnames)
     if any(not isinstance(name, str) or not name.strip() for name in alertnames):
         raise ValueError("alert names must be nonempty strings")
     names = sorted(set(alertnames))
-    alerts, recordings = _read_rules(sources)
+    alerts, recordings = _read_rules(sources, require_group_names=show_group_dependencies)
     missing = [name for name in names if name not in alerts]
     if missing:
         raise ValueError(f"alert rules not found: {', '.join(missing)}")
 
     selectors = {}
     parsed = {}
+    group_edges = set()
 
     def dependencies(rules):
         recording_names = set()
@@ -142,6 +150,11 @@ def plan_capture(sources: list[tuple[str, bytes]], alertnames, parse_expression)
             for metric, matchers, prefixed in parsed[expression]:
                 if metric in recordings:
                     recording_names.add(metric)
+                    if show_group_dependencies:
+                        for producer in recordings[metric]:
+                            if (producer.file, producer.group) != (rule.file, rule.group):
+                                group_edges.add((metric, producer.file, producer.group, rule.file, rule.group,
+                                                 rule.kind, rule.name))
                 else:
                     key = (metric, matchers)
                     selectors[key] = selectors.get(key, False) or prefixed
@@ -160,9 +173,16 @@ def plan_capture(sources: list[tuple[str, bytes]], alertnames, parse_expression)
     except CycleError as exc:
         raise ValueError(f"recording rule dependency cycle: {' -> '.join(exc.args[1])}") from exc
 
-    return {
+    report = {
         "schema_version": 1,
         "alertnames": names,
         "recording_rules": sorted(graph),
         "selectors": sorted(_format_selector(metric, matchers, prefixed) for (metric, matchers), prefixed in selectors.items()),
     }
+    if show_group_dependencies:
+        report["group_dependencies"] = [
+            {"metric": metric, "producer": {"file": producer_file, "group": producer_group},
+             "consumer": {"file": consumer_file, "group": consumer_group, "kind": kind, "name": name}}
+            for metric, producer_file, producer_group, consumer_file, consumer_group, kind, name in sorted(group_edges)
+        ]
+    return report

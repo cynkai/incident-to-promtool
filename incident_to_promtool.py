@@ -2,8 +2,9 @@
 """Create and compare offline promtool rule tests from historical samples."""
 
 import argparse
+from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, DecimalException, InvalidOperation
 import hashlib
@@ -44,6 +45,7 @@ UNIT_MS = {"ms": 1, "s": 1_000, "m": 60_000, "h": 3_600_000, "d": 86_400_000,
 BARE_COVERAGE_METRIC = re.compile(r"(?:[^\W\d]|:)[\w.:]*")
 SELECTOR = re.compile(r'(?:[a-zA-Z_:][a-zA-Z0-9_:]*)?(?:\{(?:[^{}"\\]|"(?:[^"\\]|\\.)*")*\})?')
 FLOAT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
+NONFINITE_TOKENS = ("NaN", "+Inf", "-Inf")
 BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 ALERT_MISMATCH = re.compile(r"\A[ \t]*alertname: (.+), time: ([^,\n]+),[ \t]*\n[ \t]*exp:")
 MAX_VALUES = 2_000_000
@@ -489,9 +491,34 @@ def series_name(labels):
 class CapturedSeries:
     labels: dict[str, str]
     samples: dict[int, str]
+    nonfinite_counts: Counter = field(default_factory=Counter)
 
 
-def capture_samples(matrices, start, end, *, allow_empty=False):
+def allow_nonfinite_samples(config):
+    setting = config.get("allow_nonfinite_samples", False)
+    if type(setting) is not bool:
+        raise ValueError("allow_nonfinite_samples must be a JSON boolean")
+    return setting
+
+
+def nonfinite_summary(counts):
+    if not counts:
+        return {}
+    return {"nonfinite_samples": {token: counts[token] for token in NONFINITE_TOKENS}}
+
+
+def total_nonfinite_samples(samples):
+    counts = Counter()
+    for series in samples.values():
+        counts.update(series.nonfinite_counts)
+    return nonfinite_summary(counts)
+
+
+def format_nonfinite_counts(counts):
+    return ", ".join(f"{token} = {counts[token]}" for token in NONFINITE_TOKENS if counts[token])
+
+
+def capture_samples(matrices, start, end, *, allow_empty=False, allow_nonfinite=False):
     samples_by_series = {}
     for matrix in matrices:
         if matrix.get("status") != "success" or matrix.get("warnings"):
@@ -507,7 +534,8 @@ def capture_samples(matrices, start, end, *, allow_empty=False):
             name = series_name(labels)
             if series.get("histograms"):
                 raise ValueError("native histograms require a different fixture format")
-            samples = samples_by_series.setdefault(name, CapturedSeries(labels, {})).samples
+            captured = samples_by_series.setdefault(name, CapturedSeries(labels, {}))
+            samples = captured.samples
             values = series["values"]
             if not isinstance(values, (list, tuple)):
                 raise ValueError("matrix series values must be an array of samples")
@@ -521,18 +549,31 @@ def capture_samples(matrices, start, end, *, allow_empty=False):
                 offset = int(milliseconds) - start
                 if offset < 0 or offset > end - start:
                     continue
-                if not isinstance(value, str) or not FLOAT.fullmatch(value) or not math.isfinite(float(value)):
-                    raise ValueError("only finite float samples are supported")
+                special = value in NONFINITE_TOKENS
+                if special:
+                    if not allow_nonfinite:
+                        raise ValueError(f"found {value} in metric {labels['__name__']!r} at {timestamp}. "
+                                         "Set allow_nonfinite_samples to true in the incident config to replay it")
+                elif not isinstance(value, str) or not FLOAT.fullmatch(value) or not math.isfinite(float(value)):
+                    raise ValueError("expected a finite float sample or a Prometheus NaN, +Inf or -Inf string")
                 if offset in samples:
                     if float(samples[offset]).hex() != float(value).hex():
                         raise ValueError(f"conflicting values for {name} at the same timestamp")
                     continue
                 samples[offset] = value
+                if special:
+                    captured.nonfinite_counts[value] += 1
 
     active = {name: series for name, series in samples_by_series.items() if series.samples}
     if not active and not allow_empty:
         raise ValueError("no float samples found in the capture window")
     return active
+
+
+def load_capture_samples(args, config, end, begin_ms, end_ms, *, allow_empty):
+    allow_nonfinite = allow_nonfinite_samples(config)
+    matrices = capture_matrices(args, config, end, end_ms - begin_ms)
+    return capture_samples(matrices, begin_ms, end_ms, allow_empty=allow_empty, allow_nonfinite=allow_nonfinite)
 
 
 def infer_sample_interval(samples_by_series, evaluation):
@@ -717,6 +758,17 @@ def rule_template_context(config):
     return context
 
 
+def group_eval_order_field(config):
+    if "group_eval_order" not in config:
+        return {}
+    names = config["group_eval_order"]
+    if not isinstance(names, list) or any(not valid_prometheus_name(name) or not name.strip() for name in names):
+        raise ValueError("group_eval_order must be an array of nonblank UTF-8 group names")
+    if len(set(names)) != len(names):
+        raise ValueError("group_eval_order must contain unique group names")
+    return {"group_eval_order": names}
+
+
 def prepare_capture(args, config, rule_files):
     policy = parse_coverage_policy(args.max_gap, args.required_metrics)
     start, begin_ms = timestamp_ms(config["start"])
@@ -735,10 +787,10 @@ def prepare_capture(args, config, rule_files):
     if args.round_up and not automatic and window % step:
         raise ValueError("with --round-up, end must fall on the sample grid")
 
+    order = group_eval_order_field(config)
     context = rule_template_context(config)
     tests = rule_test_cases(config["expectations"], window, evaluation, args.config.parent)
-    matrices = capture_matrices(args, config, end, window)
-    samples = capture_samples(matrices, begin_ms, end_ms, allow_empty=policy is not None)
+    samples = load_capture_samples(args, config, end, begin_ms, end_ms, allow_empty=policy is not None)
     coverage = check_capture_coverage(samples, start, end, policy)
     if automatic:
         capture, step = encode_automatic_samples(samples, evaluation, window, max_shift)
@@ -751,6 +803,7 @@ def prepare_capture(args, config, rule_files):
     fixture = {
         "rule_files": rule_files,
         "evaluation_interval": as_duration(evaluation),
+        **order,
         "tests": [{
             "start_timestamp": start.isoformat(),
             "interval": as_duration(step),
@@ -769,6 +822,7 @@ def prepare_capture(args, config, rule_files):
         "max_shift_limit_ms": shift_limit,
         "series_count": len(capture.series),
         "sample_count": capture.sample_count,
+        **total_nonfinite_samples(samples),
         "shifted_sample_count": capture.shifted_sample_count,
         "checkpoint_count": len(tests),
         "expanded_slots": capture.expanded_slots,
@@ -802,14 +856,16 @@ def generate(args):
     return write_capture_fixture(args.output, prepared)
 
 
-def offline_incident_config(prepared, sample_interval):
+def offline_incident_config(prepared, config):
     fixture = prepared.fixture
     return {
         "start": prepared.start.isoformat(),
         "end": prepared.end.isoformat(),
-        "sample_interval": sample_interval,
+        "sample_interval": config["sample_interval"],
+        **({"allow_nonfinite_samples": config["allow_nonfinite_samples"]} if "allow_nonfinite_samples" in config else {}),
         "evaluation_interval": fixture["evaluation_interval"],
         "rule_files": fixture["rule_files"],
+        **group_eval_order_field(fixture),
         **rule_template_context(fixture["tests"][0]),
         "expectations": [
             {
@@ -851,7 +907,7 @@ def write_bundle(args):
         summary["generation_options"] = generation_options
         summary["bundle_manifest_version"] = BUNDLE_MANIFEST_VERSION
         write_new_json(directory / BUNDLE_CAPTURE_SUMMARY, summary)
-        write_new_json(directory / BUNDLE_CONFIG, offline_incident_config(prepared, config["sample_interval"]))
+        write_new_json(directory / BUNDLE_CONFIG, offline_incident_config(prepared, config))
         write_matrix_snapshot(directory / BUNDLE_MATRIX, prepared.samples, prepared.begin_ms)
         coverage = prepared.coverage
         if coverage is None:
@@ -1336,7 +1392,7 @@ def read_bundle_coverage(archive, path, manifest, policy):
     matrix = read_json_member(BUNDLE_MATRIX)
     try:
         (start, begin_ms), (end, end_ms) = capture_window(config)
-        samples = capture_samples((matrix,), begin_ms, end_ms, allow_empty=True)
+        samples = capture_samples((matrix,), begin_ms, end_ms, allow_empty=True, allow_nonfinite=allow_nonfinite_samples(config))
     except (ValueError, TypeError, KeyError, AttributeError, DecimalException, OverflowError) as exc:
         raise ValueError(f"{path}: invalid raw capture for sample coverage: {exc}") from exc
     return build_coverage_report(samples, start, end, policy)
@@ -1545,6 +1601,7 @@ def build_coverage_report(samples, start, end, policy):
         detail = {
             "series": name,
             "sample_count": len(offsets),
+            **nonfinite_summary(series.nonfinite_counts),
             "first_sample": timestamp_at(first),
             "last_sample": timestamp_at(last),
             "leading_gap_ms": first,
@@ -1563,6 +1620,7 @@ def build_coverage_report(samples, start, end, policy):
         "end": end.isoformat(),
         "series_count": len(details),
         "sample_count": sum(row["sample_count"] for row in details),
+        **total_nonfinite_samples(samples),
         "series": details,
         "gate": gate,
     }
@@ -1624,6 +1682,8 @@ def print_coverage_report(report):
     print("## Prometheus sample coverage\n")
     print(f"Capture window `{report['start']}` to `{report['end']}`.\n")
     print(f"{report['series_count']} observed series, {report['sample_count']} samples.\n")
+    if counts := report.get("nonfinite_samples"):
+        print(f"Observed non-finite samples ({format_nonfinite_counts(counts)}).\n")
     gate = report["gate"]
     if gate is not None:
         result = "Passed" if gate["passed"] else "Failed"
@@ -3454,6 +3514,8 @@ def plan_capture_main(argv):
     )
     parser.add_argument("rules", metavar="rule-file", nargs="+", type=Path, help="native Prometheus rule files")
     parser.add_argument("--alertname", required=True, action="append", help="alert rule name (repeatable)")
+    parser.add_argument("--show-group-dependencies", action="store_true",
+                        help="list possible recording-rule reads across groups and their source files")
     parser.add_argument("--prometheus-url", required=True, help="Prometheus server providing /api/v1/parse_query")
     add_prometheus_connection_options(parser)
     args = parse_capture_args(parser, argv)
@@ -3464,7 +3526,8 @@ def plan_capture_main(argv):
     try:
         request_json = prometheus_client(args)
         sources = read_rule_sources(args.rules)
-        report = plan_capture(sources, args.alertname, lambda expression: fetch_promql_ast(request_json, expression))
+        report = plan_capture(sources, args.alertname, lambda expression: fetch_promql_ast(request_json, expression),
+                              show_group_dependencies=args.show_group_dependencies)
     except (ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
         parser.exit(2, f"error: {exc}\n")
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -3483,8 +3546,7 @@ def snapshot_main(argv):
         policy = parse_coverage_policy(args.max_gap, args.required_metrics)
         config = read_json(args.config)
         (start, begin_ms), (end, end_ms) = capture_window(config)
-        matrices = capture_matrices(args, config, end, end_ms - begin_ms)
-        samples = capture_samples(matrices, begin_ms, end_ms, allow_empty=policy is not None)
+        samples = load_capture_samples(args, config, end, begin_ms, end_ms, allow_empty=policy is not None)
         check_capture_coverage(samples, start, end, policy)
         write_matrix_snapshot(args.output, samples, begin_ms)
     except FileExistsError:
@@ -3508,8 +3570,7 @@ def inspect_main(argv):
         policy = parse_coverage_policy(args.max_gap, args.required_metrics)
         config = read_json(args.config)
         (start, begin_ms), (end, end_ms) = capture_window(config)
-        matrices = capture_matrices(args, config, end, end_ms - begin_ms)
-        samples = capture_samples(matrices, begin_ms, end_ms, allow_empty=True)
+        samples = load_capture_samples(args, config, end, begin_ms, end_ms, allow_empty=True)
         report = build_coverage_report(samples, start, end, policy)
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation, OSError, OverflowError) as exc:
         parser.exit(2, f"error: {exc}\n")
@@ -3660,6 +3721,8 @@ def main():
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return
     print(f"Wrote {summary['fixture_path']} ({summary['series_count']} series, {summary['checkpoint_count']} checkpoints).")
+    if counts := summary.get("nonfinite_samples"):
+        print(f"Included non-finite samples ({format_nonfinite_counts(counts)}).")
     if summary["sampling_mode"].startswith("auto_"):
         print(f"Automatically selected a {as_duration(summary['sample_interval_ms'])} sample interval.")
     shift = summary["max_shift_ms"]

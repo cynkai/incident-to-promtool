@@ -8,6 +8,7 @@ Replay past incidents before merging changes to Prometheus alert rules or Alertm
 | --- | --- | --- |
 | A Prometheus alert rule | [See which rule meets the seven-minute deadline](demo/payment-rule-review.md) | [Run the payment rule demo](#install-the-cli-from-github) |
 | An alert built on OpenTelemetry metrics | [See the firing alert point to the wrong cluster](demo/otel/review.md) | [Replay the CPU alert](#replay-an-opentelemetry-cpu-alert) |
+| An alert that reads a recording rule | [See why the queue alert fires one minute late](demo/group_order/review.md) | [Replay rule group order](#replay-rule-group-order) |
 | An Alertmanager route | [See which change drops the on-call page](demo/payment-routing-review.md) | [Run the routing demo](#try-the-alertmanager-routing-demo) or import a [saved Alertmanager webhook](#verify-the-receiver-on-a-saved-webhook), [live alert snapshot](#capture-alerts-from-a-running-alertmanager) or [Grafana webhook](#replay-a-grafana-webhook) |
 
 ## Quickstart
@@ -19,7 +20,7 @@ With Python 3.10+ and `promtool` 3.9+ on your `PATH`, run these commands from an
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.15.0.zip'
+python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.16.0.zip'
 incident-to-promtool demo --output-dir payment-demo
 ```
 
@@ -69,6 +70,25 @@ incident-to-promtool demo --otel --output-dir otel-demo
 
 The directory contains the captured samples, both rules, the generated test and the Markdown, JSON and JUnit reports. [See the annotation change](demo/otel/review.md) · [Inspect the incident configuration](demo/otel/demo.json)
 
+### Replay rule group order
+
+The checkout queue depth jumps to 120 at **1m**. A recording rule sums the depth, and an alert fires when its result exceeds 100. Run the bundled incident with `promtool` on your `PATH`.
+
+```sh
+incident-to-promtool demo --group-order --output-dir order-demo
+```
+
+The incident JSON sets `"group_eval_order": ["paging", "recording"]`. At each evaluation tick, `promtool` runs the alert group first, so the alert sees the previous recording and fires at **2m**. The candidate places the recording rule above the alert in the same group. It fires at **1m** and passes all three checkpoints. [Rule change](demo/group_order/after.rules.yml) · [Full replay report](demo/group_order/review.md)
+
+Set `group_eval_order` at the top level of your incident JSON to exercise a particular order in `promtool`. Use the exact rule group names, once each. Only the relative order of listed groups is specified. A listed name absent from the rule files has no effect. The setting controls the test at shared evaluation ticks. Production rule groups are scheduled separately. For a dependency that needs the same tick's value, put the producer before its consumer in one group. [Prometheus rule test configuration](https://github.com/prometheus/prometheus/blob/v3.11.0/docs/configuration/unit_testing_rules.md#L28-L35) · [Recording rule evaluation](https://github.com/prometheus/prometheus/blob/v3.11.0/docs/configuration/recording_rules.md#L43-L50)
+
+To find cross-group references in your own rules, run `plan-capture` with the `planner` extra and a running Prometheus. From a clone, this command lists `checkout:queue_depth:sum` in the JSON field `group_dependencies`, with its producer group `recording` and consumer group `paging`. [Plan a capture from rule files](#캡처할-시계열-계획)
+
+```sh
+incident-to-promtool plan-capture demo/group_order/before.rules.yml --alertname CheckoutQueueBacklog \
+  --prometheus-url http://localhost:9090 --show-group-dependencies
+```
+
 ### Try the Alertmanager routing demo
 
 Replay a payment page and a warning before changing who handles them. The examples include a lost on-call route, a webhook redirected to staging and a webhook that stops sending recovery notifications. With Python 3.10+ and Alertmanager's `amtool` on your PATH, run this from any directory. The package includes the alerts and all seven configurations. [Get amtool](https://github.com/prometheus/alertmanager/releases/tag/v0.35.1)
@@ -76,7 +96,7 @@ Replay a payment page and a warning before changing who handles them. The exampl
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.15.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.16.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -110,7 +130,7 @@ Open `combined.json` or `combined.junit.xml` to see both failures on the payment
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.15.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.16.0.zip'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
   --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
   --output-dir queue-review --save-passing --include-evidence
@@ -205,7 +225,7 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 ```yaml
 - name: Verify reviewed payment rule
-  uses: cynkai/incident-to-promtool/check-current@v0.15.0
+  uses: cynkai/incident-to-promtool/check-current@v0.16.0
   with:
     archive: review/holdout-passing.zip
     rules: rules/payment-queue.yml
@@ -288,6 +308,17 @@ incident-to-promtool inspect demo/otel/demo.json --matrix demo/otel/incident.mat
 ```
 
 For a metric name with spaces or a leading digit, pass a JSON string as a single shell argument, for example `--require-metric '"9 requests"'`. Both forms match the exact `__name__` value.
+
+### Replay NaN and infinite samples
+
+Prometheus can return `"NaN"` for a ratio such as `0 / 0`. Captures require finite sample values by default. To preserve these observations, add `"allow_nonfinite_samples": true` at the top level of the incident JSON. This also accepts the exact strings `"+Inf"` and `"-Inf"`. The fixture and bundle retain those values for offline replay.
+
+```sh
+incident-to-promtool inspect incident.json --matrix incident.matrix.json \
+  --require-metric ratio --max-gap 1m --format json
+```
+
+When the capture includes these values, `nonfinite_samples` in the JSON summary counts each kind, for example `{"NaN": 1, "+Inf": 2, "-Inf": 0}`. The `inspect` report also shows the counts for affected series. Overlapping inputs count once per series and timestamp. These samples count as present for metric coverage and gap checks. A missing sample leaves a gap. Prometheus range queries omit internal staleness markers, so their timing cannot be recovered from this input.
 
 ### Check which Alertmanager receiver matches
 
@@ -583,7 +614,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.15.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.16.0
         id: routes
         with:
           before: alertmanager.yml
@@ -609,7 +640,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.15.0`. Use `@v0.15` to follow patch releases in the 0.15 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.16.0`. Use `@v0.16` to follow patch releases in the 0.16 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -712,7 +743,7 @@ Use the same archive in CI after rendering the manifests.
 
 ```yaml
 - name: Check rendered payment alert
-  uses: cynkai/incident-to-promtool/check-current@v0.15.0
+  uses: cynkai/incident-to-promtool/check-current@v0.16.0
   with:
     archive: review/passing-rules.zip
     rules: rendered/payment.yaml
@@ -745,7 +776,7 @@ A Kubernetes `v1/List` or `PrometheusRuleList` with `items: []` supplies zero ru
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
-git clone --branch v0.15.0 https://github.com/cynkai/incident-to-promtool.git
+git clone --branch v0.16.0 https://github.com/cynkai/incident-to-promtool.git
 cd incident-to-promtool
 bash scripts/demo.sh
 ```
@@ -766,7 +797,7 @@ Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a 
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.15.0.zip'`.
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.16.0.zip'`.
 
 장애 구간의 시계열과 팀이 정한 알람 기대 동작으로 `promtool` 테스트 파일을 만듭니다. 같은 데이터에서 기존 룰과 수정 룰을 비교해 PR에 붙일 Markdown 리포트를 만들고, 테스트 파일을 커밋해 이후 변경에도 같은 검사를 실행할 수 있습니다.
 
@@ -910,7 +941,7 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.15.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.16.0.zip'
 incident-to-promtool demo --flapping --output-dir queue-sweep
 cd queue-sweep
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
@@ -1235,7 +1266,7 @@ jobs:
           persist-credentials: false
       - name: Compare alert rules
         id: compare
-        uses: cynkai/incident-to-promtool@v0.15.0
+        uses: cynkai/incident-to-promtool@v0.16.0
         with:
           fixtures: |
             tests/fixtures/payment.test.yml
@@ -1403,7 +1434,7 @@ python3 incident_to_promtool.py compare \
 ```yaml
 - name: Compare alert rules and timing policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.15.0
+  uses: cynkai/incident-to-promtool@v0.16.0
   with:
     fixtures: |
       tests/fixtures/payment-timeout.test.yml
@@ -1431,7 +1462,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - id: verify
-        uses: cynkai/incident-to-promtool/verify-bundle@v0.15.0
+        uses: cynkai/incident-to-promtool/verify-bundle@v0.16.0
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
@@ -1465,7 +1496,7 @@ jobs:
 ```yaml
 - name: Compare alert rules from bundles
   id: compare
-  uses: cynkai/incident-to-promtool@v0.15.0
+  uses: cynkai/incident-to-promtool@v0.16.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -1570,7 +1601,7 @@ python3 incident_to_promtool.py incident.json --prometheus-url http://localhost:
 
 `"30s"`처럼 간격을 직접 지정하면 평가 간격은 그 배수여야 하며, 기본 변환은 표본 시각이 격자에 맞아야 합니다. 명시적으로 `--round-up`을 쓰면 표본을 다음 격자로 미루고 최대 이동 시간을 표시합니다. 이때 `end`도 격자에 맞춰야 하고, 같은 시계열의 두 타임스탬프가 한 칸에 들어가면 더 촘촘한 간격이 필요합니다.
 
-입력은 유한한 스칼라 표본입니다. Prometheus 원본 조회 API는 stale 표식을 제외하므로, `absent()`처럼 시계열이 stale 상태가 된 시각에 의존하는 룰은 이 방식으로 정확히 재현하기 어렵습니다.
+기본 설정은 유한한 실수 표본만 허용합니다. 장애 JSON 최상위에 `"allow_nonfinite_samples": true`를 추가하면 Prometheus가 반환한 문자열 `"NaN"`, `"+Inf"`, `"-Inf"`도 테스트와 번들에 보존합니다. JSON의 `nonfinite_samples`에서 종류별 개수를 확인할 수 있습니다. 이 값들도 수집된 표본이므로 필수 메트릭과 표본 간격 검사에 포함됩니다. 누락된 표본은 빈 구간으로 남고, 원본 조회 API는 내부 stale 표식을 제외하므로 `absent()`처럼 해당 시각에 의존하는 룰은 이 방식으로 정확히 재현하기 어렵습니다. [비유한 표본 검사 예제](#replay-nan-and-infinite-samples)
 
 ### 긴 캡처 구간 나눠 조회하기
 
@@ -1638,6 +1669,8 @@ Prometheus 룰 YAML은 위치 인자로 여러 개 지정할 수 있습니다. P
 출력은 `schema_version`이 `1`인 JSON으로, 요청한 `alertnames`, 따라간 `recording_rules`, 캡처할 `selectors`를 담습니다. `selectors` 배열을 장애 설정에 복사하세요. 상수식처럼 원본 시계열이 필요 없는 룰의 `selectors`는 빈 배열입니다. 룰 변경 전후에 참조하는 시계열이 달라지면 두 버전에서 얻은 선택자를 합쳐서 캡처하세요.
 
 기록 룰을 참조하면 입력 파일에서 같은 이름의 메트릭을 생성하는 룰을 모두 따라갑니다. 예를 들어 `foo{service="pay"}`가 `bar{job="api"}`를 읽는 기록 룰 `foo`를 참조하면 `bar{job="api"}`를 제안합니다. 입력에서 빠진 기록 룰의 출력은 캡처 대상 메트릭으로 남습니다.
+
+`--show-group-dependencies`를 추가하면 다른 그룹의 기록 룰을 참조하는 메트릭과 양쪽 그룹을 JSON의 `group_dependencies`에서 확인할 수 있습니다. 장애 JSON 최상위의 `"group_eval_order": ["paging", "recording"]`은 재생 시 두 그룹이 같은 시각에 평가되는 순서를 지정합니다. 실제 그룹 이름을 한 번씩 적으세요. 목록에 없는 그룹들의 순서는 정해지지 않고, 룰 파일에 없는 이름은 평가에 영향을 주지 않습니다. 운영 환경에서는 각 그룹이 별도로 평가됩니다. `demo --group-order` 예제에서는 기록 룰과 이를 읽는 경보를 한 그룹에 순서대로 배치해 최초 발화가 2분에서 1분으로 당겨집니다. [평가 순서 예제 실행](#replay-rule-group-order) · [실제 재생 결과](demo/group_order/review.md)
 
 메트릭 이름이 없거나 하나로 확정되지 않는 선택자, `info()`, 순환 의존성, 내부 알람 상태 시계열은 오류로 처리합니다. 캡처의 `start`와 `end`는 범위 벡터와 하위 쿼리에 필요한 사전 구간, `offset`, `@`, 그룹의 `query_offset`, 알람의 `for`를 고려해 직접 정하세요.
 
@@ -1872,7 +1905,7 @@ GitHub Actions는 `before-ref`에서 ZIP과 정책을 읽습니다. 아래 예�
 ```yaml
 - name: Compare alert rules and bundle coverage policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.15.0
+  uses: cynkai/incident-to-promtool@v0.16.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -1909,7 +1942,7 @@ python3 incident_to_promtool.py demo/demo.json \
 
 #### 필수 메트릭 확인
 
-`inspect`, 테스트 생성 명령, `snapshot`, `bundle`, `verify-bundle`에서 `--require-metric NAME`을 반복해 캡처에 필요한 메트릭을 지정합니다. 각 이름과 `__name__`이 정확히 일치하는 시계열 중 하나에서 캡처 구간 안의 원본 실수 표본이 하나 이상 관측되면 통과합니다. 구간 안에서 관측이 이어졌는지는 `--max-gap`으로 확인합니다.
+`inspect`, 테스트 생성 명령, `snapshot`, `bundle`, `verify-bundle`에서 `--require-metric NAME`을 반복해 캡처에 필요한 메트릭을 지정합니다. 각 이름과 `__name__`이 정확히 일치하는 시계열 중 하나에서 캡처 구간 안의 원본 표본이 하나 이상 관측되면 통과합니다. `allow_nonfinite_samples`를 켜면 `NaN`이나 무한대인 표본도 포함합니다. 구간 안에서 관측이 이어졌는지는 `--max-gap`으로 확인합니다.
 
 UTF-8 이름도 Prometheus에 저장된 값 그대로 검사합니다. 예를 들어 `plan-capture`가 계산한 선택자 `{__name__="system.cpu.utilization","cpu.mode"="user"}`에서 표본을 수집한 경우, 필수 메트릭은 `--require-metric system.cpu.utilization`으로 지정하세요. 공백이 있거나 숫자로 시작하는 이름은 셸에서 JSON 문자열을 한 인자로 전달합니다. 예를 들어 `--require-metric '"9 requests"'`는 이름이 정확히 `9 requests`인 메트릭을 검사합니다. [OpenTelemetry 캡처로 확인하기](#capture-a-metric-with-a-utf-8-name)
 

@@ -1,0 +1,11 @@
+groups:
+  - name: recording
+    rules:
+      - record: checkout:queue_depth:sum
+        expr: sum(checkout_queue_depth)
+  - name: paging
+    rules:
+      - alert: CheckoutQueueBacklog
+        expr: checkout:queue_depth:sum > 100
+        labels:
+          severity: page

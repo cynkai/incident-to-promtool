@@ -1,0 +1,14 @@
+{
+  "start": "2025-01-01T00:00:00Z",
+  "end": "2025-01-01T00:03:00Z",
+  "sample_interval": "1m",
+  "evaluation_interval": "1m",
+  "selectors": ["checkout_queue_depth"],
+  "rule_files": ["after.rules.yml"],
+  "group_eval_order": ["paging", "recording"],
+  "expectations": [
+    {"at": "0s", "alertname": "CheckoutQueueBacklog", "alerts": []},
+    {"at": "1m", "alertname": "CheckoutQueueBacklog", "alerts": [{"labels": {"severity": "page"}}]},
+    {"at": "2m", "alertname": "CheckoutQueueBacklog", "alerts": [{"labels": {"severity": "page"}}]}
+  ]
+}

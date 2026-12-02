@@ -69,6 +69,8 @@ def demo_main(argv):
                            "(requires the routing extra and amtool)")
     mode.add_argument("--otel", action="store_true",
                       help="replay OpenTelemetry CPU metrics and check the cluster and link in a firing alert")
+    mode.add_argument("--group-order", action="store_true",
+                      help="replay an alert that depends on a recording rule and must fire on the first high sample")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -137,7 +139,11 @@ def demo_main(argv):
                 from .recovery import run_queue_demo
 
                 return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
-            if args.otel:
+            if args.group_order:
+                fixture = "queue.test.yml"
+                status = run_rule_replay(workspace, sample_files().joinpath("group_order"), promtool, fixture,
+                                         "CheckoutQueueBacklog", "3m", "1m")
+            elif args.otel:
                 fixture = "cpu.test.yml"
                 status = run_rule_replay(workspace, sample_files().joinpath("otel"), promtool, fixture,
                                          "CpuUtilizationHigh", "3m", "90s")
