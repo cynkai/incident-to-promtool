@@ -60,16 +60,16 @@ class AlertmanagerCaptureIntegrationTests(unittest.TestCase):
             ],
         }
 
-    def generate(self, name="payment.test.yml"):
+    def generate(self, name="payment.test.yml", *, webhook_json=None, bundle=False):
         config_path = self.config_dir / "incident.json"
         webhook_path = self.config_dir / self.config["expectations"][1]["alertmanager_webhook"]
         webhook_path.parent.mkdir(parents=True, exist_ok=True)
-        webhook_path.write_text(json.dumps(self.webhook), encoding="utf-8")
+        webhook_path.write_text(json.dumps(self.webhook) if webhook_json is None else webhook_json, encoding="utf-8")
         config_path.write_text(json.dumps(self.config), encoding="utf-8")
         output = self.cwd / name
         result = subprocess.run(
             [
-                sys.executable, CLI, config_path, "--matrix", DEMO / "incident.matrix.json",
+                sys.executable, CLI, *(["bundle"] if bundle else []), config_path, "--matrix", DEMO / "incident.matrix.json",
                 "--rule-file", DEMO / "after.rules.yml", "--output", output,
             ],
             cwd=self.cwd, capture_output=True, text=True, timeout=30,
@@ -133,6 +133,25 @@ class AlertmanagerCaptureIntegrationTests(unittest.TestCase):
         result, output = self.generate()
 
         self.assert_rejected(result, output, r"(?i)truncat")
+
+    def test_ambiguous_or_nonfinite_webhook_cannot_generate_expected_alerts(self):
+        valid = json.dumps(self.webhook)
+        for key, field, diagnostic in (
+            ('"truncatedAlerts":', '"truncatedAlerts": 1, "truncatedAlerts":', "duplicate JSON object key"),
+            ('"alerts":', '"alerts": [], "alerts":', "duplicate JSON object key"),
+            ('"labels":', '"labels": {}, "labels":', "duplicate JSON object key"),
+            ('"groupKey":', '"ignored": NaN, "groupKey":', "non-finite JSON number"),
+        ):
+            with self.subTest(field=field):
+                raw = valid.replace(key, field, 1)
+                result, output = self.generate(webhook_json=raw)
+                self.assert_rejected(result, output, diagnostic)
+                self.assertIn("payment webhook.json", result.stderr)
+
+    def test_ambiguous_truncation_count_cannot_be_published_in_a_bundle(self):
+        raw = json.dumps(self.webhook).replace('"truncatedAlerts": 0', '"truncatedAlerts": 1, "truncatedAlerts": 0')
+        result, output = self.generate("payment.zip", webhook_json=raw, bundle=True)
+        self.assert_rejected(result, output, "duplicate JSON object key")
 
     def test_no_matching_firing_alert_is_an_error(self):
         self.webhook["alerts"] = self.webhook["alerts"][:2]

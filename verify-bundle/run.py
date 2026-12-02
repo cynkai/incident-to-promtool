@@ -90,7 +90,7 @@ def main():
     repo = workspace / os.environ.get("INCIDENT_REPO_PATH", ".")
     cli = ACTION_ROOT / "incident_to_promtool.py"
     command = [
-        sys.executable, "-I", str(cli), "verify-bundle", "--batch",
+        sys.executable, "-E", "-S", str(cli), "verify-bundle", "--batch",
         f"--repo={repo}", f"--bundle-ref={os.environ.get('INCIDENT_BUNDLE_REF', 'HEAD')}",
     ]
     if bundle_dir:

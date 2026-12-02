@@ -6,8 +6,8 @@ fail() {
     exit 1
 }
 
-if [[ $# -ne 2 || -z ${2:-} ]]; then
-    printf 'Usage: bash scripts/install-promtool.sh VERSION DESTINATION_DIR\n' >&2
+if [[ $# -lt 2 || $# -gt 3 || -z ${2:-} || ( $# -eq 3 && $3 != --with-prometheus ) ]]; then
+    printf 'Usage: bash scripts/install-promtool.sh VERSION DESTINATION_DIR [--with-prometheus]\n' >&2
     exit 2
 fi
 
@@ -31,9 +31,13 @@ done
 
 temporary=$(mktemp -d) || fail "could not make a temporary download directory"
 staged=
+tools_stage=
 cleanup() {
     if [[ -n $staged ]]; then
         rm -f -- "$staged"
+    fi
+    if [[ -n $tools_stage ]]; then
+        rm -rf -- "$tools_stage"
     fi
     rm -rf -- "$temporary"
 }
@@ -53,6 +57,18 @@ if ! (cd -- "$temporary" && printf '%s  promtool.tar.gz\n' "$sha256" | sha256sum
     fail "SHA-256 verification failed for the Prometheus v$version archive"
 fi
 
+if [[ ${3:-} == --with-prometheus ]]; then
+    # Publish both verified binaries together into a new or empty directory.
+    parent=$(dirname -- "$destination")
+    mkdir -p -- "$parent"
+    tools_stage=$(mktemp -d -- "$parent/.prometheus-tools.XXXXXXXX")
+    tar --extract --gzip --file "$archive" --directory "$tools_stage" --strip-components=1 \
+        -- "$asset/promtool" "$asset/prometheus" || fail "could not extract the matching Prometheus tools"
+    chmod 0755 "$tools_stage/promtool" "$tools_stage/prometheus"
+    mv -T -- "$tools_stage" "$destination" || fail "could not install the tool pair into '$destination'"
+    tools_stage=
+    exit 0
+fi
 tar --extract --gzip --file "$archive" --directory "$temporary" --strip-components=1 -- "$asset/promtool" \
     || fail "could not extract promtool from the verified release archive"
 mkdir -p -- "$destination" || fail "could not create destination directory '$destination'"

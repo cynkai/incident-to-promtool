@@ -24,10 +24,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Download and verify promtool
+      - name: Download and verify matching Prometheus and promtool binaries
         env:
           VERSION: ${{ matrix.version }}
-        run: bash scripts/install-promtool.sh "$VERSION" "$RUNNER_TEMP"
+        run: |
+          bash scripts/install-promtool.sh "$VERSION" "$RUNNER_TEMP/prometheus-tools" --with-prometheus
+          ln -s "$RUNNER_TEMP/prometheus-tools/promtool" "$RUNNER_TEMP/promtool"
       - name: Download and verify the matching Alertmanager server and amtool
         env:
           VERSION: ${{ matrix.amtool }}
@@ -280,6 +282,7 @@ jobs:
           PY
       - name: Run tests
         env:
+          PROMETHEUS: ${{ runner.temp }}/prometheus-tools/prometheus
           AMTOOL: ${{ runner.temp }}/amtool
           ALERTMANAGER: ${{ runner.temp }}/alertmanager-tools/alertmanager
         run: |
@@ -560,6 +563,10 @@ jobs:
           PY
             "$cli" demo > "$smoke/default.md"
             test -z "$(ls -A)"
+            "$cli" demo --otel --output-dir "$RUNNER_TEMP/otel-replay" > "$smoke/otel.md"
+            cmp "$smoke/otel.md" "$checkout/demo/otel/review.md"
+            "$cli" inspect "$RUNNER_TEMP/otel-replay/demo.json" \
+              --matrix "$RUNNER_TEMP/otel-replay/incident.matrix.json" --require-metric system.cpu.utilization
             "$cli" demo --recovery --output-dir "queue recovery" > "$smoke/recovery.md"
             grep -Fx '| held | 3/3 | 120s | 300s | Late |' "$smoke/recovery.md"
             test -s "queue recovery/review.xml"
@@ -965,6 +972,14 @@ jobs:
           rule-format: kubernetes
           expect: candidate
           compare-rule-names: candidate
+
+      - name: Save the OpenTelemetry CPU replay from the installed CLI
+        if: github.event_name == 'push' && matrix.version == '3.11.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otel-cpu-replay
+          path: ${{ runner.temp }}/otel-replay
+          if-no-files-found: error
 
       - name: Save the tested Python packages
         if: github.event_name == 'push' && matrix.version == '3.11.0'

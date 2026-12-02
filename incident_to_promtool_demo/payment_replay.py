@@ -1,4 +1,4 @@
-"""Replay the bundled payment incident against a candidate alert hold duration."""
+"""Replay the bundled incidents and export their rules, fixtures and reports."""
 
 import argparse
 import os
@@ -16,14 +16,12 @@ from .export_example import export_example
 
 SAMPLES = ("demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml")
 REPORTS = ("review.md", "review.json", "review.xml")
-CASE_FILES = (*SAMPLES, "payment.test.yml", "capture.json", *REPORTS)
 
 
-def run_payment_replay(workspace, hold, promtool):
-    samples = sample_files()
+def run_rule_replay(workspace, samples, promtool, fixture, alertname, end, deadline, *, hold=None):
     for name in SAMPLES:
         document = samples.joinpath(name).read_bytes()
-        if name == "after.rules.yml":
+        if name == "after.rules.yml" and hold is not None:
             document, count = re.subn(
                 rb"^        for: 2m(?=\r?$)", b"        for: " + hold.encode("ascii"), document, flags=re.MULTILINE,
             )
@@ -31,13 +29,13 @@ def run_payment_replay(workspace, hold, promtool):
                 raise ValueError("the bundled candidate rule must contain exactly one 'for: 2m' field")
         (workspace / name).write_bytes(document)
 
-    capture_demo_fixture(workspace, "demo.json", "payment.test.yml")
+    capture_demo_fixture(workspace, "demo.json", fixture)
     with (workspace / "review.md").open("wb") as markdown:
         comparison = run_demo_cli(
             workspace,
-            ["compare", "payment.test.yml", "--before", "before.rules.yml", "--after", "after.rules.yml",
-             "--capture-summary", "capture.json", "--timeline-alertname", "PaymentErrorsHigh",
-             "--timeline-end", "10m", "--timeline-fire-by", "7m", "--promtool", promtool,
+            ["compare", fixture, "--before", "before.rules.yml", "--after", "after.rules.yml",
+             "--capture-summary", "capture.json", "--timeline-alertname", alertname,
+             "--timeline-end", end, "--timeline-fire-by", deadline, "--promtool", promtool,
              "--json-report", "review.json", "--junit-report", "review.xml"],
             stdout=markdown,
         )
@@ -51,7 +49,7 @@ def run_payment_replay(workspace, hold, promtool):
 def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
-        description="Replay payment alert rules or compare which Alertmanager receivers get each payment alert.",
+        description="Replay the bundled Prometheus alert rules or compare Alertmanager routes for payment alerts.",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--candidate-for", metavar="DURATION",
@@ -69,6 +67,8 @@ def demo_main(argv):
     mode.add_argument("--routing", action="store_true",
                       help="replay a page and a warning through two routing edits and check the payment on-call receiver "
                            "(requires the routing extra and amtool)")
+    mode.add_argument("--otel", action="store_true",
+                      help="replay OpenTelemetry CPU metrics and check the cluster and link in a firing alert")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -137,12 +137,18 @@ def demo_main(argv):
                 from .recovery import run_queue_demo
 
                 return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
-            status = run_payment_replay(workspace, cli.as_duration(hold_ms), promtool)
+            if args.otel:
+                fixture = "cpu.test.yml"
+                status = run_rule_replay(workspace, sample_files().joinpath("otel"), promtool, fixture,
+                                         "CpuUtilizationHigh", "3m", "90s")
+            else:
+                fixture = "payment.test.yml"
+                status = run_rule_replay(workspace, sample_files(), promtool, fixture, "PaymentErrorsHigh",
+                                         "10m", "7m", hold=cli.as_duration(hold_ms))
+                print(f"PaymentErrorsHigh baseline hold 6m, candidate hold {candidate_for}, firing deadline 7m.",
+                      file=sys.stderr)
             if args.output_dir is not None:
-                export_example(workspace, args.output_dir, CASE_FILES)
-            print(f"PaymentErrorsHigh baseline hold 6m, candidate hold {candidate_for}, firing deadline 7m.",
-                  file=sys.stderr)
-            if args.output_dir is not None:
+                export_example(workspace, args.output_dir, (*SAMPLES, fixture, "capture.json", *REPORTS))
                 print(f"Saved inputs and reviews (review.md, review.json, review.xml) in {args.output_dir}.", file=sys.stderr)
             sys.stdout.buffer.write((workspace / "review.md").read_bytes())
             return status

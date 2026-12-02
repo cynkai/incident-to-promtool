@@ -134,6 +134,31 @@ class RequiredMetricsIntegrationTests(unittest.TestCase):
         })
         self.assertNotIn("required_metrics", self.inspect_report())
 
+    def test_exact_utf8_names_survive_coverage_policy_and_bundle_regeneration(self):
+        dotted = "system.cpu.utilization"
+        unusual = '9 요청 "total"'
+        self.sources = [self.write_json("otel.json", matrix(series(dotted, 0), series(unusual, 0)))]
+        quoted = json.dumps(unusual, ensure_ascii=False)
+        options = (dotted, json.dumps(dotted), quoted)
+        expected = {"names": [dotted, unusual], "missing": [], "passed": True}
+        self.assertEqual(self.inspect_report(options)["required_metrics"], expected)
+
+        result, archive = self.capture("bundle", "otel.zip", names=options)
+        self.assert_exit(result, 0)
+        policy = self.write_json("coverage-policy.json", {
+            "schema_version": 1, "checks": [{"required_metrics": [dotted, quoted]}],
+        })
+        verified = self.cli("verify-bundle", archive, "--bundle-coverage-policy", policy, "--format", "json")
+        self.assert_exit(verified, 0)
+        with ZipFile(archive) as bundle:
+            bundle.extractall(self.workspace / "offline")
+            args = json.loads(bundle.read("capture.json"))["generation_options"]
+            original = bundle.read("incident.test.yml")
+        regenerated = self.cli("incident.json", "--matrix", "incident.matrix.json", *args,
+                               "--output", "regenerated.yml", cwd=self.workspace / "offline")
+        self.assert_exit(regenerated, 0)
+        self.assertEqual(original, (self.workspace / "offline" / "regenerated.yml").read_bytes())
+
     def test_inspect_gap_and_required_metric_gates_pass_or_fail_independently(self):
         cases = (
             ("missing only", (*PRESENT, OUTSIDE), "10s", 10_000, True, [OUTSIDE], 1),
@@ -263,7 +288,7 @@ class RequiredMetricsIntegrationTests(unittest.TestCase):
     def test_invalid_metrics_are_rejected_before_http_or_artifact(self):
         with self.prometheus() as (url, requests):
             for mode, filename in (*ARTIFACT_MODES, ("inspect", None)):
-                for invalid in ("", f'{PRIMARY}{{job="frontend"}}', " trailing", "9metric"):
+                for invalid in ("", f'{PRIMARY}{{job="frontend"}}', " trailing", "9metric", '""', '"unfinished'):
                     with self.subTest(mode=mode, name=invalid):
                         result = self.capture(mode, filename, names=(*PRESENT, invalid), url=url)
 

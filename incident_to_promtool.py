@@ -27,6 +27,10 @@ from xml.etree import ElementTree
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 import zlib
 
+from prometheus_rules import (
+    can_use_metric_prefix, escape_prometheus_text, promql_label_name, promql_string_literal, utf8_text, valid_prometheus_name,
+)
+
 
 ZIP_READ_ERRORS = (BadZipFile, EOFError, RuntimeError, struct.error, zlib.error)
 with suppress(ImportError):
@@ -37,8 +41,7 @@ EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 DURATION_PART = re.compile(r"(\d+)(ms|s|m|h|d|w|y)", re.ASCII)
 UNIT_MS = {"ms": 1, "s": 1_000, "m": 60_000, "h": 3_600_000, "d": 86_400_000,
            "w": 7 * 86_400_000, "y": 365 * 86_400_000}
-METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
-LABEL_NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+BARE_COVERAGE_METRIC = re.compile(r"(?:[^\W\d]|:)[\w.:]*")
 SELECTOR = re.compile(r'(?:[a-zA-Z_:][a-zA-Z0-9_:]*)?(?:\{(?:[^{}"\\]|"(?:[^"\\]|\\.)*")*\})?')
 FLOAT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
 BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
@@ -99,10 +102,13 @@ def capture_window(config):
 
 def string_map(value, option, check_names=False):
     if not isinstance(value, dict) or any(
-        not isinstance(item, str) or (check_names and not LABEL_NAME.fullmatch(key))
+        not isinstance(item, str) or (check_names and not valid_prometheus_name(key))
         for key, item in value.items()
     ):
         raise ValueError(f"{option} must be a JSON object with valid names and string values")
+    if check_names:
+        for key, item in value.items():
+            utf8_text(item, f"{option}[{key!r}]")
     return value
 
 
@@ -152,13 +158,17 @@ def read_rule_sources(paths):
 
 
 def webhook_test_alerts(item, config_dir):
+    from fixture_inputs import reject_constant, unique_object
+
     source = item["alertmanager_webhook"]
     if not isinstance(source, str) or not source.strip():
         raise ValueError("alertmanager_webhook must name a JSON file")
     path = config_dir / source
     try:
-        webhook = read_json(path)
-    except (OSError, ValueError) as exc:
+        with path.open(encoding="utf-8") as stream:
+            webhook = json.load(stream, parse_float=Decimal, parse_constant=reject_constant,
+                                object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"cannot read Alertmanager webhook {path}: {exc}") from exc
     if not isinstance(webhook, dict) or webhook.get("version") != "4":
         raise ValueError(f"{path}: expected an Alertmanager webhook with version '4'")
@@ -172,9 +182,7 @@ def webhook_test_alerts(item, config_dir):
         raise ValueError(f"{path}: Alertmanager webhook requires an alerts array")
 
     drop_labels = item.get("drop_labels", [])
-    if not isinstance(drop_labels, list) or any(
-        not isinstance(label, str) or not LABEL_NAME.fullmatch(label) for label in drop_labels
-    ):
+    if not isinstance(drop_labels, list) or not all(valid_prometheus_name(label) for label in drop_labels):
         raise ValueError("drop_labels must be a list of valid label names")
     excluded = {"alertname", *drop_labels}
     alertname = item["alertname"]
@@ -465,12 +473,15 @@ def capture_matrices(args, config, end, window):
 def series_name(labels):
     labels = string_map(labels, "series labels", check_names=True)
     metric = labels.get("__name__", "")
-    if not METRIC_NAME.fullmatch(metric):
-        raise ValueError("matrix series must contain a standard Prometheus metric name")
+    if not valid_prometheus_name(metric):
+        raise ValueError("matrix series must contain a nonempty UTF-8 Prometheus metric name")
     matchers = [
-        f"{key}={json.dumps(value, ensure_ascii=False)}"
+        f"{promql_label_name(key)}={promql_string_literal(value)}"
         for key, value in sorted(labels.items()) if key != "__name__"
     ]
+    if not can_use_metric_prefix(metric):
+        matchers.insert(0, "__name__=" + promql_string_literal(metric))
+        return "{" + ",".join(matchers) + "}"
     return metric + ("{" + ",".join(matchers) + "}" if matchers else "")
 
 
@@ -695,6 +706,17 @@ def capture_rule_paths(args, config):
     return paths
 
 
+def rule_template_context(config):
+    context = {}
+    if "external_labels" in config:
+        context["external_labels"] = string_map(config["external_labels"], "external_labels", check_names=True)
+    if "external_url" in config:
+        if not isinstance(config["external_url"], str):
+            raise ValueError("external_url must be a string")
+        context["external_url"] = utf8_text(config["external_url"], "external_url")
+    return context
+
+
 def prepare_capture(args, config, rule_files):
     policy = parse_coverage_policy(args.max_gap, args.required_metrics)
     start, begin_ms = timestamp_ms(config["start"])
@@ -713,6 +735,7 @@ def prepare_capture(args, config, rule_files):
     if args.round_up and not automatic and window % step:
         raise ValueError("with --round-up, end must fall on the sample grid")
 
+    context = rule_template_context(config)
     tests = rule_test_cases(config["expectations"], window, evaluation, args.config.parent)
     matrices = capture_matrices(args, config, end, window)
     samples = capture_samples(matrices, begin_ms, end_ms, allow_empty=policy is not None)
@@ -733,6 +756,7 @@ def prepare_capture(args, config, rule_files):
             "interval": as_duration(step),
             "input_series": capture.series,
             "alert_rule_test": tests,
+            **context,
         }],
     }
     summary = {
@@ -759,7 +783,9 @@ def prepare_capture(args, config, rule_files):
 
 def write_capture_fixture(path, prepared, *, relative=False):
     # JSON syntax is also valid YAML, which lets promtool read it without a Python YAML dependency.
-    document = write_new_json(path, prepared.fixture)
+    document = (escape_prometheus_text(json.dumps(prepared.fixture, ensure_ascii=False, indent=2)) + "\n").encode("utf-8")
+    with new_output_file(path, "wb") as output:
+        output.write(document)
     return {
         "schema_version": 1,
         "fixture_path": path.name if relative else str(path),
@@ -784,6 +810,7 @@ def offline_incident_config(prepared, sample_interval):
         "sample_interval": sample_interval,
         "evaluation_interval": fixture["evaluation_interval"],
         "rule_files": fixture["rule_files"],
+        **rule_template_context(fixture["tests"][0]),
         "expectations": [
             {
                 "at": case["eval_time"],
@@ -819,7 +846,8 @@ def write_bundle(args):
             generation_options.extend(("--max-gap", args.max_gap))
         if "required_metrics" in summary:
             for name in summary["required_metrics"]["names"]:
-                generation_options.extend(("--require-metric", name))
+                argument = name if BARE_COVERAGE_METRIC.fullmatch(name) else json.dumps(name, ensure_ascii=False)
+                generation_options.extend(("--require-metric", argument))
         summary["generation_options"] = generation_options
         summary["bundle_manifest_version"] = BUNDLE_MANIFEST_VERSION
         write_new_json(directory / BUNDLE_CAPTURE_SUMMARY, summary)
@@ -1397,7 +1425,7 @@ def test_rule_version(promtool, fixtures, rule_sets, directory):
             staged_rules[rules] = rule_files
         test_path = directory / f"incident-{index}.test.yml"
         try:
-            document = json.dumps({**fixture.data, "rule_files": staged_rules[rules]}, ensure_ascii=False)
+            document = escape_prometheus_text(json.dumps({**fixture.data, "rule_files": staged_rules[rules]}, ensure_ascii=False))
         except TypeError as exc:
             raise ValueError(f"{fixture.path}: cannot stage fixture data: {exc}") from exc
         test_path.write_text(document, encoding="utf-8")
@@ -1475,13 +1503,22 @@ class CoveragePolicy:
 def parse_coverage_policy(max_gap, required_metrics, *, bundle=False):
     prefix = "--bundle-" if bundle else "--"
     max_gap_ms = parse_max_gap(max_gap, option=f"{prefix}max-gap")
-    names = tuple(dict.fromkeys(required_metrics or ()))
-    for name in names:
-        if not METRIC_NAME.fullmatch(name):
-            raise ValueError(f"{prefix}require-metric requires a Prometheus metric name, got {name!r}")
+    names = []
+    for argument in required_metrics or ():
+        name = argument
+        if argument.startswith('"'):
+            try:
+                name = json.loads(argument)
+            except ValueError as exc:
+                raise ValueError(f"{prefix}require-metric requires a valid JSON-quoted metric name") from exc
+        elif not BARE_COVERAGE_METRIC.fullmatch(argument):
+            raise ValueError(f"{prefix}require-metric requires a metric name (JSON-quote spaces, leading digits or punctuation)")
+        if not valid_prometheus_name(name):
+            raise ValueError(f"{prefix}require-metric requires a nonempty UTF-8 metric name")
+        names.append(name)
     if max_gap_ms is None and not names:
         return None
-    return CoveragePolicy(max_gap_ms, names)
+    return CoveragePolicy(max_gap_ms, tuple(dict.fromkeys(names)))
 
 
 def longest_series_gap(row):
@@ -3059,7 +3096,7 @@ def compare_bundle_main(argv):
     parser.add_argument("--bundle-max-gap", metavar="DURATION", help="check gaps against a positive duration using each bundle's raw capture")
     parser.add_argument(
         "--bundle-require-metric", dest="required_metrics", metavar="NAME", action="append",
-        help="require a raw sample of this metric in each bundle (repeatable)",
+        help="require a raw sample of this exact metric in each bundle (repeatable, accepts a JSON-quoted name)",
     )
     parser.add_argument(
         "--rule-format", choices=("prometheus", "kubernetes"), default="prometheus",
@@ -3185,7 +3222,7 @@ def export_rules_main(argv):
 def add_required_metric_option(parser):
     parser.add_argument(
         "--require-metric", dest="required_metrics", metavar="NAME", action="append",
-        help="require at least one raw sample of this metric in the capture window (repeatable)",
+        help="require a raw sample of this exact metric in the window (repeatable, accepts a JSON-quoted name)",
     )
 
 

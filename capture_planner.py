@@ -3,14 +3,12 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
-import json
-import re
 
-from prometheus_rules import iter_native_rules
+from prometheus_rules import (
+    can_use_metric_prefix, iter_native_rules, promql_label_name, promql_string_literal, utf8_text, valid_prometheus_name,
+)
 
 
-METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
-LABEL_NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 MATCHER_TYPES = {"=", "!=", "=~", "!~"}
 GENERATED_METRICS = {"ALERTS", "ALERTS_FOR_STATE"}
 
@@ -38,7 +36,7 @@ def _metric_selector(node):
     if not isinstance(prefix, str) or not isinstance(raw_matchers, list):
         raise ValueError("malformed PromQL AST selector: expected a metric name and matchers list")
 
-    names = {prefix} if prefix else set()
+    names = {utf8_text(prefix, "PromQL metric name")} if prefix else set()
     matchers = []
     for matcher in raw_matchers:
         if not isinstance(matcher, dict):
@@ -46,8 +44,9 @@ def _metric_selector(node):
         label, operator, value = matcher.get("name"), matcher.get("type"), matcher.get("value")
         if not isinstance(label, str) or not isinstance(operator, str) or not isinstance(value, str):
             raise ValueError("malformed PromQL AST selector matcher: expected a name, operator and string value")
-        if not LABEL_NAME.fullmatch(label):
+        if not valid_prometheus_name(label):
             raise ValueError(f"unsupported Prometheus label name {label!r} in selector")
+        utf8_text(value, "PromQL selector matcher value")
         if operator not in MATCHER_TYPES:
             raise ValueError(f"unsupported PromQL selector matcher operator {operator!r}")
         if label == "__name__" and operator == "=":
@@ -60,14 +59,14 @@ def _metric_selector(node):
     if len(names) != 1:
         raise ValueError(f"ambiguous PromQL selector has multiple exact metric names: {', '.join(sorted(names))}")
     metric, = names
-    if not METRIC_NAME.fullmatch(metric):
+    if not valid_prometheus_name(metric):
         raise ValueError(f"unsupported Prometheus metric name {metric!r} in selector")
     if metric in GENERATED_METRICS:
         raise ValueError(f"generated metric {metric} cannot be planned as a raw capture")
 
     # An actual prefixed selector can be rendered without its synthetic __name__
     # matcher. Anonymous exact-name selectors can use names reserved as keywords.
-    prefixed = bool(prefix) and all(label != "__name__" for label, _, _ in matchers)
+    prefixed = can_use_metric_prefix(prefix) and all(label != "__name__" for label, _, _ in matchers)
     return metric, tuple(sorted(set(matchers))), prefixed
 
 
@@ -111,7 +110,7 @@ def _format_selector(metric, matchers, prefixed):
         matchers = sorted((*matchers, ("__name__", "=", metric)))
     if not matchers:
         return metric
-    body = ",".join(f"{label}{op}{json.dumps(value, ensure_ascii=False)}" for label, op, value in matchers)
+    body = ",".join(f"{promql_label_name(label)}{op}{promql_string_literal(value)}" for label, op, value in matchers)
     return (metric if prefixed else "") + "{" + body + "}"
 
 

@@ -1,0 +1,12 @@
+groups:
+  - name: checkout
+    interval: 30s
+    rules:
+      - alert: CpuUtilizationHigh
+        expr: avg by ("k8s.namespace.name") ({__name__="system.cpu.utilization","k8s.namespace.name"="checkout","cpu.mode"="user"}) > 0.8
+        for: 30s
+        labels:
+          severity: page
+        annotations:
+          summary: 'High CPU in {{ index $labels "k8s.namespace.name" }} ({{ $externalLabels.cluster }})'
+          source: '{{ $externalURL }}/alerts'

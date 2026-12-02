@@ -1,0 +1,24 @@
+{
+  "start": "2025-01-01T00:00:00Z",
+  "end": "2025-01-01T00:03:00Z",
+  "sample_interval": "30s",
+  "evaluation_interval": "30s",
+  "selectors": ["{__name__=\"system.cpu.utilization\",\"k8s.namespace.name\"=\"checkout\",\"cpu.mode\"=\"user\"}"],
+  "rule_files": ["after.rules.yml"],
+  "external_labels": {"cluster": "production"},
+  "external_url": "https://prometheus.example.invalid/production",
+  "expectations": [
+    {"at": "0s", "alertname": "CpuUtilizationHigh", "alerts": []},
+    {
+      "at": "90s",
+      "alertname": "CpuUtilizationHigh",
+      "alerts": [{
+        "labels": {"k8s.namespace.name": "checkout", "severity": "page"},
+        "annotations": {
+          "summary": "High CPU in checkout (production)",
+          "source": "https://prometheus.example.invalid/production/alerts"
+        }
+      }]
+    }
+  ]
+}

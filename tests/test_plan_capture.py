@@ -205,6 +205,35 @@ class PlanCaptureTests(unittest.TestCase):
         self.assert_plan_failed(result, r"(?i)missing")
         self.assertEqual(requests, [])
 
+    def test_plans_quoted_utf8_names_in_recording_rules_and_raw_matrix_selectors(self):
+        recorded = "결제.rate"
+        metric = 'http.requests"\\count'
+        label = '상태"\\키'
+        expression = r'sum_over_time({"http.requests\"\\count","service.name"="api","상태\"\\키"=~"좋음.+"}[5m])'
+        alert = '{"결제.rate"}'
+        path = self.write_rules("utf8.rules.yml", f"""
+            groups:
+              - name: payments
+                rules:
+                  - record: {json.dumps(recorded, ensure_ascii=False)}
+                    expr: {json.dumps(expression, ensure_ascii=False)}
+                  - alert: Check
+                    expr: {json.dumps(alert, ensure_ascii=False)}
+        """)
+        # Both Prometheus 3 parsers put a quoted metric in an exact __name__
+        # matcher and leave the vector/matrix selector's prefix empty.
+        responses = {
+            alert: selector("", ("__name__", "=", recorded)),
+            expression: call("sum_over_time", "matrix", selector(
+                "", ("__name__", "=", metric), ("service.name", "=", "api"), (label, "=~", "좋음.+"), range=300_000)),
+        }
+        result, _ = self.plan([path], ["Check"], responses)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "schema_version": 1, "alertnames": ["Check"], "recording_rules": [recorded],
+            "selectors": [r'{__name__="http.requests\"\\count","service.name"="api","상태\"\\키"=~"좋음.+"}'],
+        })
+
     def test_rejects_recording_rule_cycle(self):
         path = self.write_rules("cycle.rules.yml", """
             groups:
@@ -224,6 +253,13 @@ class PlanCaptureTests(unittest.TestCase):
 
         self.assert_plan_failed(result, r"(?i)cycl")
 
+    def test_escapes_prometheus_lexer_and_yaml_sensitive_characters_in_selectors(self):
+        expression = r'{"metric\ufffd","service\u0085"="v\ufffd"}'
+        ast = selector("", ("__name__", "=", "metric\ufffd"), ("service\u0085", "=", "v\ufffd"))
+        result, _ = self.plan([self.single_alert(expression)], ["Check"], {expression: ast})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["selectors"], [r'{__name__="metric\ufffd","service\u0085"="v\ufffd"}'])
+
     def test_constant_expression_produces_an_empty_capture_plan(self):
         expression = "vector(1)"
         path = self.single_alert(expression)
@@ -240,6 +276,8 @@ class PlanCaptureTests(unittest.TestCase):
             ('{job="api"}', selector("", ("job", "=", "api")), r"(?i)metric|__name__"),
             ('{__name__=~"up|ready"}', selector("", ("__name__", "=~", "up|ready")), r"(?i)metric|__name__"),
             ("info(up)", call("info", "vector", selector("up")), r"(?i)info|implicit"),
+            ("bad_label", selector("up", ("\ud800", "=", "v")), r"(?i)label name"),
+            ("bad_value", selector("up", ("service.name", "=", "\udfff")), r"(?i)UTF-8"),
         )
         for expression, parsed, diagnostic in unsupported:
             with self.subTest(expression=expression):

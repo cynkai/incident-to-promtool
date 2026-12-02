@@ -2,8 +2,47 @@
 
 from contextlib import closing
 from functools import lru_cache
+import json
+import re
 
 from kubernetes_rules import rules_yaml_loader
+
+
+LEGACY_LABEL_NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+LEGACY_METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
+# These tokens cannot stand in the metric_identifier position of a series.
+METRIC_PREFIX_EXCEPTIONS = {"atan2", "bool", "group_left", "group_right", "ignoring", "inf", "nan", "on"}
+_QUOTED_CHARACTERS = re.compile(r"[\x7f-\x9f\u2028\u2029\ufffd-\uffff]")
+
+
+def escape_prometheus_text(text):
+    # Go's YAML reader rejects raw control characters and folds some Unicode
+    # line breaks. The PromQL lexer also treats a raw U+FFFD as invalid input.
+    return _QUOTED_CHARACTERS.sub(lambda m: f"\\u{ord(m[0]):04x}", text)
+
+
+def promql_string_literal(value):
+    return escape_prometheus_text(json.dumps(value, ensure_ascii=False))
+
+
+def valid_prometheus_name(value):
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def promql_label_name(name):
+    if LEGACY_LABEL_NAME.fullmatch(name):
+        return name
+    return promql_string_literal(name)
+
+
+def can_use_metric_prefix(name):
+    return bool(LEGACY_METRIC_NAME.fullmatch(name)) and name.lower() not in METRIC_PREFIX_EXCEPTIONS
 
 
 @lru_cache(maxsize=2)

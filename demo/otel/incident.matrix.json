@@ -1,0 +1,13 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "matrix",
+    "result": [{
+      "metric": {"__name__": "system.cpu.utilization", "k8s.namespace.name": "checkout", "cpu.mode": "user"},
+      "values": [
+        [1735689600, "0.2"], [1735689630, "0.92"], [1735689660, "0.93"], [1735689690, "0.94"],
+        [1735689720, "0.93"], [1735689750, "0.91"], [1735689780, "0.90"]
+      ]
+    }]
+  }
+}

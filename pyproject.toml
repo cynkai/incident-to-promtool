@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "incident-to-promtool"
-version = "0.14.0"
+version = "0.15.0"
 description = "Replay past incidents to test Prometheus alert rules and Alertmanager routes offline."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-keywords = ["prometheus", "alertmanager", "grafana", "promtool", "github-actions", "regression-testing", "observability", "kubernetes", "junit"]
+keywords = ["prometheus", "alertmanager", "grafana", "promtool", "opentelemetry", "promql", "github-actions", "regression-testing", "observability", "kubernetes", "junit"]
 
 [project.optional-dependencies]
 kubernetes = ["PyYAML>=6,<7"]
@@ -31,7 +31,8 @@ py-modules = ["incident_to_promtool", "alertmanager_routing", "routing_capture",
               "candidate_comparison", "candidate_reports", "candidate_archive", "candidate_export",
               "candidate_review", "candidate_review_report", "candidate_diff",
               "candidate_state", "candidate_state_report", "prometheus_rules", "rule_inventory", "rule_sweep"]
-packages = ["incident_to_promtool_demo", "incident_to_promtool_demo.samples", "incident_to_promtool_demo.samples.recovery"]
+packages = ["incident_to_promtool_demo", "incident_to_promtool_demo.samples",
+            "incident_to_promtool_demo.samples.recovery", "incident_to_promtool_demo.samples.otel"]
 include-package-data = false
 
 [tool.setuptools.package-dir]
@@ -45,6 +46,7 @@ include-package-data = false
     "payment-routing-audit.yml", "payment-routing-stop.yml", "payment-routing.yml", "payment-routing-webhook.yml",
     "payment-routing-overlap.yml", "payment-routing-webhook-replaced.yml", "payment-routing-webhook-firing-only.yml",
 ]
+"incident_to_promtool_demo.samples.otel" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
 "incident_to_promtool_demo.samples.recovery" = [
     "incident.json", "incident.matrix.json", "baseline.rules.yml", "keep-firing.rules.yml",
     "flapping.incident.json", "flapping.matrix.json", "long-hold.rules.yml", "sweep.policy.json",
