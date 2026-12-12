@@ -1,6 +1,7 @@
 """Replay the bundled incidents and export their rules, fixtures and reports."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -18,8 +19,12 @@ SAMPLES = ("demo.json", "incident.matrix.json", "before.rules.yml", "after.rules
 REPORTS = ("review.md", "review.json", "review.xml")
 
 
-def run_rule_replay(workspace, samples, promtool, fixture, alertname, end, deadline, *, hold=None):
-    for name in SAMPLES:
+def deadline_options(alertname, end, deadline):
+    return ["--timeline-alertname", alertname, "--timeline-end", end, "--timeline-fire-by", deadline]
+
+
+def run_rule_replay(workspace, samples, promtool, fixture, timing, *, inputs=SAMPLES, hold=None):
+    for name in inputs:
         document = samples.joinpath(name).read_bytes()
         if name == "after.rules.yml" and hold is not None:
             document, count = re.subn(
@@ -34,8 +39,7 @@ def run_rule_replay(workspace, samples, promtool, fixture, alertname, end, deadl
         comparison = run_demo_cli(
             workspace,
             ["compare", fixture, "--before", "before.rules.yml", "--after", "after.rules.yml",
-             "--capture-summary", "capture.json", "--timeline-alertname", alertname,
-             "--timeline-end", end, "--timeline-fire-by", deadline, "--promtool", promtool,
+             "--capture-summary", "capture.json", *timing, "--promtool", promtool,
              "--json-report", "review.json", "--junit-report", "review.xml"],
             stdout=markdown,
         )
@@ -44,6 +48,17 @@ def run_rule_replay(workspace, samples, promtool, fixture, alertname, end, deadl
     if any((workspace / name).stat().st_size == 0 for name in REPORTS):
         raise ValueError("the comparison produced an incomplete report")
     return comparison.returncode
+
+
+def verify_region_demo(workspace, status):
+    report = json.loads((workspace / "review.json").read_bytes())
+    west, east = report["timeline_policy"]["checks"]
+    if (status != 1 or not report["gate"]["passed"]
+            or west["match_labels"] != {"region": "west"} or not west["deadline_gate"]["passed"]
+            or east["match_labels"] != {"region": "east"} or east["deadline_gate"]["passed"]
+            or east["groups"][0]["before"]["first_firing_offset_ms"] != 60_000
+            or east["groups"][0]["after"]["first_firing_offset_ms"] != 180_000):
+        raise ValueError("expected both checkpoints to pass and only the east region to miss the firing deadline")
 
 
 def demo_main(argv):
@@ -71,6 +86,8 @@ def demo_main(argv):
                       help="replay OpenTelemetry CPU metrics and check the cluster and link in a firing alert")
     mode.add_argument("--group-order", action="store_true",
                       help="replay an alert that depends on a recording rule and must fire on the first high sample")
+    mode.add_argument("--region", action="store_true",
+                      help="check a queue alert in two regions and succeed when only the east region fires late")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -139,22 +156,30 @@ def demo_main(argv):
                 from .recovery import run_queue_demo
 
                 return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
-            if args.group_order:
+            inputs = SAMPLES
+            if args.region:
+                fixture = "queue.test.yml"
+                inputs = (*SAMPLES, "timing.policy.json")
+                status = run_rule_replay(workspace, sample_files().joinpath("region"), promtool, fixture,
+                                         ["--timeline-policy", "timing.policy.json"], inputs=inputs)
+                verify_region_demo(workspace, status)
+                status = 0
+            elif args.group_order:
                 fixture = "queue.test.yml"
                 status = run_rule_replay(workspace, sample_files().joinpath("group_order"), promtool, fixture,
-                                         "CheckoutQueueBacklog", "3m", "1m")
+                                         deadline_options("CheckoutQueueBacklog", "3m", "1m"))
             elif args.otel:
                 fixture = "cpu.test.yml"
                 status = run_rule_replay(workspace, sample_files().joinpath("otel"), promtool, fixture,
-                                         "CpuUtilizationHigh", "3m", "90s")
+                                         deadline_options("CpuUtilizationHigh", "3m", "90s"))
             else:
                 fixture = "payment.test.yml"
-                status = run_rule_replay(workspace, sample_files(), promtool, fixture, "PaymentErrorsHigh",
-                                         "10m", "7m", hold=cli.as_duration(hold_ms))
+                status = run_rule_replay(workspace, sample_files(), promtool, fixture,
+                                         deadline_options("PaymentErrorsHigh", "10m", "7m"), hold=cli.as_duration(hold_ms))
                 print(f"PaymentErrorsHigh baseline hold 6m, candidate hold {candidate_for}, firing deadline 7m.",
                       file=sys.stderr)
             if args.output_dir is not None:
-                export_example(workspace, args.output_dir, (*SAMPLES, fixture, "capture.json", *REPORTS))
+                export_example(workspace, args.output_dir, (*inputs, fixture, "capture.json", *REPORTS))
                 print(f"Saved inputs and reviews (review.md, review.json, review.xml) in {args.output_dir}.", file=sys.stderr)
             sys.stdout.buffer.write((workspace / "review.md").read_bytes())
             return status

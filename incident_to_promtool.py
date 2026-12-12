@@ -2058,7 +2058,7 @@ def add_timeline_junit_case(suite, timeline):
         limits.append(f"resolve by {as_duration(resolution['resolve_by_ms'])}")
     if refires := timeline.get("refire_gate"):
         limits.append(f"max refires {refires['max_refires']}")
-    title = f"{timeline['alertname']} ({', '.join(limits)})"
+    title = f"{timeline_alert_label(timeline)} ({', '.join(limits)})"
     case = ElementTree.SubElement(suite, "testcase", {
         "classname": XML_INVALID.sub("\ufffd", timeline["fixture_path"]),
         "name": XML_INVALID.sub("\ufffd", title),
@@ -2118,13 +2118,20 @@ def write_reports(report, json_report, junit_report, junit_document, *, staged_o
             raise
 
 
+def comparison_probes(timelines):
+    # All comparison checks start at zero. Label filters and gates use the
+    # same observed alert instances for a given fixture, alert and time range.
+    return {(index, check.alertname, check.start, check.end): check.probes for index, check in timelines}
+
+
 def comparison_replay_inputs(fixtures, baseline_rule_sets, timelines):
     if not timelines:
         return fixtures, baseline_rule_sets
     # Stage timing probes beside the checkpoint fixtures using the same rule bytes.
+    probes = comparison_probes(timelines)
     return (
-        [*fixtures, *(timeline.probes for _, timeline in timelines)],
-        [*baseline_rule_sets, *(baseline_rule_sets[index] for index, _ in timelines)],
+        [*fixtures, *probes.values()],
+        [*baseline_rule_sets, *(baseline_rule_sets[index] for index, *_ in probes)],
     )
 
 
@@ -2135,9 +2142,13 @@ def evaluated_comparison_report(
 ):
     fixture_count = len(fixtures)
     timing_reports = []
-    for (index, timeline), before_probes, after_probes in zip(
-        timelines, before_failures[fixture_count:], after_failures[fixture_count:], strict=True,
-    ):
+    observations = {
+        key: (before, after) for key, before, after in zip(
+            comparison_probes(timelines), before_failures[fixture_count:], after_failures[fixture_count:], strict=True,
+        )
+    }
+    for index, timeline in timelines:
+        before_probes, after_probes = observations[index, timeline.alertname, timeline.start, timeline.end]
         timing_report = build_timeline_report(timeline, before_probes, after_probes)
         add_timeline_provenance(
             timing_report, timeline.fixture, revisions, rule_paths, fixture_commit,
@@ -2327,9 +2338,49 @@ def timeline_probes(fixture, alertname, start, end, *, probe_from_zero=False, ti
     return probes, selected_groups, evaluation, evaluation_ticks
 
 
-def firing_offsets(mismatches, group_count):
+def validate_match_labels(value):
+    if not isinstance(value, dict) or not value:
+        raise ValueError("match_labels must be a nonempty object of exact alert labels")
+    for key, label_value in value.items():
+        if not valid_prometheus_name(key) or not isinstance(label_value, str) or not label_value:
+            raise ValueError("match_labels requires nonempty UTF-8 label names and string values")
+        if key in ("alertname", "__name__"):
+            raise ValueError(f"match_labels cannot select the reserved label {key!r}")
+        utf8_text(label_value, f"match_labels[{key!r}]")
+    return dict(sorted(value.items()))
+
+
+def parse_match_labels(arguments):
+    if not arguments:
+        return None
+    labels = {}
+    for argument in arguments:
+        key, separator, value = argument.partition("=")
+        if not separator:
+            raise ValueError("each match-label requires NAME=VALUE")
+        if key in labels:
+            raise ValueError(f"duplicate match-label name {key!r}")
+        labels[key] = value
+    return validate_match_labels(labels)
+
+
+def timeline_alert_label(check):
+    alertname = check["alertname"]
+    if not (labels := check.get("match_labels")):
+        return alertname
+    pairs = [f"{promql_label_name(key)}={promql_string_literal(value)}" for key, value in sorted(labels.items())]
+    return alertname + "{" + ",".join(pairs) + "}"
+
+
+def firing_offsets(mismatches, group_count, match_labels=None):
+    from timeline_labels import firing_labels_match
+
     offsets = [[] for _ in range(group_count)]
-    for group, _, offset in mismatches:
+    for group, alertname, offset in mismatches:
+        if match_labels is not None:
+            detail = mismatches[group, alertname, offset]
+            if not firing_labels_match(detail, alertname, match_labels):
+                continue
         offsets[group - 1].append(offset)
 
     for firing in offsets:
@@ -2448,10 +2499,25 @@ class TimelineReplay:
     deadline_groups: set[int]
     resolve_by: int | None = None
     max_refires: int | None = None
+    match_labels: dict[str, str] | None = None
+
+
+def has_positive_checkpoint(checkpoint, alertname, match_labels):
+    expected = checkpoint.get("exp_alerts")
+    if checkpoint["alertname"] != alertname or not isinstance(expected, list) or not expected:
+        return False
+    if match_labels is None:
+        return True
+    return any(
+        isinstance(alert, dict) and isinstance(labels := alert.get("exp_labels"), dict)
+        and match_labels.items() <= labels.items()
+        for alert in expected
+    )
 
 
 def prepare_timeline(
     fixture, alertname, start, end, max_delay, *, fire_by=None, resolve_by=None, max_refires=None, tick_budget=None,
+    match_labels=None,
 ):
     deadline_groups = set()
     if fire_by is not None and fire_by > end:
@@ -2465,22 +2531,19 @@ def prepare_timeline(
     if positive_checks:
         deadline_groups = {
             number for number, group in enumerate(fixture.data["tests"], start=1)
-            if any(
-                checkpoint["alertname"] == alertname
-                and isinstance(checkpoint.get("exp_alerts"), list) and checkpoint["exp_alerts"]
-                for checkpoint in group["alert_rule_test"]
-            )
+            if any(has_positive_checkpoint(checkpoint, alertname, match_labels) for checkpoint in group["alert_rule_test"])
         }
         if not deadline_groups:
             option = positive_checks[0]
-            raise ValueError(f"{fixture.path}: {option} requires at least one positive checkpoint for alert {alertname!r}")
+            selected = timeline_alert_label({"alertname": alertname, "match_labels": match_labels})
+            raise ValueError(f"{fixture.path}: {option} requires at least one positive checkpoint for alert {selected!r}")
     probes, group_numbers, evaluation, evaluation_ticks = timeline_probes(
         fixture, alertname, start, end, probe_from_zero=max_delay is not None or bool(deadline_groups),
         tick_budget=tick_budget,
     )
     return TimelineReplay(
         fixture, probes, group_numbers, evaluation, evaluation_ticks, alertname, start, end, max_delay,
-        fire_by, deadline_groups, resolve_by, max_refires,
+        fire_by, deadline_groups, resolve_by, max_refires, match_labels,
     )
 
 
@@ -2493,7 +2556,8 @@ def build_timeline_report(timeline, before, after):
     resolution_results = []
     refire_results = []
     for number, before_offsets, after_offsets in zip(
-        group_numbers, firing_offsets(before, len(group_numbers)), firing_offsets(after, len(group_numbers)), strict=True,
+        group_numbers, firing_offsets(before, len(group_numbers), timeline.match_labels),
+        firing_offsets(after, len(group_numbers), timeline.match_labels), strict=True,
     ):
         baseline = firing_timeline([offset for offset in before_offsets if offset >= start], evaluation)
         candidate = firing_timeline([offset for offset in after_offsets if offset >= start], evaluation)
@@ -2519,6 +2583,7 @@ def build_timeline_report(timeline, before, after):
         "schema_version": 1,
         "fixture_path": str(timeline.fixture.path),
         "alertname": timeline.alertname,
+        **({"match_labels": timeline.match_labels} if timeline.match_labels is not None else {}),
         "evaluation_interval_ms": evaluation,
         "start_offset_ms": start,
         "end_offset_ms": timeline.end,
@@ -2693,7 +2758,7 @@ def print_refire_gate(gate, end):
 
 def print_timeline_report(report, *, heading="##"):
     print(f"{heading} Prometheus alert firing timeline\n")
-    print(f"{markdown_code(report['alertname'])} in {markdown_code(report['fixture_path'])}.\n")
+    print(f"{markdown_code(timeline_alert_label(report))} in {markdown_code(report['fixture_path'])}.\n")
     commits = report.get("commits")
     if rule_paths := report.get("rule_files"):
         for side in ("before", "after"):
@@ -2772,6 +2837,8 @@ def timeline_main(argv):
         help="verify the fixture hash against this capture summary",
     )
     parser.add_argument("--alertname", required=True, help="alert name from the fixture's checkpoints")
+    parser.add_argument("--match-label", action="append", metavar="NAME=VALUE",
+                        help="require this exact final alert label at a firing tick (repeat for multiple labels)")
     parser.add_argument("--start", default="0s", metavar="DURATION", help="first offset to observe (default: 0s)")
     parser.add_argument("--end", required=True, metavar="DURATION", help="last offset to observe (inclusive)")
     parser.add_argument("--max-delay", metavar="DURATION", help="gate the first proposed firing against the baseline from 0s")
@@ -2797,6 +2864,7 @@ def timeline_main(argv):
         timeline = prepare_timeline(
             fixture, args.alertname, start, end, max_delay,
             fire_by=fire_by, resolve_by=resolve_by, max_refires=args.max_refires,
+            match_labels=parse_match_labels(args.match_label),
         )
         before_rules = comparison_rule_bytes(sources.before, args.rule_format)
         after_rules = comparison_rule_bytes(sources.after, args.rule_format)
@@ -2819,6 +2887,8 @@ def timeline_main(argv):
 def add_comparison_timeline_options(parser, source, *, path_type):
     parser.add_argument("--timeline-policy", type=Path, help="JSON file with one or more alert firing or recovery checks")
     parser.add_argument("--timeline-alertname", help="alert to check for firing or recovery")
+    parser.add_argument("--timeline-match-label", action="append", metavar="NAME=VALUE",
+                        help="select a timeline by exact final alert label (repeat for multiple labels)")
     parser.add_argument("--timeline-end", metavar="DURATION", help="last offset to observe for timing checks")
     parser.add_argument("--timeline-max-delay", metavar="DURATION", help="maximum allowed first-firing delay")
     parser.add_argument("--timeline-fire-by", metavar="DURATION", help="latest allowed first proposed firing from the test group start")
@@ -2834,7 +2904,7 @@ def add_comparison_timeline_options(parser, source, *, path_type):
 
 def comparison_timeline_index(parser, args, paths, selection, source):
     limits = (args.timeline_max_delay, args.timeline_fire_by, args.timeline_resolve_by, args.timeline_max_refires)
-    options = (args.timeline_alertname, args.timeline_end, *limits)
+    options = (args.timeline_alertname, args.timeline_end, args.timeline_match_label, *limits)
     if args.timeline_policy is not None and (any(option is not None for option in options) or selection is not None):
         parser.error("--timeline-policy cannot be combined with individual timeline options")
     if all(option is None for option in options) and selection is None:
@@ -2930,7 +3000,7 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
     positions = {source: index for index, source in enumerate(paths)}
     required = {"alertname", "end"}
     limits = {"max_delay", "fire_by", "resolve_by", "max_refires"}
-    allowed = required | limits | {"source"}
+    allowed = required | limits | {"source", "match_labels"}
     seen = set()
     timelines = []
     remaining_ticks = MAX_TIMELINE_TICKS
@@ -2955,7 +3025,8 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
                 raise ValueError("source is required when comparing multiple incidents")
             else:
                 index = 0
-            identity = (index, alertname)
+            match_labels = validate_match_labels(check["match_labels"]) if "match_labels" in check else None
+            identity = (index, alertname, tuple(match_labels.items()) if match_labels else ())
             if identity in seen:
                 raise ValueError(f"duplicate check for {alertname!r} in {paths[index]}")
             end = duration_ms(check["end"])
@@ -2968,6 +3039,7 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
             timeline = prepare_timeline(
                 fixtures[index], alertname, 0, end, max_delay,
                 fire_by=fire_by, resolve_by=resolve_by, max_refires=max_refires, tick_budget=remaining_ticks,
+                match_labels=match_labels,
             )
         except ValueError as exc:
             raise ValueError(f"{path}: check {number}: {exc}") from exc
@@ -2988,6 +3060,7 @@ def prepare_comparison_timelines(args, fixtures, index, paths, *, repo=None, com
     timeline = prepare_timeline(
         fixtures[index], args.timeline_alertname, 0, duration_ms(args.timeline_end), max_delay,
         fire_by=fire_by, resolve_by=resolve_by, max_refires=args.timeline_max_refires,
+        match_labels=parse_match_labels(args.timeline_match_label),
     )
     return ((index, timeline),), None
 

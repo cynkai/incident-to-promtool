@@ -60,6 +60,14 @@ if [[ "$source_count" -ne 1 ]]; then
 fi
 
 timeline_alertname=${INCIDENT_TIMELINE_ALERTNAME:-}
+timeline_label_arguments=()
+while IFS= read -r label; do
+    timeline_label_arguments+=(--timeline-match-label="$label")
+done < <(nonempty_path_lines "${INCIDENT_TIMELINE_MATCH_LABELS:-}")
+if [[ -n "${INCIDENT_TIMELINE_MATCH_LABELS:-}" && -z "${timeline_label_arguments[0]:-}" ]]; then
+    printf 'timeline-match-labels requires at least one NAME=VALUE pair.\n' >&2
+    exit 2
+fi
 timeline_end=${INCIDENT_TIMELINE_END:-}
 timeline_max_delay=${INCIDENT_TIMELINE_MAX_DELAY:-}
 timeline_fire_by=${INCIDENT_TIMELINE_FIRE_BY:-}
@@ -104,7 +112,8 @@ timeline_mode=disabled
 if [[ -n "$timeline_policy" ]]; then
     timeline_mode=policy
 fi
-if [[ -n "$timeline_alertname" || -n "$timeline_end" || -n "$timeline_max_delay" || -n "$timeline_fire_by" ||
+if [[ -n "$timeline_alertname" || -n "${timeline_label_arguments[0]:-}" || -n "$timeline_end" ||
+      -n "$timeline_max_delay" || -n "$timeline_fire_by" ||
       -n "$timeline_resolve_by" || -n "$timeline_max_refires" || -n "$timeline_fixture" || -n "$timeline_bundle" ]]; then
     if [[ "$timeline_mode" == policy ]]; then
         printf 'Provide timeline-policy or individual timeline inputs.\n' >&2
@@ -187,6 +196,7 @@ if [[ "$timeline_mode" == policy ]]; then
     comparison_arguments+=(--timeline-policy="$timeline_policy")
 elif [[ "$timeline_mode" == single ]]; then
     comparison_arguments+=(--timeline-alertname="$timeline_alertname" --timeline-end="$timeline_end")
+    comparison_arguments+=("${timeline_label_arguments[@]}")
     if [[ -n "$timeline_max_delay" ]]; then
         comparison_arguments+=(--timeline-max-delay="$timeline_max_delay")
     fi

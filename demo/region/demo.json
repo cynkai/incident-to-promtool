@@ -1,0 +1,19 @@
+{
+  "start": "2025-01-01T00:00:00Z",
+  "end": "2025-01-01T00:05:00Z",
+  "sample_interval": "1m",
+  "evaluation_interval": "1m",
+  "selectors": ["queue"],
+  "rule_files": ["after.rules.yml"],
+  "expectations": [
+    {"at": "0s", "alertname": "QueueBacklog", "alerts": []},
+    {
+      "at": "3m",
+      "alertname": "QueueBacklog",
+      "alerts": [
+        {"labels": {"region": "west"}},
+        {"labels": {"region": "east"}}
+      ]
+    }
+  ]
+}

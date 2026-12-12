@@ -1,0 +1,75 @@
+"""Read firing labels from promtool's empty-expectation alert probes."""
+
+from ast import literal_eval
+import re
+
+
+_INVALID = "could not read firing alert labels from the promtool timeline probe"
+_HEADER = re.compile(
+    r"(?:    name: (?s:.+),\n)?    alertname: (.+), time: (?:[0-9]+(?:ms|[smhdwy]))+, *"
+)
+# Prometheus prints label names outside the legacy grammar and all values
+# with strconv.Quote. Only pass a single validated quoted string to literal_eval.
+_QUOTED = r'"(?:[^"\\\x00-\x1f\x7f]|\\(?:["\\abfnrtv]|x[0-7][0-9a-fA-F]|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}))*"'
+_PAIR = re.compile(rf'([a-zA-Z_][a-zA-Z0-9_]*|{_QUOTED})=({_QUOTED})(, |$)')
+
+
+def _unquote(token):
+    if not token.startswith('"'):
+        return token
+    if "\\" not in token:
+        return token[1:-1]
+    try:
+        value = literal_eval(token)
+        value.encode("utf-8")
+    except (SyntaxError, ValueError, UnicodeError):
+        raise ValueError(_INVALID) from None
+    return value
+
+
+def _label_set(line, field):
+    start = f"              {field}:{{"
+    if not line.startswith(start) or not line.endswith("}"):
+        raise ValueError(_INVALID)
+    body = line[len(start):-1]
+    labels = {}
+    pos = 0
+    while pos < len(body):
+        pair = _PAIR.match(body, pos)
+        if not pair or (pair[3] and pair.end() == len(body)):
+            raise ValueError(_INVALID)
+        key = _unquote(pair[1])
+        if not key or key in labels:
+            raise ValueError(_INVALID)
+        labels[key] = _unquote(pair[2])
+        pos = pair.end()
+    return labels
+
+
+def firing_labels_match(detail, alertname, match_labels):
+    """Check a validated checkpoint failure, rejecting incomplete or unexpected diagnostics."""
+    header, _, body = detail.rpartition("\n        exp:[], \n        got:[\n")
+    match = _HEADER.fullmatch(header)
+    if not match or match[1] != alertname:
+        raise ValueError(_INVALID)
+    lines = body.split("\n")
+    if len(lines) < 4 or len(lines) % 3 != 1 or lines.pop() != "            ]":
+        raise ValueError(_INVALID)
+
+    matched = False
+    for pos in range(0, len(lines), 3):
+        index, actual, annotations = lines[pos:pos + 3]
+        if index != f"            {pos // 3}:":
+            raise ValueError(_INVALID)
+        labels = _label_set(actual, "Labels")
+        if labels.get("alertname") != alertname:
+            raise ValueError(_INVALID)
+        if pos + 3 < len(lines):
+            if not annotations.endswith(","):
+                raise ValueError(_INVALID)
+            annotations = annotations[:-1]
+        _label_set(annotations, "Annotations")
+        # A malformed later instance must invalidate the entire observation.
+        if match_labels.items() <= labels.items():
+            matched = True
+    return matched

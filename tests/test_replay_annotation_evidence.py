@@ -128,6 +128,18 @@ class ReplayAnnotationEvidenceTests(unittest.TestCase):
                     self.assertIn("group 1", message.lower())
         self.assertEqual(self.annotations(comparison([existing], [existing], "regressions")), ([], []))
 
+    def test_timing_annotation_identifies_the_failing_label_scope(self):
+        report = comparison()
+        report["timeline_policy"] = {"passed": False, "checks": [
+            {**timing(1000, 1000), "match_labels": {"region": "west"}},
+            {**timing(1000, 10_000), "match_labels": {"region": "east"}},
+        ]}
+        entries, _ = self.annotations(report)
+        (title, path, message), = entries
+        self.assertEqual((title, path), ("Alert timing failed", "checkout/" + PLAIN))
+        self.assertIn(ALERT + '{region="east"}', message)
+        self.assertNotIn("west", message)
+
     def test_timing_annotation_distinguishes_unobserved_firings(self):
         for before, after, deadline, observed, missing in (
             (None, 12_000, None, "12s", "baseline"),

@@ -162,6 +162,7 @@ class ActionLocalReplayTests(unittest.TestCase):
             1, INCIDENT_BUNDLES="\n".join(ARCHIVES), INCIDENT_BUNDLE_COVERAGE_POLICY=POLICY,
             INCIDENT_BEFORE_RULE_FILES=RULES, INCIDENT_AFTER_RULE_FILES=PROPOSED, INCIDENT_GATE="regressions",
             INCIDENT_TIMELINE_BUNDLE=ARCHIVES[1], INCIDENT_TIMELINE_ALERTNAME="PaymentErrorsHigh",
+            INCIDENT_TIMELINE_MATCH_LABELS="severity=page",
             INCIDENT_TIMELINE_END="10m", INCIDENT_TIMELINE_FIRE_BY="7m",
         )
         report = self.rerun(values, 1, self.clone)
@@ -170,6 +171,7 @@ class ActionLocalReplayTests(unittest.TestCase):
         self.assertEqual([bundle["path"] for bundle in report["bundles"]], list(ARCHIVES))
         self.assertFalse(report["bundle_coverage"]["passed"])
         self.assertEqual(report["timeline"]["bundle"]["path"], ARCHIVES[1])
+        self.assertEqual(report["timeline"]["match_labels"], {"severity": "page"})
 
     def test_successful_pinned_fixture_replays_after_branch_moves(self):
         values = self.run_action(

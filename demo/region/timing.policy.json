@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {"alertname": "QueueBacklog", "match_labels": {"region": "west"}, "end": "5m", "fire_by": "1m"},
+    {"alertname": "QueueBacklog", "match_labels": {"region": "east"}, "end": "5m", "fire_by": "1m"}
+  ]
+}

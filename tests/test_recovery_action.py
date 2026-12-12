@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PROMTOOL = shutil.which(os.environ.get("PROMTOOL", "promtool"))
 ALERT, FIXTURE = "PulseActive", "pulse.test.yml"
 REPEATED = "repeated pulse.test.yml"
+REGIONAL = "regional pulse.test.yml"
+TENANT = r"blue team's $zone=1\api"
 
 
 @unittest.skipUnless(PROMTOOL and shutil.which("git"), "Git and promtool are required for Action replay")
@@ -35,6 +37,21 @@ class RecoveryActionTests(unittest.TestCase):
         (cls.repo / FIXTURE).write_text(json.dumps(fixture), encoding="utf-8")
         fixture["tests"][0]["input_series"][0]["values"] = "0 1 1 0 1 0 1 0 0"
         (cls.repo / REPEATED).write_text(json.dumps(fixture), encoding="utf-8")
+        regions = {"west": "0 1 1 1", "east": "0 0 0 1"}
+        fixture["tests"][0] = {
+            "interval": "30s",
+            "input_series": [
+                {"series": f'pulse{{region="{region}",tenant={json.dumps(TENANT)}}}', "values": values}
+                for region, values in regions.items()
+            ],
+            "alert_rule_test": [
+                {"eval_time": "0s", "alertname": ALERT, "exp_alerts": []},
+                {"eval_time": "90s", "alertname": ALERT, "exp_alerts": [
+                    {"exp_labels": {"region": region, "tenant": TENANT}} for region in regions
+                ]},
+            ],
+        }
+        (cls.repo / REGIONAL).write_text(json.dumps(fixture), encoding="utf-8")
         policy = {"schema_version": 1, "checks": [
             {"alertname": ALERT, "end": "4m", "fire_by": "1m", "resolve_by": "3m", "max_refires": 0},
         ]}
@@ -109,6 +126,37 @@ class RecoveryActionTests(unittest.TestCase):
             for expected in (ALERT, "group 1", "120s", "150s", "180s", "90s"):
                 self.assertIn(expected, text)
         self.assert_failure_replays(values)
+
+    def test_scoped_deadline_fails_for_east_and_replays_literal_labels(self):
+        timing = {
+            "INCIDENT_FIXTURE": REGIONAL, "INCIDENT_TIMELINE_ALERTNAME": ALERT,
+            "INCIDENT_TIMELINE_END": "90s", "INCIDENT_TIMELINE_FIRE_BY": "1m",
+        }
+        aggregate, _, _ = self.action(0, **timing)
+        self.assertEqual(aggregate["timeline-passed"], "true")
+        values, annotations, preview = self.action(
+            1, compact=True, INCIDENT_TIMELINE_MATCH_LABELS=f"region=east\r\n\r\ntenant={TENANT}\n", **timing,
+        )
+        self.assertEqual((values["newly-failed"], values["timeline-passed"]), ("0", "false"))
+        report = json.loads(Path(values["json-report-path"]).read_bytes())
+        self.assertTrue(report["gate"]["passed"])
+        self.assertEqual(report["timeline"]["match_labels"], {"region": "east", "tenant": TENANT})
+        annotation, = annotations
+        self.assertIn("file=checkout/" + REGIONAL, annotation)
+        self.assertIn('region="east"', annotation)
+        self.assertIn('region="east"', preview)
+        self.assert_failure_replays(values)
+
+    def test_match_labels_require_individual_timing_inputs(self):
+        for options, diagnostic in (
+            ({"INCIDENT_TIMELINE_MATCH_LABELS": "region=east"}, "timeline-alertname"),
+            ({"INCIDENT_TIMELINE_MATCH_LABELS": "region=east", "INCIDENT_TIMELINE_POLICY": "timing.json"},
+             "timeline-policy"),
+            ({"INCIDENT_TIMELINE_MATCH_LABELS": " \r\n\t"}, "timeline-match-labels"),
+        ):
+            with self.subTest(options=options):
+                _, _, error = self.action(2, **options)
+                self.assertIn(diagnostic, error)
 
     def test_policy_accepts_recovery_at_the_deadline(self):
         values, annotations, _ = self.action(0, INCIDENT_TIMELINE_POLICY="timing.json")

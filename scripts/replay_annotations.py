@@ -6,7 +6,7 @@ from pathlib import Path
 from action_annotations import (
     ANNOTATION_LIMIT, checkout_prefix, committed_location, emit_error, log_excerpt, working_location,
 )
-from incident_to_promtool import as_duration, coverage_failures, coverage_passed, timeline_passed
+from incident_to_promtool import as_duration, coverage_failures, coverage_passed, timeline_alert_label, timeline_passed
 
 
 def checkpoint_findings(report):
@@ -98,7 +98,7 @@ def timing_findings(report):
         if timeline_passed(check):
             continue
         end = as_duration(check["end_offset_ms"])
-        reasons = [f"Alert {log_excerpt(check['alertname'], 300)}."]
+        reasons = [f"Alert {log_excerpt(timeline_alert_label(check), 300)}."]
         if (delay := check.get("gate")) and not delay["passed"]:
             reasons.append(delay_failure(delay, end))
         if (deadline := check.get("deadline_gate")) and not deadline["passed"]:

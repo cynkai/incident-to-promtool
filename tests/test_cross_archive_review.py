@@ -107,6 +107,35 @@ class CrossArchiveReviewTests(unittest.TestCase):
             self.assertIn(text, markdown)
         self.assertCountEqual([p.name for p in self.root.iterdir()], [first, last])
 
+    def test_review_distinguishes_scopes_and_rejects_duplicate_or_invalid_labels(self):
+        fixtures = [("incident.yml", None)]
+        report = comparison(fixtures, "strict")
+        check = {
+            "fixture_path": "incident.yml", "alertname": "Queue", "start_offset_ms": 0, "end_offset_ms": 60_000,
+            "groups": [{"group": 1, "after": {"first_firing_offset_ms": 60_000}}],
+            "deadline_gate": {
+                "mode": "fire-by", "fire_by_ms": 60_000, "passed": True, "checked_groups": 1,
+                "groups": [{"group": 1, "status": "passed", "after_first_firing_offset_ms": 60_000}],
+            },
+        }
+        west = {"region": "west", "tenant": "a|b"}
+        east = {**west, "region": "east"}
+        checks = [{**check, "match_labels": labels} for labels in (west, east)]
+        report["timeline_policy"] = {"passed": True, "checks": checks}
+        self.write_archive("first.zip", fixtures=fixtures)
+        args = ["last.zip", "--explain", "--also-passed", "first.zip"]
+        self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+        review = self.cli(*args).decode()
+        self.assertIn("Policy 2/2 checks passed", review)
+        self.assertNotIn("a|b", review)
+        for region in ("west", "east"):
+            self.assertIn(f'Queue{{region="{region}",tenant="a|b"}}', unescape(review))
+        for invalid in (None, {}, {"region": []}, dict(reversed(list(west.items())))):
+            with self.subTest(invalid=invalid):
+                checks[1]["match_labels"] = invalid
+                self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+                self.cli(*args, status=2)
+
     def test_repeated_earlier_archives_preserve_cli_order_and_duplicate_rule_slots(self):
         archives = ["z-first.zip", "a-second.zip", "final.zip"]
         rules = [RULES[0], RULES[1], RULES[0]]

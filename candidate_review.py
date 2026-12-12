@@ -7,6 +7,7 @@ import math
 from candidate_archive import open_candidate_archive, select_candidate
 from candidate_reports import TIMING_REQUIREMENTS
 from fixture_inputs import checked_sha256, inventory_from_report, reject_constant, unique_object
+from incident_to_promtool import validate_match_labels
 
 
 def finite_float(value):
@@ -95,9 +96,11 @@ def fixture_digests(report, fixtures):
 
 
 def validate_timeline(check, paths, *, policy=False):
-    if text_label(check["fixture_path"], "timeline fixture path") not in paths:
+    fixture = text_label(check["fixture_path"], "timeline fixture path")
+    if fixture not in paths:
         raise ValueError("timeline fixture path is missing from the comparison")
-    text_label(check["alertname"], "timeline alertname")
+    alertname = text_label(check["alertname"], "timeline alertname")
+    labels = validate_match_labels(check["match_labels"]) if "match_labels" in check else {}
     start = number(check["start_offset_ms"], "timeline start")
     end = number(check["end_offset_ms"], "timeline end", start)
     groups = set()
@@ -145,6 +148,7 @@ def validate_timeline(check, paths, *, policy=False):
                 raise ValueError(f"{label} group {group_id} exceeds its recorded limit")
         if number(gate["checked_groups"], "checked_groups", 1) != len(checked_groups):
             raise ValueError(f"{label} checked_groups is inconsistent with its recorded groups")
+    return fixture, alertname, tuple(labels.items())
 
 
 def checked_comparison(document, gate):
@@ -162,8 +166,12 @@ def checked_comparison(document, gate):
     if "timeline_policy" in report:
         policy = report["timeline_policy"]
         passed(policy, "timeline policy")
+        seen = set()
         for check in rows(policy["checks"], "timeline policy checks"):
-            validate_timeline(check, paths, policy=True)
+            identity = validate_timeline(check, paths, policy=True)
+            if identity in seen:
+                raise ValueError("duplicate timeline policy check for the same fixture, alert and labels")
+            seen.add(identity)
     if "bundle_coverage" in report:
         coverage = report["bundle_coverage"]
         passed(coverage, "bundle coverage")

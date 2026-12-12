@@ -5,7 +5,8 @@ from xml.etree import ElementTree
 
 from incident_to_promtool import (
     TIMELINE_GATE_KEYS, XML_INVALID, as_duration, comparison_junit_suites, format_refire_count,
-    format_timeline_shift, markdown_code, refire_result, resolution_result, serialize_junit, timeline_passed,
+    format_timeline_shift, markdown_code, refire_result, resolution_result, serialize_junit,
+    timeline_alert_label, timeline_passed,
 )
 
 TIMING_REQUIREMENTS = {
@@ -75,7 +76,7 @@ def first_timing_blocker(comparison):
             else:
                 observation = f"{group['after_refires']} observed. {refire_result(group)}"
             return (
-                markdown_code(check["fixture_path"]), markdown_code(check["alertname"]),
+                markdown_code(check["fixture_path"]), markdown_code(timeline_alert_label(check)),
                 group["group"] if group is not None else "—", f"{label} {limit}", observation,
             )
     return None
@@ -155,6 +156,7 @@ def print_timing_observations(candidates):
                     refire_counts[number] = f"{before} → {after}"
                     results[number].append(f"Max refires {gate['max_refires']} — {refire_result(group)}")
             window = f"{as_duration(check['start_offset_ms'])}–{as_duration(check['end_offset_ms'])}"
+            alert = markdown_code(timeline_alert_label(check))
             for group in check["groups"]:
                 offsets = (group[side]["first_firing_offset_ms"] for side in ("before", "after"))
                 observed = [as_duration(offset) if offset is not None else "Not observed" for offset in offsets]
@@ -163,7 +165,7 @@ def print_timing_observations(candidates):
                 if has_refires:
                     observed.append(refire_counts.get(group["group"], "Not checked"))
                 table_row([
-                    markdown_code(candidate["name"]), markdown_code(check["fixture_path"]), markdown_code(check["alertname"]),
+                    markdown_code(candidate["name"]), markdown_code(check["fixture_path"]), alert,
                     group["group"], window, *observed, "<br>".join(results[group["group"]]) or "Not checked",
                 ])
 

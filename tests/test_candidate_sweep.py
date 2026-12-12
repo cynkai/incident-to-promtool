@@ -57,6 +57,17 @@ class CandidateSweepTests(unittest.TestCase):
         return cli(directory or self.source, "compare-candidates", *CHECKS, "--before", rules, *options,
                    "--promtool", promtool, "--json-report", self.machine, "--junit-report", self.junit)
 
+    def test_label_filter_uses_the_swept_alert_for_observations_and_blockers(self):
+        result = self.compare(["--vary-alert", ALERT, "--keep-firing-for", "0s", "--keep-firing-for", "1m",
+                               "--timeline-match-label", "queue=payments"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(self.machine.read_bytes())
+        self.assertEqual(report["sweep"]["passing_values"], ["1m"])
+        for candidate in report["candidates"]:
+            self.assertEqual(candidate["comparison"]["timeline"]["match_labels"], {"queue": "payments"})
+        # Both candidates have observations, but only the 0s hold has a blocker.
+        self.assertEqual(result.stdout.count(ALERT + '{queue="payments"}'), 3)
+
     def test_queue_sweep_matches_independent_rule_replays_without_changing_sources(self):
         values = ["0s", "1m", "2m", "4m"]
         options = ["--vary-alert", ALERT, *(arg for value in values for arg in ("--keep-firing-for", value))]

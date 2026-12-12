@@ -569,6 +569,8 @@ jobs:
               --matrix "$RUNNER_TEMP/otel-replay/incident.matrix.json" --require-metric system.cpu.utilization
             "$cli" demo --group-order --output-dir "$RUNNER_TEMP/group-order-replay" > "$smoke/group-order.md"
             cmp "$smoke/group-order.md" "$checkout/demo/group_order/review.md"
+            "$cli" demo --region --output-dir "$RUNNER_TEMP/region-replay" > "$smoke/region.md"
+            cmp "$smoke/region.md" "$checkout/demo/region/review.md"
             "$cli" demo --recovery --output-dir "queue recovery" > "$smoke/recovery.md"
             grep -Fx '| held | 3/3 | 120s | 300s | Late |' "$smoke/recovery.md"
             test -s "queue recovery/review.xml"
@@ -989,6 +991,53 @@ jobs:
         with:
           name: group-order-replay
           path: ${{ runner.temp }}/group-order-replay
+          if-no-files-found: error
+
+      - name: Generate the two-region fixture for the Action
+        run: |
+          python3 incident_to_promtool.py demo/region/demo.json \
+            --matrix demo/region/incident.matrix.json --output queue.test.yml
+      - name: Detect a late east alert while west still fires on time
+        id: region-deadline
+        continue-on-error: true
+        uses: ./
+        with:
+          fixture: queue.test.yml
+          before-ref: HEAD
+          before-rule-files: demo/region/before.rules.yml
+          after-rule-files: demo/region/after.rules.yml
+          timeline-alertname: QueueBacklog
+          timeline-match-labels: region=east
+          timeline-end: 5m
+          timeline-fire-by: 1m
+          promtool-path: ${{ runner.temp }}/promtool
+      - name: Verify the scoped timing failure and both passing checkpoints
+        env:
+          OUTCOME: ${{ steps.region-deadline.outcome }}
+          TIMING: ${{ steps.region-deadline.outputs.timeline-passed }}
+          REPORT: ${{ steps.region-deadline.outputs.json-report-path }}
+        run: |
+          [[ "$OUTCOME" == failure && "$TIMING" == false ]]
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report = json.loads(Path(os.environ["REPORT"]).read_bytes())
+          assert report["gate"]["passed"]
+          assert report["summary"]["before"] == report["summary"]["after"] == {"matched": 2, "total": 2}
+          check = report["timeline"]
+          assert check["match_labels"] == {"region": "east"}
+          group, = check["deadline_gate"]["groups"]
+          assert group["status"] == "late" and group["after_first_firing_offset_ms"] == 180_000
+          PY
+
+      - name: Save the region timing replay
+        if: github.event_name == 'push' && matrix.version == '3.11.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: region-replay
+          path: ${{ runner.temp }}/region-replay
           if-no-files-found: error
 
       - name: Save the tested Python packages

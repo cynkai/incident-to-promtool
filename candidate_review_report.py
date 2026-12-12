@@ -1,7 +1,7 @@
 """Render one candidate's recorded comparisons across passing archives."""
 
 from candidate_reports import TIMING_REQUIREMENTS, timeline_checks, verdict
-from incident_to_promtool import as_duration, markdown_code, resolution_result, timeline_passed
+from incident_to_promtool import as_duration, markdown_code, resolution_result, timeline_alert_label, timeline_passed
 
 
 def code(value):
@@ -49,7 +49,7 @@ def timing_row(stage, check):
                            f"{count} {'refire' if count == 1 else 'refires'}")
         observations.append(f"Group {number} — {', '.join(details)}")
     fixture = code(check["fixture_path"])
-    alert = code(check["alertname"])
+    alert = code(timeline_alert_label(check))
     window = f"{as_duration(check['start_offset_ms'])}–{as_duration(check['end_offset_ms'])}"
     return (f"| {stage} | {fixture}<br>{alert} | {window} | {', '.join(limits) or 'Observed only'} "
             f"| {'<br>'.join(observations) or 'No groups recorded'} |")
