@@ -95,6 +95,46 @@ def fixture_digests(report, fixtures):
     return digests
 
 
+def validate_quiet_group(check, group, row, limit):
+    # Comparisons record the full timeline from zero. Count the intersection
+    # with the quiet window without expanding untrusted intervals into ticks.
+    step = number(check["evaluation_interval_ms"], "evaluation interval", 1)
+    end = check["end_offset_ms"]
+    if check["start_offset_ms"] != 0 or limit > end or end % step:
+        raise ValueError("quiet window is outside the recorded timeline")
+    for side in ("before", "after"):
+        observation = group[side]
+        intervals = observation["firing_intervals"]
+        if not isinstance(intervals, list):
+            raise ValueError("firing intervals must be an array")
+        earliest_start = 0
+        total = ticks = 0
+        for interval in intervals:
+            begin = number(interval["start_offset_ms"], "interval start", earliest_start)
+            finish = number(interval["end_offset_ms"], "interval end", begin)
+            if finish > end or begin % step or finish % step:
+                raise ValueError("invalid firing interval in quiet check")
+            # Two intervals require a non-firing tick between them.
+            earliest_start = finish + 2 * step
+            total += (finish - begin) // step + 1
+            if begin <= limit:
+                ticks += (min(finish, limit) - begin) // step + 1
+        first = intervals[0]["start_offset_ms"] if intervals else None
+        observed = observation["first_firing_offset_ms"]
+        recorded = row[f"{side}_first_firing_offset_ms"]
+        if observed is not None:
+            number(observed, "first firing")
+        if recorded is not None:
+            number(recorded, "quiet window first firing")
+        if (number(observation["firing_ticks"], "firing ticks") != total
+                or observed != first
+                or number(row[f"{side}_firing_ticks"], "quiet window firing ticks") != ticks
+                or recorded != (first if ticks else None)):
+            raise ValueError("quiet check disagrees with the recorded firing intervals")
+        if side == "after" and ticks:
+            raise ValueError("candidate fired during the recorded quiet window")
+
+
 def validate_timeline(check, paths, *, policy=False):
     fixture = text_label(check["fixture_path"], "timeline fixture path")
     if fixture not in paths:
@@ -103,12 +143,12 @@ def validate_timeline(check, paths, *, policy=False):
     labels = validate_match_labels(check["match_labels"]) if "match_labels" in check else {}
     start = number(check["start_offset_ms"], "timeline start")
     end = number(check["end_offset_ms"], "timeline end", start)
-    groups = set()
+    groups = {}
     for group in rows(check["groups"], "timeline groups"):
         group_id = number(group["group"], "timeline group", 1)
         if group_id in groups:
             raise ValueError("duplicate timeline group")
-        groups.add(group_id)
+        groups[group_id] = group
         first = group["after"]["first_firing_offset_ms"]
         if first is not None and number(first, "candidate first firing", start) > end:
             raise ValueError("candidate first firing is outside the observed window")
@@ -132,20 +172,44 @@ def validate_timeline(check, paths, *, policy=False):
                 raise ValueError(f"{label} refers to a duplicate or unknown timeline group")
             seen.add(group_id)
             if key == "gate" and row["status"] == "no_baseline":
+                if "quiet_gate" in check and groups[group_id]["before"]["first_firing_offset_ms"] is not None:
+                    raise ValueError("delay check omits a recorded baseline firing")
                 continue
             if row["status"] != "passed":
                 raise ValueError(f"{label} group {group_id} did not pass")
             checked_groups.add(group_id)
+            if key == "quiet_gate":
+                validate_quiet_group(check, groups[group_id], row, limit)
+                continue
             if key == "gate":
                 observed = row["first_firing_delta_ms"]
                 if type(observed) is not int:
                     raise ValueError("firing shift must be an integer")
+                if "quiet_gate" in check:
+                    before, after = (groups[group_id][side]["first_firing_offset_ms"] for side in ("before", "after"))
+                    if before is None or after is None or observed != after - before:
+                        raise ValueError("firing shift disagrees with the recorded firing intervals")
             else:
                 field = {"deadline_gate": "after_first_firing_offset_ms", "resolution_gate": "after_resolved_offset_ms",
                          "refire_gate": "after_refires"}[key]
                 observed = number(row[field], field)
+                if "quiet_gate" in check:
+                    # A later, required firing must actually follow the quiet window.
+                    intervals = groups[group_id]["after"]["firing_intervals"]
+                    if not intervals:
+                        raise ValueError(f"{label} requires a firing after the quiet window")
+                    if key == "deadline_gate":
+                        expected = intervals[0]["start_offset_ms"]
+                    elif key == "resolution_gate":
+                        expected = intervals[-1]["end_offset_ms"] + check["evaluation_interval_ms"]
+                    else:
+                        expected = len(intervals) - 1
+                    if observed != expected or (key == "resolution_gate" and observed > end):
+                        raise ValueError(f"{label} disagrees with the recorded firing intervals")
             if observed > limit:
                 raise ValueError(f"{label} group {group_id} exceeds its recorded limit")
+        if key == "quiet_gate" and checked_groups != groups.keys():
+            raise ValueError("quiet check must cover every selected timeline group")
         if number(gate["checked_groups"], "checked_groups", 1) != len(checked_groups):
             raise ValueError(f"{label} checked_groups is inconsistent with its recorded groups")
     return fixture, alertname, tuple(labels.items())

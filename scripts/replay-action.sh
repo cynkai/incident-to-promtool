@@ -71,6 +71,7 @@ fi
 timeline_end=${INCIDENT_TIMELINE_END:-}
 timeline_max_delay=${INCIDENT_TIMELINE_MAX_DELAY:-}
 timeline_fire_by=${INCIDENT_TIMELINE_FIRE_BY:-}
+timeline_quiet_through=${INCIDENT_TIMELINE_QUIET_THROUGH:-}
 timeline_resolve_by=${INCIDENT_TIMELINE_RESOLVE_BY:-}
 timeline_max_refires=${INCIDENT_TIMELINE_MAX_REFIRES:-}
 timeline_fixture=${INCIDENT_TIMELINE_FIXTURE:-}
@@ -113,7 +114,7 @@ if [[ -n "$timeline_policy" ]]; then
     timeline_mode=policy
 fi
 if [[ -n "$timeline_alertname" || -n "${timeline_label_arguments[0]:-}" || -n "$timeline_end" ||
-      -n "$timeline_max_delay" || -n "$timeline_fire_by" ||
+      -n "$timeline_max_delay" || -n "$timeline_fire_by" || -n "$timeline_quiet_through" ||
       -n "$timeline_resolve_by" || -n "$timeline_max_refires" || -n "$timeline_fixture" || -n "$timeline_bundle" ]]; then
     if [[ "$timeline_mode" == policy ]]; then
         printf 'Provide timeline-policy or individual timeline inputs.\n' >&2
@@ -129,8 +130,9 @@ if [[ -n "$timeline_alertname" || -n "${timeline_label_arguments[0]:-}" || -n "$
     fi
     if [[ ! "$timeline_alertname" =~ [^[:space:]] || ! "$timeline_end" =~ [^[:space:]] ||
           ( ! "$timeline_max_delay" =~ [^[:space:]] && ! "$timeline_fire_by" =~ [^[:space:]] &&
+            ! "$timeline_quiet_through" =~ [^[:space:]] &&
             ! "$timeline_resolve_by" =~ [^[:space:]] && ! "$timeline_max_refires" =~ [^[:space:]] ) ]]; then
-        printf 'Provide timeline-alertname, timeline-end, and at least one of timeline-max-delay, timeline-fire-by, timeline-resolve-by or timeline-max-refires.\n' >&2
+        printf 'Provide timeline-alertname, timeline-end, and at least one of timeline-max-delay, timeline-fire-by, timeline-quiet-through, timeline-resolve-by or timeline-max-refires.\n' >&2
         exit 2
     fi
     timeline_mode=single
@@ -202,6 +204,9 @@ elif [[ "$timeline_mode" == single ]]; then
     fi
     if [[ -n "$timeline_fire_by" ]]; then
         comparison_arguments+=(--timeline-fire-by="$timeline_fire_by")
+    fi
+    if [[ -n "$timeline_quiet_through" ]]; then
+        comparison_arguments+=(--timeline-quiet-through="$timeline_quiet_through")
     fi
     if [[ -n "$timeline_resolve_by" ]]; then
         comparison_arguments+=(--timeline-resolve-by="$timeline_resolve_by")

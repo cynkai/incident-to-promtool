@@ -2,6 +2,7 @@ name: Payment replay demo
 run-name: >-
   ${{ inputs.scenario == 'kubernetes' && 'Check a redeployed Kubernetes payment alert'
   || inputs.scenario == 'routing' && 'Replay payment on-call routes'
+  || inputs.scenario == 'quiet' && 'Catch a false alarm and compare four queue alert holds'
   || inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)'
   || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline')
   || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario)
@@ -17,6 +18,7 @@ on:
         default: firing
         options:
           - firing
+          - quiet
           - recovery
           - flapping
           - sweep
@@ -157,7 +159,7 @@ jobs:
 
   queue:
     name: Replay payment queue ${{ inputs.scenario }}
-    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep' || inputs.scenario == 'holdout' }}
+    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep' || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -176,10 +178,32 @@ jobs:
             --output-dir "$RUNNER_TEMP/queue-replay" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install the YAML parser for varying alert rules
-        if: ${{ inputs.scenario == 'sweep' || inputs.scenario == 'holdout' }}
+        if: ${{ inputs.scenario == 'sweep' || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' }}
         run: |
           python3 -m venv "$RUNNER_TEMP/queue-sweep-venv"
           "$RUNNER_TEMP/queue-sweep-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
+
+      - name: Find the holds that ignore the spike and meet the firing deadline
+        if: ${{ inputs.scenario == 'quiet' }}
+        shell: bash
+        run: |
+          cli=("$RUNNER_TEMP/queue-sweep-venv/bin/python" "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          results="$RUNNER_TEMP/queue-replay"
+          "${cli[@]}" demo --quiet --output-dir "$results" --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
+          cd "$results"
+          status=0
+          "${cli[@]}" compare-candidates queue.test.yml --capture-summary capture.json --before before.rules.yml \
+            --vary-alert QueueBacklog --for 0s --for 1m --for 2m --for 3m \
+            --timeline-end 8m --timeline-quiet-through 4m --timeline-fire-by 7m \
+            --promtool "$RUNNER_TEMP/promtool" --export-passing passing-rules.zip --include-evidence \
+            --json-report holds.json --junit-report holds.xml > holds.md || status=$?
+          test "$status" = 1
+          cmp holds.md "$GITHUB_WORKSPACE/demo/quiet/holds.md"
+          for hold in 1m 2m; do
+            "${cli[@]}" export-candidate passing-rules.zip --candidate "$hold" --explain > /dev/null
+          done
+          printf '\n' >> "$GITHUB_STEP_SUMMARY"
+          cat holds.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Train on two backlogs and verify the winner on a held-out spike
         if: ${{ inputs.scenario == 'holdout' }}

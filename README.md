@@ -7,6 +7,7 @@ Replay past incidents before merging changes to Prometheus alert rules or Alertm
 | What are you changing? | Read a sample report | Run the replay |
 | --- | --- | --- |
 | A Prometheus alert rule | [See which rule meets the seven-minute deadline](demo/payment-rule-review.md) | [Run the payment rule demo](#install-the-cli-from-github) |
+| An alert’s `for` duration | [See a false alarm despite 3/3 passing checkpoints](demo/quiet/review.md) | [Check the quiet period](#catch-a-false-alarm-between-checkpoints) |
 | An alert shared by several regions | [See how one region hides a late page in another](demo/region/review.md) | [Check alert timing by region](#check-alert-timing-by-region) |
 | An alert built on OpenTelemetry metrics | [See the firing alert point to the wrong cluster](demo/otel/review.md) | [Replay the CPU alert](#replay-an-opentelemetry-cpu-alert) |
 | An alert that reads a recording rule | [See why the queue alert fires one minute late](demo/group_order/review.md) | [Replay rule group order](#replay-rule-group-order) |
@@ -21,7 +22,7 @@ With Python 3.10+ and `promtool` 3.9+ on your `PATH`, run these commands from an
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.17.0.zip'
+python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'
 incident-to-promtool demo --output-dir payment-demo
 ```
 
@@ -60,6 +61,43 @@ To try a hold time in a fork, open **Actions → Payment replay demo → Run wor
 To check when an alert clears, run `incident-to-promtool demo --recovery`. Two queue alerts fire on time and pass every checkpoint. One clears at **3m**, while the other stays active past a **4m** deadline. Add `--output-dir queue-replay` to keep the samples, rules, and reports. [Recovery example](#경보-해제-기한)
 
 To test alert flapping, run `incident-to-promtool demo --flapping`. Of the three bundled rules, the **2m** `keep_firing_for` setting avoids a second firing and clears by **9m**. [Flapping example](#경보-재발화-횟수-제한)
+
+### Catch a false alarm between checkpoints
+
+Removing `for: 2m` from `QueueBacklog` still passes **3/3 checkpoints**. Both rules are quiet at **0m** and **4m** and firing at **7m**. The candidate also fires at **2m** during a brief spike. [Read the replay report](demo/quiet/review.md)
+
+```sh
+incident-to-promtool demo --quiet --output-dir quiet-demo
+cd quiet-demo
+incident-to-promtool compare queue.test.yml --before before.rules.yml --after after.rules.yml \
+  --capture-summary capture.json --timeline-alertname QueueBacklog --timeline-end 8m \
+  --timeline-quiet-through 4m --timeline-fire-by 7m
+```
+
+The demo exits **0** when it reproduces the false alarm. The comparison exits **1** because of the spike at **2m**. Remove `--timeline-quiet-through 4m` and the same comparison passes. When the sustained backlog starts at **5m**, the candidate fires again. The baseline first fires at **7m**.
+
+The check covers every evaluation from **0s** through **4m** inclusive, even before `--start`. If any matching candidate alert fires, the check fails. Pending alerts and baseline firings do not affect the verdict.
+
+| Where to run the check | How to check for unexpected firings through 4m |
+| --- | --- |
+| `timeline` | `--quiet-through 4m` |
+| `compare`, `compare-candidates`, `compare-bundle` | `--timeline-quiet-through 4m` |
+| Timing policy | `"quiet_through": "4m"` |
+| GitHub Action | `timeline-quiet-through: '4m'` |
+
+Every test group with a checkpoint for the alert participates, including groups that expect no firings. A missing rule also stays quiet. To verify that the rule still fires later, include a positive checkpoint and a firing deadline. Leave at least one evaluation after the quiet period and at or before the deadline. With one-minute evaluations, `--quiet-through 1m --fire-by 90s` leaves no such tick and exits **2**.
+
+**Which hold time works?** On this trace, `for: 1m` and `for: 2m` ignore the spike and fire at **6m** and **7m** respectively. A three-minute hold misses the deadline by one minute. [Compare all four holds](demo/quiet/holds.md)
+
+In a fork, choose **Payment replay demo → Run workflow → quiet**. The `payment-queue-quiet` artifact includes the replay, the four comparisons and `passing-rules.zip` with both passing rules and their evidence. With the [sweep extra](#try-your-own-alert-hold-times) installed, run the same comparison inside `quiet-demo`. The sweep exits **1** because two candidates fail.
+
+```sh
+incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json --before before.rules.yml \
+  --vary-alert QueueBacklog --for 0s --for 1m --for 2m --for 3m \
+  --timeline-end 8m --timeline-quiet-through 4m --timeline-fire-by 7m \
+  --export-passing passing-rules.zip --include-evidence
+incident-to-promtool export-candidate passing-rules.zip --candidate 1m --explain
+```
 
 ### Check alert timing by region
 
@@ -121,7 +159,7 @@ Replay a payment page and a warning before changing who handles them. The exampl
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.17.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -155,7 +193,7 @@ Open `combined.json` or `combined.junit.xml` to see both failures on the payment
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.17.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
   --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
   --output-dir queue-review --save-passing --include-evidence
@@ -250,7 +288,7 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 ```yaml
 - name: Verify reviewed payment rule
-  uses: cynkai/incident-to-promtool/check-current@v0.17.0
+  uses: cynkai/incident-to-promtool/check-current@v0.18.0
   with:
     archive: review/holdout-passing.zip
     rules: rules/payment-queue.yml
@@ -639,7 +677,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.17.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.18.0
         id: routes
         with:
           before: alertmanager.yml
@@ -665,7 +703,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.17.0`. Use `@v0.17` to follow patch releases in the 0.17 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.18.0`. Use `@v0.18` to follow patch releases in the 0.18 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -768,7 +806,7 @@ Use the same archive in CI after rendering the manifests.
 
 ```yaml
 - name: Check rendered payment alert
-  uses: cynkai/incident-to-promtool/check-current@v0.17.0
+  uses: cynkai/incident-to-promtool/check-current@v0.18.0
   with:
     archive: review/passing-rules.zip
     rules: rendered/payment.yaml
@@ -801,7 +839,7 @@ A Kubernetes `v1/List` or `PrometheusRuleList` with `items: []` supplies zero ru
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
-git clone --branch v0.17.0 https://github.com/cynkai/incident-to-promtool.git
+git clone --branch v0.18.0 https://github.com/cynkai/incident-to-promtool.git
 cd incident-to-promtool
 bash scripts/demo.sh
 ```
@@ -814,7 +852,7 @@ Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule p
 
 ### Check a rule change in CI
 
-Use `timeline` to compare an alert across Git revisions. The GitHub Action can enforce firing and recovery deadlines, first-firing delay limits, and a maximum number of re-firings from a committed policy. [GitHub Action timing policy](#발화-지연-정책)
+Use `timeline` to compare an alert across Git revisions. The GitHub Action can enforce quiet periods, firing and recovery deadlines, first-firing delay limits, and a maximum number of re-firings from a committed policy. [GitHub Action timing policy](#발화-지연-정책)
 
 When a rule change fails replay, GitHub Checks shows the alert and the failed checkpoint, timing limit or sample coverage check. The report includes a replay command pinned to the same Git commits. If CI generated the fixture, set `archive-working-inputs: 'true'` and save `replay.sh` and `working-inputs.zip` together. From a clone with the recorded commits, run `sh /path/to/replay.sh` to reproduce the check with the original samples. [Pull request checks](#github-actions에서-pr-검사) · [Save CI-generated fixtures](#ci에서-생성한-입력까지-보관하기)
 
@@ -822,7 +860,7 @@ Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a 
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.17.0.zip'`.
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'`.
 
 장애 구간의 시계열과 팀이 정한 알람 기대 동작으로 `promtool` 테스트 파일을 만듭니다. 같은 데이터에서 기존 룰과 수정 룰을 비교해 PR에 붙일 Markdown 리포트를 만들고, 테스트 파일을 커밋해 이후 변경에도 같은 검사를 실행할 수 있습니다.
 
@@ -966,7 +1004,7 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.17.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'
 incident-to-promtool demo --flapping --output-dir queue-sweep
 cd queue-sweep
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
@@ -1140,7 +1178,28 @@ python3 incident_to_promtool.py timeline demo/generated/after.test.yml \
 
 종료 코드는 게이트 없이 보고를 완료했거나 게이트를 통과했을 때 `0`, 게이트 실패 `1`, 입력 또는 실행 오류 `2`입니다.
 
-`compare`, `compare-candidates`, `compare-bundle`에서 체크포인트와 타임라인을 함께 검사하려면 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-fire-by`, `--timeline-resolve-by`, `--timeline-max-refires` 중 필요한 조건을 지정합니다. 입력이 여러 개면 테스트 파일은 `--timeline-fixture`, 번들은 `--timeline-bundle`로 선택합니다. 여러 검사는 `--timeline-policy`로 구성할 수 있습니다. [발화 지연 정책](#발화-지연-정책)
+`compare`, `compare-candidates`, `compare-bundle`에서 체크포인트와 타임라인을 함께 검사하려면 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-quiet-through`, `--timeline-fire-by`, `--timeline-resolve-by`, `--timeline-max-refires` 중 필요한 조건을 지정합니다. 입력이 여러 개면 테스트 파일은 `--timeline-fixture`, 번들은 `--timeline-bundle`로 선택합니다. 여러 검사는 `--timeline-policy`로 구성할 수 있습니다. [발화 지연 정책](#발화-지연-정책)
+
+#### 체크포인트 사이의 오탐 검사
+
+`QueueBacklog`에서 `for: 2m`을 제거해도 0분과 4분에는 발화하지 않고 7분에는 발화해 체크포인트 3개를 모두 통과합니다. 하지만 수정 룰은 2분에 큐가 잠깐 밀렸을 때도 한 번 발화합니다. 5분부터 부하가 이어지면 수정 룰은 5분에 다시 발화하고 기준 룰은 7분에 처음 발화합니다. [오탐 검사 보고서](demo/quiet/review.md)
+
+```sh
+incident-to-promtool demo --quiet --output-dir quiet-demo
+cd quiet-demo
+incident-to-promtool timeline queue.test.yml --before before.rules.yml --after after.rules.yml \
+  --alertname QueueBacklog --start 5m --end 8m --quiet-through 4m --fire-by 7m
+```
+
+데모는 오탐을 재현하면 종료 코드 `0`을 반환합니다. 위 `timeline` 명령은 5분부터 타임라인을 표시해도 0초부터 4분까지 양끝을 포함한 모든 평가 시점을 검사합니다. 2분에 발화한 기록이 있어 종료 코드는 `1`입니다. [체크포인트와 함께 검사하는 명령](#catch-a-false-alarm-between-checkpoints)
+
+해당 경보의 체크포인트가 있는 모든 테스트 그룹을 검사합니다. 발화를 기대하는 체크포인트가 없어도 됩니다. 지정한 라벨에 맞는 수정 룰의 경보가 하나라도 발화하면 실패합니다. 대기 상태(`pending`)와 기준 룰의 발화는 판정에 영향을 주지 않습니다. JSON의 `quiet_gate.groups`에서 그룹별 최초 발화 시각과 발화한 평가 시점 수를 확인할 수 있습니다.
+
+룰이 없어도 이 검사는 통과할 수 있습니다. 이후 부하가 지속될 때 경보가 울리는지 확인하려면 발화를 기대하는 체크포인트와 `--fire-by`를 함께 지정합니다. `--quiet-through`는 `--end` 이하여야 하며 `--fire-by`와 함께 쓸 때는 그 기한보다 일러야 합니다. 정책에는 `"quiet_through": "4m"`, GitHub Action에는 `timeline-quiet-through: '4m'`을 사용합니다.
+
+평가 주기가 1분이면 `--quiet-through 1m --fire-by 90s`는 두 조건을 만족하는 평가 시점이 없어 종료 코드 `2`를 반환합니다. 해제 기한을 함께 설정한다면 발화 후 해제를 관측할 평가 시점도 하나 더 필요합니다.
+
+이 예제에서 대기 시간 `for`를 1분과 2분으로 두면 오탐 없이 각각 6분과 7분에 발화합니다. 3분으로 두면 8분에 울려 기한을 넘깁니다. 포크에서 **Payment replay demo → Run workflow → quiet**를 선택하면 `payment-queue-quiet`에 네 후보의 비교 결과와 통과한 두 규칙을 담은 `passing-rules.zip`이 저장됩니다. [대기 시간별 결과](demo/quiet/holds.md)
 
 #### 최초 발화 기한
 
@@ -1308,7 +1367,7 @@ jobs:
           persist-credentials: false
       - name: Compare alert rules
         id: compare
-        uses: cynkai/incident-to-promtool@v0.17.0
+        uses: cynkai/incident-to-promtool@v0.18.0
         with:
           fixtures: |
             tests/fixtures/payment.test.yml
@@ -1419,7 +1478,7 @@ CI가 생성한 `replay.sh`와 복사 가능한 재실행 명령에도 파일별
 
 #### PR에서 최초 발화 지연 검사
 
-`timeline-alertname`, `timeline-end`와 함께 최초 발화 지연(`timeline-max-delay`), 발화 기한(`timeline-fire-by`), 해제 기한(`timeline-resolve-by`), 재발화 한도(`timeline-max-refires`) 중 하나 이상을 설정합니다. `fixture` 또는 `fixtures`에서는 `timeline-fixture`, `bundle` 또는 `bundles`에서는 `timeline-bundle`로 대상을 선택합니다. 입력이 하나면 그 파일을 기본으로 선택합니다. 여러 개면 해당 선택 옵션이 필요합니다. 선택할 때는 입력에 적은 경로를 그대로 사용합니다.
+`timeline-alertname`, `timeline-end`와 함께 최초 발화 지연(`timeline-max-delay`), 오탐 검사(`timeline-quiet-through`), 발화 기한(`timeline-fire-by`), 해제 기한(`timeline-resolve-by`), 재발화 한도(`timeline-max-refires`) 중 하나 이상을 설정합니다. `fixture` 또는 `fixtures`에서는 `timeline-fixture`, `bundle` 또는 `bundles`에서는 `timeline-bundle`로 대상을 선택합니다. 입력이 하나면 그 파일을 기본으로 선택합니다. 여러 개면 해당 선택 옵션이 필요합니다. 선택할 때는 입력에 적은 경로를 그대로 사용합니다.
 
 체크포인트 검사에서 읽은 테스트와 룰을 사용해 `0s`부터 `timeline-end`까지 발화 상태를 관측합니다. `timeline-end`는 선택한 테스트의 평가 간격에 맞춥니다. 선택한 체크포인트 게이트(`strict` 또는 `regressions`)와 지정한 타임라인 조건을 모두 통과하면 단계가 성공합니다.
 
@@ -1457,7 +1516,7 @@ Markdown은 체크포인트 결과와 발화 타임라인을 함께 보여줍니
 }
 ```
 
-입력이 하나면 `source`를 생략할 수 있습니다. 여러 개면 각 검사에 명령이나 액션에 지정한 테스트 또는 ZIP 경로를 그대로 적습니다. 같은 `source`와 `alertname`도 `match_labels`가 다르면 여러 번 검사할 수 있습니다. 예를 들어 `"match_labels": {"region": "east"}`로 동부를 지정합니다. 각 검사에는 `max_delay`, `fire_by`, `resolve_by`, `max_refires` 중 하나 이상을 지정합니다. `max_refires`에는 0 이상의 정수를 사용합니다. `end`는 해당 테스트의 평가 시점에 맞추고 발화·해제 기한은 `end` 이하로 지정합니다. `max_delay`에는 `0s`도 사용할 수 있습니다. 전체 정책은 룰 버전마다 최대 10,000개의 평가 시점을 사용할 수 있습니다.
+입력이 하나면 `source`를 생략할 수 있습니다. 여러 개면 각 검사에 명령이나 액션에 지정한 테스트 또는 ZIP 경로를 그대로 적습니다. 같은 `source`와 `alertname`도 `match_labels`가 다르면 여러 번 검사할 수 있습니다. 예를 들어 `"match_labels": {"region": "east"}`로 동부를 지정합니다. 각 검사에는 `max_delay`, `quiet_through`, `fire_by`, `resolve_by`, `max_refires` 중 하나 이상을 지정합니다. `max_refires`에는 0 이상의 정수를 사용합니다. `end`는 해당 테스트의 평가 시점에 맞추고 발화·해제 기한은 `end` 이하로 지정합니다. [오탐 검사](#체크포인트-사이의-오탐-검사)의 `quiet_through`는 `end` 이하여야 하며 `fire_by`와 함께 사용하면 `fire_by`보다 빨라야 합니다. `max_delay`에는 `0s`도 사용할 수 있습니다. 전체 정책은 룰 버전마다 최대 10,000개의 평가 시점을 사용할 수 있습니다.
 
 `compare`에서 `--fixture-ref`를 사용하면 그 커밋에서 정책을 읽습니다. Git의 `compare-bundle`은 `--bundle-ref`에서, Action의 번들 비교는 `before-ref`에서 정책을 읽습니다. 이때 정책과 `source` 경로는 저장소 루트 기준입니다. 나머지 경우에는 로컬 파일 경로를 사용합니다.
 
@@ -1476,7 +1535,7 @@ python3 incident_to_promtool.py compare \
 ```yaml
 - name: Compare alert rules and timing policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.17.0
+  uses: cynkai/incident-to-promtool@v0.18.0
   with:
     fixtures: |
       tests/fixtures/payment-timeout.test.yml
@@ -1504,7 +1563,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - id: verify
-        uses: cynkai/incident-to-promtool/verify-bundle@v0.17.0
+        uses: cynkai/incident-to-promtool/verify-bundle@v0.18.0
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
@@ -1538,7 +1597,7 @@ jobs:
 ```yaml
 - name: Compare alert rules from bundles
   id: compare
-  uses: cynkai/incident-to-promtool@v0.17.0
+  uses: cynkai/incident-to-promtool@v0.18.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -1883,7 +1942,7 @@ python3 incident_to_promtool.py compare-bundle tests/fixtures/payment-baseline.z
 
 ##### 번들의 최초 발화 지연 검사
 
-`compare-bundle`에서 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-fire-by`, `--timeline-resolve-by`, `--timeline-max-refires` 중 하나 이상을 지정하면 체크포인트 검사에서 검증한 테스트와 룰로 지정한 타임라인 조건을 검사합니다. ZIP에 보관한 기준 룰과 외부 기준 룰 모두 사용할 수 있습니다.
+`compare-bundle`에서 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-quiet-through`, `--timeline-fire-by`, `--timeline-resolve-by`, `--timeline-max-refires` 중 하나 이상을 지정하면 체크포인트 검사에서 검증한 테스트와 룰로 지정한 타임라인 조건을 검사합니다. ZIP에 보관한 기준 룰과 외부 기준 룰 모두 사용할 수 있습니다.
 
 ```sh
 python3 incident_to_promtool.py compare-bundle demo/generated/payment-baseline.zip \
@@ -1947,7 +2006,7 @@ GitHub Actions는 `before-ref`에서 ZIP과 정책을 읽습니다. 아래 예�
 ```yaml
 - name: Compare alert rules and bundle coverage policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.17.0
+  uses: cynkai/incident-to-promtool@v0.18.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip

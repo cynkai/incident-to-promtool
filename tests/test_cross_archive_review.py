@@ -136,6 +136,47 @@ class CrossArchiveReviewTests(unittest.TestCase):
                 self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
                 self.cli(*args, status=2)
 
+    def test_quiet_gate_must_cover_all_groups_and_agree_with_firing_intervals(self):
+        report = comparison([("incident.yml", None)], "strict")
+        before = {"first_firing_offset_ms": 0, "firing_ticks": 3,
+                  "firing_intervals": [{"start_offset_ms": 0, "end_offset_ms": 120_000}]}
+        after = {"first_firing_offset_ms": 120_000, "firing_ticks": 1,
+                 "firing_intervals": [{"start_offset_ms": 120_000, "end_offset_ms": 120_000}]}
+        row = {"group": 1, "status": "passed", "before_first_firing_offset_ms": 0, "before_firing_ticks": 2,
+               "after_first_firing_offset_ms": None, "after_firing_ticks": 0}
+        gate = {"mode": "quiet-through", "quiet_through_ms": 60_000, "passed": True, "checked_groups": 1,
+                "groups": [row]}
+        group = {"group": 1, "before": before, "after": after}
+        check = {"fixture_path": "incident.yml", "alertname": "Queue", "start_offset_ms": 0,
+                 "evaluation_interval_ms": 60_000, "end_offset_ms": 120_000, "groups": [group], "quiet_gate": gate}
+        report["timeline_policy"] = {"passed": True, "checks": [check]}
+        self.write_archive("first.zip")
+        args = ["last.zip", "--explain", "--also-passed", "first.zip"]
+        self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+        self.assertIn(b"Quiet through 60s", self.cli(*args))
+        fired = {**row, "after_firing_ticks": 2, "after_first_firing_offset_ms": 0}
+        impossible = {"mode": "fire-by", "fire_by_ms": 61_000, "passed": True, "checked_groups": 1,
+                      "groups": [{"group": 1, "status": "passed", "after_first_firing_offset_ms": 61_000}]}
+        false_delay = {"mode": "max-delay", "max_delay_ms": 0, "passed": True, "checked_groups": 1,
+                       "groups": [{"group": 1, "status": "passed", "first_firing_delta_ms": 0}]}
+        split = {**before, "firing_intervals": [{"start_offset_ms": 0, "end_offset_ms": 60_000},
+                                                 {"start_offset_ms": 120_000, "end_offset_ms": 120_000}]}
+        for invalid in (
+            {"groups": [{**group, "before": split}]},
+            {"groups": [group, {**group, "group": 2}]},
+            {"deadline_gate": impossible},
+            {"gate": false_delay},
+            {"quiet_gate": {**gate, "quiet_through_ms": 180_000}},
+            {"quiet_gate": {**gate, "groups": [{**row, "before_firing_ticks": 1}]}},
+            {"quiet_gate": {**gate, "groups": [{**row, "after_first_firing_offset_ms": 0}]}},
+            {"groups": [{**group, "after": before}]},
+            {"groups": [{**group, "after": before}], "quiet_gate": {**gate, "groups": [fired]}},
+        ):
+            with self.subTest(invalid=invalid):
+                report["timeline_policy"]["checks"] = [{**check, **invalid}]
+                self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+                self.cli(*args, status=2)
+
     def test_repeated_earlier_archives_preserve_cli_order_and_duplicate_rule_slots(self):
         archives = ["z-first.zip", "a-second.zip", "final.zip"]
         rules = [RULES[0], RULES[1], RULES[0]]

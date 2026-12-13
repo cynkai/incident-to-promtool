@@ -50,7 +50,7 @@ inputs:
     description: Show up to ten GitHub error annotations for failed checkpoint, timing, and sample coverage checks.
     default: 'true'
   timeline-alertname:
-    description: Alert name for the timing gate. Provide with timeline-end and at least one of timeline-max-delay, timeline-fire-by, timeline-resolve-by or timeline-max-refires.
+    description: Alert name for the timing gate. Provide with timeline-end and at least one of timeline-max-delay, timeline-fire-by, timeline-quiet-through, timeline-resolve-by or timeline-max-refires.
     required: false
   timeline-match-labels:
     description: Newline-separated NAME=VALUE pairs. Only alert instances matching every pair count toward the timing gate. Use with timeline-alertname.
@@ -63,6 +63,9 @@ inputs:
     required: false
   timeline-fire-by:
     description: Latest allowed evaluation offset for the proposed rule's first firing, such as 5m.
+    required: false
+  timeline-quiet-through:
+    description: Require the proposed alert to stay quiet at every evaluation from 0s through this offset, inclusive.
     required: false
   timeline-resolve-by:
     description: Latest allowed evaluation offset for the proposed alert to resolve and stay clear through timeline-end, such as 8m.
@@ -77,7 +80,7 @@ inputs:
     description: Choose the timing gate bundle by its exact ZIP path. Required for the timing gate when comparing multiple bundles.
     required: false
   timeline-policy:
-    description: Path to a JSON policy for multiple alert firing and resolution checks. Provide it as the only timing input.
+    description: Path to a JSON policy for multiple alert timing checks. Provide it as the only timing input.
     required: false
   repo-path:
     description: Checkout directory, relative to the workflow workspace if not absolute.
@@ -144,6 +147,7 @@ runs:
         INCIDENT_TIMELINE_END: ${{ inputs.timeline-end }}
         INCIDENT_TIMELINE_MAX_DELAY: ${{ inputs.timeline-max-delay }}
         INCIDENT_TIMELINE_FIRE_BY: ${{ inputs.timeline-fire-by }}
+        INCIDENT_TIMELINE_QUIET_THROUGH: ${{ inputs.timeline-quiet-through }}
         INCIDENT_TIMELINE_RESOLVE_BY: ${{ inputs.timeline-resolve-by }}
         INCIDENT_TIMELINE_MAX_REFIRES: ${{ inputs.timeline-max-refires }}
         INCIDENT_TIMELINE_FIXTURE: ${{ inputs.timeline-fixture }}

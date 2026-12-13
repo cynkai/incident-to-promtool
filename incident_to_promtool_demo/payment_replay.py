@@ -61,6 +61,19 @@ def verify_region_demo(workspace, status):
         raise ValueError("expected both checkpoints to pass and only the east region to miss the firing deadline")
 
 
+def verify_quiet_demo(workspace, status):
+    report = json.loads((workspace / "review.json").read_bytes())
+    timeline = report["timeline"]
+    quiet = timeline["quiet_gate"]
+    group, = quiet["groups"]
+    if (status != 1 or not report["gate"]["passed"]
+            or any(report["summary"][side] != {"matched": 3, "total": 3} for side in ("before", "after"))
+            or not timeline["deadline_gate"]["passed"] or quiet["passed"]
+            or group["before_firing_ticks"] != 0 or group["after_firing_ticks"] != 1
+            or group["after_first_firing_offset_ms"] != 120_000):
+        raise ValueError("expected both rules to pass all three checkpoints and only the candidate to fire at 2m")
+
+
 def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
@@ -88,6 +101,8 @@ def demo_main(argv):
                       help="replay an alert that depends on a recording rule and must fire on the first high sample")
     mode.add_argument("--region", action="store_true",
                       help="check a queue alert in two regions and succeed when only the east region fires late")
+    mode.add_argument("--quiet", action="store_true",
+                      help="catch a brief false alarm between two quiet checkpoints despite meeting the firing deadline")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -157,7 +172,13 @@ def demo_main(argv):
 
                 return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
             inputs = SAMPLES
-            if args.region:
+            if args.quiet:
+                fixture = "queue.test.yml"
+                timing = [*deadline_options("QueueBacklog", "8m", "7m"), "--timeline-quiet-through", "4m"]
+                status = run_rule_replay(workspace, sample_files().joinpath("quiet"), promtool, fixture, timing)
+                verify_quiet_demo(workspace, status)
+                status = 0
+            elif args.region:
                 fixture = "queue.test.yml"
                 inputs = (*SAMPLES, "timing.policy.json")
                 status = run_rule_replay(workspace, sample_files().joinpath("region"), promtool, fixture,

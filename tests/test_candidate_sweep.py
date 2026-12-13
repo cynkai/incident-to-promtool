@@ -68,6 +68,31 @@ class CandidateSweepTests(unittest.TestCase):
         # Both candidates have observations, but only the 0s hold has a blocker.
         self.assertEqual(result.stdout.count(ALERT + '{queue="payments"}'), 3)
 
+    def test_quiet_window_blocks_only_the_early_sweep_value_and_survives_export(self):
+        args = [FIXTURE, "--before", RULES, "--promtool", PROMTOOL, "--timeline-end", "12m",
+                "--timeline-quiet-through", "1m", "--timeline-fire-by", "2m",
+                "--timeline-match-label", "queue=payments", "--include-evidence"]
+        result = cli(self.source, "compare-candidates", *args, "--vary-alert", ALERT, "--for", "0s", "--for", "1m",
+                     "--json-report", self.machine, "--junit-report", self.junit, "--export-passing", "passing.zip")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(self.machine.read_bytes())
+        self.assertEqual(report["sweep"]["passing_values"], ["1m"])
+        for row in report["candidates"]:
+            self.assertEqual(row["comparison"]["summary"]["after"], {"matched": 3, "total": 3})
+            self.assertTrue(row["comparison"]["timeline"]["deadline_gate"]["passed"])
+        self.assertIn("| Quiet through 60s | First fired at 60s (1 firing tick) |", result.stdout)
+        self.assertIn("Quiet through 60s — Stayed quiet", result.stdout)
+        failure, = ElementTree.parse(self.junit).findall(".//testcase[failure]")
+        self.assertIn("for=0s", failure.get("classname"))
+        self.assertIn('queue="payments"', failure.get("name"))
+
+        replay = cli(self.source, "compare-candidates", *args, "--timeline-alertname", ALERT,
+                     "--from-passing", "passing.zip", "--export-passing", "replay.zip")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        review = cli(self.source, "export-candidate", "replay.zip", "--explain", "--also-passed", "passing.zip")
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertEqual(review.stdout.count("quiet through 60s, first observed firing at 120s"), 2)
+
     def test_queue_sweep_matches_independent_rule_replays_without_changing_sources(self):
         values = ["0s", "1m", "2m", "4m"]
         options = ["--vary-alert", ALERT, *(arg for value in values for arg in ("--keep-firing-for", value))]

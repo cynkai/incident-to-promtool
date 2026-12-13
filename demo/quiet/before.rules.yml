@@ -1,0 +1,6 @@
+groups:
+  - name: checkout
+    rules:
+      - alert: QueueBacklog
+        expr: queue > 100
+        for: 2m

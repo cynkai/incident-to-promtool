@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROMTOOL = shutil.which(os.environ.get("PROMTOOL", "promtool"))
 ALERT, FIXTURE = "PulseActive", "pulse.test.yml"
 REPEATED = "repeated pulse.test.yml"
+QUIET = "quiet pulse.test.yml"
 REGIONAL = "regional pulse.test.yml"
 TENANT = r"blue team's $zone=1\api"
 
@@ -37,6 +38,14 @@ class RecoveryActionTests(unittest.TestCase):
         (cls.repo / FIXTURE).write_text(json.dumps(fixture), encoding="utf-8")
         fixture["tests"][0]["input_series"][0]["values"] = "0 1 1 0 1 0 1 0 0"
         (cls.repo / REPEATED).write_text(json.dumps(fixture), encoding="utf-8")
+        fixture["tests"][0] = {
+            "interval": "30s",
+            "input_series": [{"series": 'pulse{region="east"}', "values": "0 1 0 0 0 0"}],
+            "alert_rule_test": [
+                {"eval_time": offset, "alertname": ALERT, "exp_alerts": []} for offset in ("0s", "150s")
+            ],
+        }
+        (cls.repo / QUIET).write_text(json.dumps(fixture), encoding="utf-8")
         regions = {"west": "0 1 1 1", "east": "0 0 0 1"}
         fixture["tests"][0] = {
             "interval": "30s",
@@ -56,6 +65,11 @@ class RecoveryActionTests(unittest.TestCase):
             {"alertname": ALERT, "end": "4m", "fire_by": "1m", "resolve_by": "3m", "max_refires": 0},
         ]}
         (cls.repo / "timing.json").write_text(json.dumps(policy), encoding="utf-8")
+        regional_policy = {"schema_version": 1, "checks": [
+            {"alertname": ALERT, "end": "90s", "quiet_through": "30s", "fire_by": "90s",
+             "match_labels": {"region": region}} for region in ("east", "west")
+        ]}
+        (cls.repo / "regional.json").write_text(json.dumps(regional_policy), encoding="utf-8")
         rule = f"groups:\n- name: pulse\n  rules:\n  - alert: {ALERT}\n    expr: pulse > 0\n"
         (cls.repo / "rules.yml").write_text(rule, encoding="utf-8")
 
@@ -146,6 +160,48 @@ class RecoveryActionTests(unittest.TestCase):
         self.assertIn('region="east"', annotation)
         self.assertIn('region="east"', preview)
         self.assert_failure_replays(values)
+
+    def test_quiet_only_gate_catches_a_pulse_between_passing_checkpoints(self):
+        timing = {
+            "INCIDENT_FIXTURE": QUIET, "INCIDENT_TIMELINE_ALERTNAME": ALERT,
+            "INCIDENT_TIMELINE_END": "150s", "INCIDENT_TIMELINE_MATCH_LABELS": "region=east",
+        }
+        passed, annotations, _ = self.action(0, INCIDENT_TIMELINE_QUIET_THROUGH="0s", **timing)
+        self.assertEqual((passed["timeline-passed"], annotations), ("true", []))
+        values, annotations, preview = self.action(1, compact=True, INCIDENT_TIMELINE_QUIET_THROUGH="1m", **timing)
+        self.assertEqual((values["newly-failed"], values["timeline-passed"]), ("0", "false"))
+        report = json.loads(Path(values["json-report-path"]).read_bytes())
+        self.assertEqual(report["summary"]["after"], {"matched": 2, "total": 2})
+        annotation, = annotations
+        self.assertIn("file=checkout/" + QUIET, annotation)
+        for text in (annotation, preview):
+            for expected in ('PulseActive{region="east"}', "quiet through 60s", "group 1", "first fired at 30s",
+                             "2 firing ticks"):
+                self.assertIn(expected, text)
+        self.assertIn("--timeline-quiet-through=1m", Path(values["replay-script-path"]).read_text())
+        self.assert_failure_replays(values)
+
+    def test_quiet_policy_reports_only_the_region_firing_at_the_boundary(self):
+        values, annotations, preview = self.action(
+            1, compact=True, INCIDENT_FIXTURE=REGIONAL, INCIDENT_TIMELINE_POLICY="regional.json",
+        )
+        self.assertEqual(values["timeline-passed"], "false")
+        annotation, = annotations
+        for text in (annotation, preview):
+            self.assertIn('region="west"', text)
+            self.assertNotIn('region="east"', text)
+            self.assertIn("quiet through 30s", text)
+            self.assertIn("1 firing tick in the quiet window", text)
+        self.assert_failure_replays(values)
+
+    def test_quiet_input_requires_an_individual_timeline(self):
+        for options, diagnostic in (
+            ({}, "timeline-alertname"),
+            ({"INCIDENT_TIMELINE_POLICY": "timing.json"}, "timeline-policy"),
+        ):
+            with self.subTest(options=options):
+                _, _, error = self.action(2, INCIDENT_TIMELINE_QUIET_THROUGH="0s", **options)
+                self.assertIn(diagnostic, error)
 
     def test_match_labels_require_individual_timing_inputs(self):
         for options, diagnostic in (

@@ -1,5 +1,7 @@
 ## Prometheus alert comparison
 
+**Overall result — Failed** (alert timing)
+
 Verified SHA-256 against capture summaries for 1 fixture(s).
 
 Gate `strict`: **Passed**

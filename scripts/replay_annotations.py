@@ -59,6 +59,15 @@ def deadline_failure(gate, end):
     return detail + f"candidate first fired at {as_duration(group['after_first_firing_offset_ms'])}."
 
 
+def quiet_failure(gate):
+    group = next(row for row in gate["groups"] if row["status"] != "passed")
+    limit = as_duration(gate["quiet_through_ms"])
+    first = as_duration(group["after_first_firing_offset_ms"])
+    ticks = group["after_firing_ticks"]
+    return (f"Stay quiet through {limit}. In group {group['group']}, candidate first fired at {first} "
+            f"({ticks} firing {'tick' if ticks == 1 else 'ticks'} in the quiet window).")
+
+
 def resolution_failure(gate, end):
     group = next(row for row in gate["groups"] if row["status"] != "passed")
     limit = as_duration(gate["resolve_by_ms"])
@@ -103,6 +112,8 @@ def timing_findings(report):
             reasons.append(delay_failure(delay, end))
         if (deadline := check.get("deadline_gate")) and not deadline["passed"]:
             reasons.append(deadline_failure(deadline, end))
+        if (quiet := check.get("quiet_gate")) and not quiet["passed"]:
+            reasons.append(quiet_failure(quiet))
         if (resolution := check.get("resolution_gate")) and not resolution["passed"]:
             reasons.append(resolution_failure(resolution, end))
         if (refires := check.get("refire_gate")) and not refires["passed"]:

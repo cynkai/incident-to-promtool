@@ -12,7 +12,7 @@ sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent)]
 from incident_to_promtool import (
     as_duration, coverage_failures, markdown_code, markdown_text, timeline_alert_label, timeline_passed,
 )
-from replay_annotations import emit_replay_annotations, refire_failure, resolution_failure
+from replay_annotations import emit_replay_annotations, quiet_failure, refire_failure, resolution_failure
 from replay_command import write_replay_script
 from step_summary import REPORT_OUTPUTS, append_step_summary, excerpt, fit_summary
 
@@ -59,6 +59,8 @@ def failure_examples(report):
             if (deadline := check.get("deadline_gate")) and not deadline["passed"]:
                 limits.append(f"fire by {as_duration(deadline['fire_by_ms'])}")
             detail = f" ({', '.join(limits)})." if limits else "."
+            if (quiet := check.get("quiet_gate")) and not quiet["passed"]:
+                detail += " " + quiet_failure(quiet)
             if (resolution := check.get("resolution_gate")) and not resolution["passed"]:
                 detail += " " + resolution_failure(resolution, as_duration(check["end_offset_ms"]))
             if (refires := check.get("refire_gate")) and not refires["passed"]:

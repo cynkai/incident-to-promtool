@@ -40,7 +40,10 @@ def timing_row(stage, check):
     for group in check["groups"]:
         number = group["group"]
         first = group["after"]["first_firing_offset_ms"]
-        details = [f"first observed firing at {as_duration(first)}" if first is not None else "no firing observed"]
+        details = []
+        if quiet := check.get("quiet_gate"):
+            details.append(f"quiet through {as_duration(quiet['quiet_through_ms'])}")
+        details.append(f"first observed firing at {as_duration(first)}" if first is not None else "no firing observed")
         if number in resolutions:
             details.append(resolution_result(resolutions[number]).lower())
         if number in refires:
@@ -65,6 +68,7 @@ def render_candidate_review(review):
     ]
     fixtures = []
     timing = []
+    has_quiet = False
     for index, stage in enumerate(stages, 1):
         comparison = stage["comparison"]
         counts = comparison["summary"]["after"]
@@ -75,7 +79,9 @@ def render_candidate_review(review):
         lines.append(f"| {index} | {code(stage['archive'])} | {result} | {matched(counts)} | {timing_summary(comparison)} |")
         for fixture in comparison["fixtures"]:
             fixtures.append(f"| {index} | {code(fixture['path'])} | {matched(fixture['after'])} |")
-        timing.extend(timing_row(index, check) for check in timeline_checks(comparison))
+        for check in timeline_checks(comparison):
+            timing.append(timing_row(index, check))
+            has_quiet |= "quiet_gate" in check
 
     lines.extend(["", "### Fixtures", "", "| Stage | Incident fixture | Candidate checkpoints matched |",
                   "| ---: | --- | ---: |", *fixtures, ""])
@@ -90,8 +96,10 @@ def render_candidate_review(review):
     if missing := overlap["unverified_count"]:
         lines.append(f"{missing} fixture {'entry lacks' if missing == 1 else 'entries lack'} a recorded SHA-256.")
     if timing:
+        span = ("Quiet checks cover every evaluation from 0s through the stated quiet limit, inclusive."
+                if has_quiet else "Timing gates evaluate from 0s through the window's end.")
         lines.extend(["", "### Candidate timing", "",
-                      "First firing is shown within each window. Timing gates evaluate from 0s through the window's end.", "",
+                      f"First firing is shown within each window. {span}", "",
                       "| Stage | Fixture and alert | Observation window | Configured limits | Candidate observations |",
                       "| ---: | --- | --- | --- | --- |", *timing])
     lines.extend(["", "### Rule files in replay order", ""])

@@ -129,6 +129,8 @@ class BundleCoveragePolicyIntegrationTests(unittest.TestCase):
         self.assertEqual(report["gate"], {"mode": "strict", "passed": checkpoint_passed})
         self.assertEqual(coverage["max_gap_ms"], limit)
         self.assertIs(coverage["passed"], all(passed for _, passed in checks))
+        if checkpoint_passed and not coverage["passed"]:
+            self.assertIn("sample coverage", result.stdout.splitlines()[2])
         self.assertEqual([
             (check["path"], check["coverage"]["gate"]["passed"]) for check in coverage["checks"]
         ], checks)

@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 
 from incident_to_promtool import (
     TIMELINE_GATE_KEYS, XML_INVALID, as_duration, comparison_junit_suites, format_refire_count,
-    format_timeline_shift, markdown_code, refire_result, resolution_result, serialize_junit,
+    format_timeline_shift, markdown_code, quiet_result, refire_result, resolution_result, serialize_junit,
     timeline_alert_label, timeline_passed,
 )
 
@@ -14,6 +14,7 @@ TIMING_REQUIREMENTS = {
     "deadline_gate": ("Fire by", "fire_by_ms"),
     "resolution_gate": ("Resolve by", "resolve_by_ms"),
     "refire_gate": ("Max refires", "max_refires"),
+    "quiet_gate": ("Quiet through", "quiet_through_ms"),
 }
 
 
@@ -73,6 +74,8 @@ def first_timing_blocker(comparison):
                 observation = f"First fired at {as_duration(group['after_first_firing_offset_ms'])}"
             elif key == "resolution_gate":
                 observation = resolution_result(group)
+            elif key == "quiet_gate":
+                observation = quiet_result(group)
             else:
                 observation = f"{group['after_refires']} observed. {refire_result(group)}"
             return (
@@ -155,6 +158,10 @@ def print_timing_observations(candidates):
                     after = format_refire_count(group["after_refires"])
                     refire_counts[number] = f"{before} → {after}"
                     results[number].append(f"Max refires {gate['max_refires']} — {refire_result(group)}")
+            if gate := check.get("quiet_gate"):
+                limit = as_duration(gate["quiet_through_ms"])
+                for group in gate["groups"]:
+                    results[group["group"]].append(f"Quiet through {limit} — {quiet_result(group)}")
             window = f"{as_duration(check['start_offset_ms'])}–{as_duration(check['end_offset_ms'])}"
             alert = markdown_code(timeline_alert_label(check))
             for group in check["groups"]:
