@@ -195,15 +195,22 @@ jobs:
           "${cli[@]}" compare-candidates queue.test.yml --capture-summary capture.json --before before.rules.yml \
             --vary-alert QueueBacklog --for 0s --for 1m --for 2m --for 3m \
             --timeline-end 8m --timeline-quiet-through 4m --timeline-fire-by 7m \
-            --promtool "$RUNNER_TEMP/promtool" --export-passing passing-rules.zip --include-evidence \
+            --promtool "$RUNNER_TEMP/promtool" --export-passing passing-rules.zip --include-evidence --include-baseline \
             --json-report holds.json --junit-report holds.xml > holds.md || status=$?
           test "$status" = 1
           cmp holds.md "$GITHUB_WORKSPACE/demo/quiet/holds.md"
-          for hold in 1m 2m; do
-            "${cli[@]}" export-candidate passing-rules.zip --candidate "$hold" --explain > /dev/null
-          done
+          # The two-minute candidate must preserve the original rule byte for byte.
+          export_rule=("${cli[@]}" export-candidate passing-rules.zip)
+          "${export_rule[@]}" --candidate 2m --check-current --against before.rules.yml --expect candidate > /dev/null
+          "${export_rule[@]}" --candidate 1m --diff > checkout-1m.patch
+          mkdir "$RUNNER_TEMP/checkout-patch"
+          cp before.rules.yml "$RUNNER_TEMP/checkout-patch/rules-1.yml"
+          git -C "$RUNNER_TEMP/checkout-patch" apply "$results/checkout-1m.patch"
+          "${export_rule[@]}" --candidate 1m --check-current --against "$RUNNER_TEMP/checkout-patch/rules-1.yml" \
+            --expect candidate > /dev/null
           printf '\n' >> "$GITHUB_STEP_SUMMARY"
           cat holds.md >> "$GITHUB_STEP_SUMMARY"
+          printf '\nThe verified `checkout-1m.patch` changes only the hold time. The 2m rule is unchanged.\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Train on two backlogs and verify the winner on a held-out spike
         if: ${{ inputs.scenario == 'holdout' }}

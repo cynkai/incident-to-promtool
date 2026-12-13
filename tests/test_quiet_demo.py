@@ -85,7 +85,7 @@ class QuietDemoTests(unittest.TestCase):
                 "--for", "0s", "--for", "1m", "--for", "2m", "--for", "3m",
                 "--timeline-end", "8m", "--timeline-quiet-through", "4m", "--timeline-fire-by", "7m",
                 "--promtool", PROMTOOL, "--json-report", "holds.json", "--export-passing", "passing-rules.zip",
-                "--include-evidence",
+                "--include-evidence", "--include-baseline",
             ], cwd=saved, capture_output=True, timeout=30)
             self.assertEqual(sweep.returncode, 1, sweep.stderr)
             self.assertEqual(sweep.stdout, (ROOT / "demo/quiet/holds.md").read_bytes())
@@ -95,10 +95,16 @@ class QuietDemoTests(unittest.TestCase):
             self.assertEqual([row["quiet_gate"]["passed"] for row in timings], [False, True, True, True])
             self.assertEqual([row["deadline_gate"]["passed"] for row in timings], [True, True, True, False])
             for hold in ("1m", "2m"):
-                evidence = subprocess.run([*cli, "export-candidate", "passing-rules.zip", "--candidate", hold,
-                                           "--explain", "--format", "json"], cwd=saved,
+                export = [*cli, "export-candidate", "passing-rules.zip", "--candidate", hold]
+                evidence = subprocess.run([*export, "--explain", "--format", "json"], cwd=saved,
                                           check=True, capture_output=True, timeout=15)
                 self.assertTrue(json.loads(evidence.stdout)["timeline"]["quiet_gate"]["passed"])
+                patch = subprocess.run([*export, "--diff"], cwd=saved, check=True, capture_output=True, timeout=15)
+                if hold == "1m":
+                    lines = [line for line in patch.stdout.splitlines() if line.startswith((b"- ", b"+ "))]
+                    self.assertEqual(lines, [b"-    for: 2m", b"+    for: 1m"])
+                else:
+                    self.assertEqual(patch.stdout, b"")
 
     def test_quiet_conflicts_with_other_demo_modes_before_export(self):
         with TemporaryDirectory() as directory:

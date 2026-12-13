@@ -1,5 +1,5 @@
 groups:
-  - name: checkout
-    rules:
-      - alert: QueueBacklog
-        expr: queue > 100
+- name: checkout
+  rules:
+  - alert: QueueBacklog
+    expr: queue > 100

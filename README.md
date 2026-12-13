@@ -89,14 +89,25 @@ Every test group with a checkpoint for the alert participates, including groups 
 
 **Which hold time works?** On this trace, `for: 1m` and `for: 2m` ignore the spike and fire at **6m** and **7m** respectively. A three-minute hold misses the deadline by one minute. [Compare all four holds](demo/quiet/holds.md)
 
-In a fork, choose **Payment replay demo → Run workflow → quiet**. The `payment-queue-quiet` artifact includes the replay, the four comparisons and `passing-rules.zip` with both passing rules and their evidence. With the [sweep extra](#try-your-own-alert-hold-times) installed, run the same comparison inside `quiet-demo`. The sweep exits **1** because two candidates fail.
+In a fork, choose **Payment replay demo → Run workflow → quiet**. The `payment-queue-quiet` artifact includes the replay, the four comparisons and a verified one-line patch. The `passing-rules.zip` archive contains the baseline, both passing rules and their evidence. With the [sweep extra](#try-your-own-alert-hold-times) installed, run the same comparison inside `quiet-demo`. The sweep exits **1** because two candidates fail.
 
 ```sh
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json --before before.rules.yml \
   --vary-alert QueueBacklog --for 0s --for 1m --for 2m --for 3m \
   --timeline-end 8m --timeline-quiet-through 4m --timeline-fire-by 7m \
-  --export-passing passing-rules.zip --include-evidence
+  --export-passing passing-rules.zip --include-evidence --include-baseline
 incident-to-promtool export-candidate passing-rules.zip --candidate 1m --explain
+```
+
+To try the one-minute hold on a copy of the baseline, run the following in the same directory. The last command checks that the patched file matches the exact rule that passed.
+
+```sh
+incident-to-promtool export-candidate passing-rules.zip --candidate 1m --diff > checkout-1m.patch
+git init -q trial
+cp before.rules.yml trial/rules-1.yml
+git -C trial apply ../checkout-1m.patch
+incident-to-promtool export-candidate passing-rules.zip --candidate 1m \
+  --check-current --against trial/rules-1.yml --expect candidate
 ```
 
 ### Check alert timing by region
@@ -1200,6 +1211,8 @@ incident-to-promtool timeline queue.test.yml --before before.rules.yml --after a
 평가 주기가 1분이면 `--quiet-through 1m --fire-by 90s`는 두 조건을 만족하는 평가 시점이 없어 종료 코드 `2`를 반환합니다. 해제 기한을 함께 설정한다면 발화 후 해제를 관측할 평가 시점도 하나 더 필요합니다.
 
 이 예제에서 대기 시간 `for`를 1분과 2분으로 두면 오탐 없이 각각 6분과 7분에 발화합니다. 3분으로 두면 8분에 울려 기한을 넘깁니다. 포크에서 **Payment replay demo → Run workflow → quiet**를 선택하면 `payment-queue-quiet`에 네 후보의 비교 결과와 통과한 두 규칙을 담은 `passing-rules.zip`이 저장됩니다. [대기 시간별 결과](demo/quiet/holds.md)
+
+데모의 `checkout-1m.patch`는 기준 룰의 `for: 2m` 한 줄만 `for: 1m`으로 바꿉니다. [패치 적용 예제](#catch-a-false-alarm-between-checkpoints)는 기준 룰의 복사본에 적용한 다음 검사를 통과한 규칙과 일치하는지 확인합니다.
 
 #### 최초 발화 기한
 
