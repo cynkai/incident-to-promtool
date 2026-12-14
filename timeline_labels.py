@@ -46,8 +46,8 @@ def _label_set(line, field):
     return labels
 
 
-def firing_labels_match(detail, alertname, match_labels):
-    """Check a validated checkpoint failure, rejecting incomplete or unexpected diagnostics."""
+def _matching_firing_labels(detail, alertname, match_labels):
+    """Consume to the end to reject malformed instances even after a valid match."""
     header, _, body = detail.rpartition("\n        exp:[], \n        got:[\n")
     match = _HEADER.fullmatch(header)
     if not match or match[1] != alertname:
@@ -56,7 +56,6 @@ def firing_labels_match(detail, alertname, match_labels):
     if len(lines) < 4 or len(lines) % 3 != 1 or lines.pop() != "            ]":
         raise ValueError(_INVALID)
 
-    matched = False
     for pos in range(0, len(lines), 3):
         index, actual, annotations = lines[pos:pos + 3]
         if index != f"            {pos // 3}:":
@@ -69,7 +68,19 @@ def firing_labels_match(detail, alertname, match_labels):
                 raise ValueError(_INVALID)
             annotations = annotations[:-1]
         _label_set(annotations, "Annotations")
-        # A malformed later instance must invalidate the entire observation.
-        if match_labels.items() <= labels.items():
-            matched = True
+        if match_labels is None or match_labels.items() <= labels.items():
+            yield labels
+
+
+def firing_labels_match(detail, alertname, match_labels):
+    """Check the full diagnostic without retaining distinct instance identities."""
+    matched = False
+    for _ in _matching_firing_labels(detail, alertname, match_labels):
+        matched = True
     return matched
+
+
+def firing_instance_count(detail, alertname, match_labels=None):
+    """Count distinct final label sets at one tick, independent of annotations and rule order."""
+    matches = _matching_firing_labels(detail, alertname, match_labels)
+    return len({frozenset(labels.items()) for labels in matches})

@@ -13,7 +13,7 @@ from incident_to_promtool import (
     alert_coverage_result, as_duration, coverage_failures, markdown_code, markdown_text, timeline_alert_label,
     timeline_passed,
 )
-from replay_annotations import emit_replay_annotations, quiet_failure, refire_failure, resolution_failure
+from replay_annotations import emit_replay_annotations, instance_failure, quiet_failure, refire_failure, resolution_failure
 from replay_command import write_replay_script
 from step_summary import REPORT_OUTPUTS, append_step_summary, excerpt, fit_summary
 
@@ -71,6 +71,8 @@ def failure_examples(report):
                 detail += " " + resolution_failure(resolution, as_duration(check["end_offset_ms"]))
             if (refires := check.get("refire_gate")) and not refires["passed"]:
                 detail += " " + refire_failure(refires, as_duration(check["end_offset_ms"]))
+            if (instances := check.get("instance_gate")) and not instances["passed"]:
+                detail += " " + instance_failure(instances)
             alert = identifier(timeline_alert_label(check))
             yield f"\nTiming failure in {identifier(check['fixture_path'])} for {alert}{detail}"
             break

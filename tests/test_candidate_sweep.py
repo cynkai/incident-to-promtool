@@ -157,6 +157,52 @@ class CandidateSweepTests(unittest.TestCase):
         self.assertEqual(review.returncode, 0, review.stderr)
         self.assertEqual(review.stdout.count("quiet through 60s, first observed firing at 120s"), 2)
 
+    def test_peak_instance_limit_filters_sweep_and_survives_scoped_policy_replay(self):
+        sample = ROOT / "demo" / "fanout"
+        shutil.copyfile(sample / "after.rules.yml", self.source / "after.rules.yml")
+        # Allow a two-minute hold. Only the intervening fan-out distinguishes the candidates.
+        incident = json.loads((sample / "demo.json").read_bytes())
+        incident["expectations"] = [e for e in incident["expectations"] if e["at"] != "1m"]
+        (self.source / "fanout.json").write_text(json.dumps(incident), encoding="utf-8")
+        capture = cli(self.source, "fanout.json", "--matrix", sample / "incident.matrix.json", "--output", "pods.yml")
+        self.assertEqual(capture.returncode, 0, capture.stderr)
+        args = ["pods.yml", "--before", "after.rules.yml", "--promtool", PROMTOOL, "--include-evidence"]
+        result = cli(self.source, "compare-candidates", *args, "--vary-alert", "QueueBacklog", "--for", "0s",
+                     "--for", "2m", "--timeline-end", "5m", "--timeline-fire-by", "3m",
+                     "--timeline-match-label", "service=checkout", "--timeline-max-firing-instances", "1",
+                     "--json-report", self.machine, "--junit-report", self.junit, "--export-passing", "passing.zip")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(self.machine.read_bytes())
+        self.assertEqual(report["sweep"]["passing_values"], ["2m"])
+        for row in report["candidates"]:
+            self.assertEqual(row["comparison"]["summary"]["after"], {"matched": 3, "total": 3})
+            self.assertTrue(row["comparison"]["timeline"]["deadline_gate"]["passed"])
+        self.assertIn("| Max firing instances 1 | First exceeded at 120s (2 firing). Peak 3 at 180s |", result.stdout)
+        self.assertIn("| 3 at 180s → 1 at 180s |", result.stdout)
+        failure, = ElementTree.parse(self.junit).findall(".//testcase[failure]")
+        self.assertIn("for=0s", failure.get("classname"))
+        self.assertEqual(json.loads(failure.findtext("failure"))["instance_gate"],
+                         report["candidates"][0]["comparison"]["timeline"]["instance_gate"])
+
+        scope = {"source": "pods.yml", "alertname": "QueueBacklog", "end": "5m"}
+        checks = [
+            {**scope, "match_labels": {"service": "checkout"}, "max_firing_instances": 1,
+             "fire_by": "3m", "quiet_through": "2m", "resolve_by": "5m", "max_refires": 0},
+            {**scope, "match_labels": {"pod": "worker-3"}, "max_firing_instances": 0},
+            {**scope, "match_labels": {"pod": "worker-1"}, "fire_by": "3m"},
+        ]
+        policy = {"schema_version": 1, "checks": checks}
+        (self.source / "pods.json").write_text(json.dumps(policy), encoding="utf-8")
+        replay = cli(self.source, "compare-candidates", *args, "--timeline-policy", "pods.json",
+                     "--from-passing", "passing.zip", "--export-passing", "replay.zip")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertIn("| 1 at 180s → 0 | Max firing instances 0 — Passed |", replay.stdout)
+        self.assertIn("| Not checked | Fire by 180s (Passed) |", replay.stdout)
+        review = cli(self.source, "export-candidate", "replay.zip", "--explain", "--also-passed", "passing.zip")
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertEqual(review.stdout.count("peak firing instances 1 at 180s"), 2)
+        self.assertIn("Max firing instances 0 | Group 1 — no firing observed, peak firing instances 0", review.stdout)
+
     def test_queue_sweep_matches_independent_rule_replays_without_changing_sources(self):
         values = ["0s", "1m", "2m", "4m"]
         options = ["--vary-alert", ALERT, *(arg for value in values for arg in ("--keep-firing-for", value))]

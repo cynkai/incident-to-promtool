@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from xml.etree import ElementTree
 
-from timeline_labels import firing_labels_match
+from timeline_labels import firing_instance_count, firing_labels_match
 
 
 CLI = Path(__file__).resolve().parents[1] / "incident_to_promtool.py"
@@ -32,6 +32,17 @@ class TimelineFiringLabelTests(unittest.TestCase):
             self.assertTrue(firing_labels_match(detail, "Backlog", {"service": "public", "region": "west"}))
             self.assertFalse(firing_labels_match(detail, "Backlog", {"service": "private", "region": "west"}))
             self.assertFalse(firing_labels_match(detail, "Backlog", {"other": ""}))
+            self.assertEqual(firing_instance_count(detail, "Backlog"), 2)
+            self.assertEqual(firing_instance_count(detail, "Backlog", {"region": "west"}), 1)
+            self.assertEqual(firing_instance_count(detail, "Backlog", {"region": "west", "service": "private"}), 0)
+
+    def test_equivalent_labels_use_one_identity_regardless_of_encoding_or_order(self):
+        repeated = PROBE.replace('alertname="Backlog", region="west", service="public"',
+                                 r'service="private", "region"="\u0065ast", alertname="Backlog"')
+        self.assertEqual(firing_instance_count(repeated, "Backlog"), 1)
+        self.assertEqual(firing_instance_count(repeated, "Backlog", {"region": "east"}), 1)
+        distinct = repeated.replace('service="private"', 'service="other"', 1)
+        self.assertEqual(firing_instance_count(distinct, "Backlog", {"region": "east"}), 2)
 
     def test_unknown_or_incomplete_diagnostics_fail_even_after_an_earlier_match(self):
         for broken in (
@@ -46,6 +57,36 @@ class TimelineFiringLabelTests(unittest.TestCase):
             with self.subTest(broken=broken), self.assertRaises(ValueError) as failure:
                 firing_labels_match(broken, "Backlog", {"region": "east"})
             self.assertNotIn("private", str(failure.exception))
+            for scope in (None, {"region": "east"}, {"region": "missing"}):
+                with self.subTest(broken=broken, scope=scope), self.assertRaises(ValueError) as failure:
+                    firing_instance_count(broken, "Backlog", scope)
+                self.assertNotIn("private", str(failure.exception))
+
+    @unittest.skipUnless(PROMTOOL, "needs promtool")
+    def test_native_overlapping_rules_report_duplicate_labels_and_distinct_annotations(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rules = [
+                {"alert": "Backlog", "expr": expr, "annotations": {"note": note}}
+                for expr, note in (("queue > 1", "first"), ("queue > 2", "second"), ("queue > 2", "first"))
+            ]
+            groups = [{"name": f"queues-{i}", "rules": [rule]} for i, rule in enumerate(rules)]
+            test = {
+                "interval": "1m",
+                "input_series": [{"series": f'queue{{pod="{pod}"}}', "values": "0 3"} for pod in ("a", "b")],
+                "alert_rule_test": [{"alertname": "Backlog", "eval_time": "1m", "exp_alerts": []}],
+            }
+            fixture = {"rule_files": ["rules.yml"], "evaluation_interval": "1m", "tests": [test]}
+            (root / "rules.yml").write_text(json.dumps({"groups": groups}), encoding="utf-8")
+            (root / "fixture.yml").write_text(json.dumps(fixture), encoding="utf-8")
+            native = subprocess.run([PROMTOOL, "test", "rules", "--junit=results.xml", "fixture.yml"],
+                                    cwd=root, capture_output=True, timeout=30)
+            self.assertEqual(native.returncode, 1)
+            failure, = ElementTree.parse(root / "results.xml").findall(".//failure")
+            self.assertEqual(failure.text.count("Labels:{"), 6)
+            self.assertEqual(firing_instance_count(failure.text, "Backlog"), 2)
+            self.assertEqual(firing_instance_count(failure.text, "Backlog", {"pod": "a"}), 1)
+            self.assertEqual(firing_instance_count(failure.text, "Backlog", {"note": "second"}), 0)
 
     @unittest.skipUnless(PROMTOOL, "needs promtool")
     def test_native_alert_state_with_offsets_retention_and_quoted_utf8(self):
@@ -80,6 +121,10 @@ class TimelineFiringLabelTests(unittest.TestCase):
             fired = [f.text.partition("time: ")[2].partition(",")[0] for f in failures
                      if firing_labels_match(f.text, "Backlog", east)]
             self.assertEqual(fired, ["9m", "10m", "11m"])
+            self.assertEqual([firing_instance_count(f.text, "Backlog", east) for f in failures],
+                             [0, 1, 1, 1, 0, 0])
+            self.assertEqual([firing_instance_count(f.text, "Backlog") for f in failures],
+                             [1, 2, 2, 2, 1, 1])
             timeline = subprocess.run(
                 [sys.executable, CLI, "timeline", "fixture.yml", "--before", "rules.yml", "--after", "rules.yml",
                  "--alertname", "Backlog", "--match-label", "region=east", "--match-label", f"{key}={value}",

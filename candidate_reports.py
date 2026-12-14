@@ -4,9 +4,9 @@ from collections import defaultdict
 from xml.etree import ElementTree
 
 from incident_to_promtool import (
-    TIMELINE_GATE_KEYS, XML_INVALID, alert_coverage_result, as_duration, comparison_junit_suites, format_refire_count,
-    format_timeline_shift, markdown_code, quiet_result, refire_result, resolution_result, serialize_junit,
-    timeline_alert_label, timeline_passed,
+    TIMELINE_GATE_KEYS, XML_INVALID, alert_coverage_result, as_duration, comparison_junit_suites, format_instance_peak,
+    format_refire_count, format_timeline_shift, markdown_code, quiet_result, refire_result, resolution_result,
+    serialize_junit, timeline_alert_label, timeline_passed,
 )
 
 TIMING_REQUIREMENTS = {
@@ -15,7 +15,21 @@ TIMING_REQUIREMENTS = {
     "resolution_gate": ("Resolve by", "resolve_by_ms"),
     "refire_gate": ("Max refires", "max_refires"),
     "quiet_gate": ("Quiet through", "quiet_through_ms"),
+    "instance_gate": ("Max firing instances", "max_firing_instances"),
 }
+
+
+def timing_requirement(key, gate):
+    label, field = TIMING_REQUIREMENTS[key]
+    value = as_duration(gate[field]) if field.endswith("_ms") else gate[field]
+    return f"{label} {value}"
+
+
+def instance_observation(group):
+    if group["status"] == "passed":
+        return "Passed"
+    offset = as_duration(group["first_excess_offset_ms"])
+    return f"First exceeded at {offset} ({group['first_excess_count']} firing)"
 
 
 def verdict(passed):
@@ -81,8 +95,6 @@ def first_timing_blocker(comparison):
             gate = check.get(key)
             if not gate or gate["passed"]:
                 continue
-            label, limit_key = TIMING_REQUIREMENTS[key]
-            limit = gate[limit_key] if key == "refire_gate" else as_duration(gate[limit_key])
             group = next((row for row in gate["groups"] if row["status"] not in ("passed", "no_baseline")), None)
             end = as_duration(check["end_offset_ms"])
             if group is None:
@@ -97,11 +109,13 @@ def first_timing_blocker(comparison):
                 observation = resolution_result(group)
             elif key == "quiet_gate":
                 observation = quiet_result(group)
+            elif key == "instance_gate":
+                observation = f"{instance_observation(group)}. Peak {format_instance_peak(group)}"
             else:
                 observation = f"{group['after_refires']} observed. {refire_result(group)}"
             return (
                 markdown_code(check["fixture_path"]), markdown_code(timeline_alert_label(check)),
-                group["group"] if group is not None else "—", f"{label} {limit}", observation,
+                group["group"] if group is not None else "—", timing_requirement(key, gate), observation,
             )
     return None
 
@@ -133,19 +147,27 @@ def print_timing_observations(candidates):
     checks = [check for candidate in candidates for check in timeline_checks(candidate["comparison"])]
     has_resolution = any("resolution_gate" in check for check in checks)
     has_refires = any("refire_gate" in check for check in checks)
+    has_instances = any("instance_gate" in check for check in checks)
     title = "First observed firing and final resolution" if has_resolution else "First observed firing"
     if has_refires:
         title = "First firing, final resolution and refires" if has_resolution else "First observed firing and refires"
+    if has_instances:
+        title = "Alert timing and peak firing instances"
     print(f"\n### {title}\n")
     print("Times are offsets from each test group's start.\n")
     if has_refires:
         print("Refires count new firing episodes after a quiet evaluation from 0s through each check's end.\n")
+    if has_instances:
+        print("A peak is the maximum number of distinct alert label sets firing at one evaluation. "
+              "Its offset marks the first time that count was reached.\n")
     headers = ["Candidate", "Incident fixture", "Alert", "Group", "Observation window",
                "Baseline first firing", "Candidate first firing"]
     if has_resolution:
         headers.append("Baseline final resolution")
     if has_refires:
         headers.append("Refires (baseline → candidate)")
+    if has_instances:
+        headers.append("Peak firing instances (baseline → candidate)")
     headers.append("Timing checks")
     table_row(headers)
     separators = ["---"] * len(headers)
@@ -160,6 +182,7 @@ def print_timing_observations(candidates):
             results = defaultdict(list)
             baseline_resolutions = {}
             refire_counts = {}
+            peaks = {}
             for key, limit_key, label in (
                 ("gate", "max_delay_ms", "Max delay"), ("deadline_gate", "fire_by_ms", "Fire by"),
             ):
@@ -183,6 +206,12 @@ def print_timing_observations(candidates):
                 limit = as_duration(gate["quiet_through_ms"])
                 for group in gate["groups"]:
                     results[group["group"]].append(f"Quiet through {limit} — {quiet_result(group)}")
+            if gate := check.get("instance_gate"):
+                limit = timing_requirement("instance_gate", gate)
+                for group in gate["groups"]:
+                    number = group["group"]
+                    peaks[number] = f"{format_instance_peak(group, 'before')} → {format_instance_peak(group)}"
+                    results[number].append(f"{limit} — {instance_observation(group)}")
             window = f"{as_duration(check['start_offset_ms'])}–{as_duration(check['end_offset_ms'])}"
             alert = markdown_code(timeline_alert_label(check))
             for group in check["groups"]:
@@ -192,6 +221,8 @@ def print_timing_observations(candidates):
                     observed.append(baseline_resolutions.get(group["group"], "Not checked"))
                 if has_refires:
                     observed.append(refire_counts.get(group["group"], "Not checked"))
+                if has_instances:
+                    observed.append(peaks.get(group["group"], "Not checked"))
                 table_row([
                     markdown_code(candidate["name"]), markdown_code(check["fixture_path"]), alert,
                     group["group"], window, *observed, "<br>".join(results[group["group"]]) or "Not checked",

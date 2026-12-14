@@ -86,6 +86,19 @@ def verify_missing_rule_demo(workspace, status):
         raise ValueError("expected quiet checks to pass and alert coverage to flag both sides of the rename")
 
 
+def verify_fanout_demo(workspace, status):
+    report = json.loads((workspace / "review.json").read_bytes())
+    timeline = report["timeline"]
+    instances = timeline["instance_gate"]
+    group, = instances["groups"]
+    if (status != 1 or not report["gate"]["passed"]
+            or any(report["summary"][side] != {"matched": 4, "total": 4} for side in ("before", "after"))
+            or not all(timeline[key]["passed"] for key in ("deadline_gate", "resolution_gate", "refire_gate"))
+            or instances["passed"] or group["before_peak"] != 1 or group["after_peak"] != 3
+            or group["first_excess_offset_ms"] != 120_000 or group["after_peak_offset_ms"] != 180_000):
+        raise ValueError("expected all four checkpoints to pass and the candidate to peak at three alerts at 3m")
+
+
 def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
@@ -117,6 +130,8 @@ def demo_main(argv):
                       help="catch a brief false alarm between two quiet checkpoints despite meeting the firing deadline")
     mode.add_argument("--missing-rule", action="store_true",
                       help="catch a renamed alert that passes every quiet check (requires the review extra)")
+    mode.add_argument("--fanout", action="store_true",
+                      help="catch three pods firing at once between passing checkpoints")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -188,7 +203,14 @@ def demo_main(argv):
 
                 return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
             inputs = SAMPLES
-            if args.missing_rule:
+            if args.fanout:
+                fixture = "queue.test.yml"
+                timing = [*deadline_options("QueueBacklog", "5m", "1m"), "--timeline-resolve-by", "5m",
+                          "--timeline-max-refires", "0", "--timeline-max-firing-instances", "1"]
+                status = run_rule_replay(workspace, sample_files().joinpath("fanout"), promtool, fixture, timing)
+                verify_fanout_demo(workspace, status)
+                status = 0
+            elif args.missing_rule:
                 fixture = "queue.test.yml"
                 checks = ["--timeline-alertname", "QueueBacklog", "--timeline-end", "4m",
                           "--timeline-quiet-through", "4m", "--alert-coverage", "all"]

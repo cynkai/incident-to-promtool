@@ -205,6 +205,44 @@ class CrossArchiveReviewTests(unittest.TestCase):
                 self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
                 self.cli(*args, status=2)
 
+    def test_instance_gate_reconciles_peaks_with_every_group_and_rejects_hidden_excess(self):
+        report = comparison([("incident.yml", None)], "strict")
+        before = {"first_firing_offset_ms": 0, "firing_ticks": 2, "firing_intervals": [
+            {"start_offset_ms": 0, "end_offset_ms": 0}, {"start_offset_ms": 120_000, "end_offset_ms": 120_000},
+        ]}
+        after = {"first_firing_offset_ms": 60_000, "firing_ticks": 2,
+                 "firing_intervals": [{"start_offset_ms": 60_000, "end_offset_ms": 120_000}]}
+        group = {"group": 1, "before": before, "after": after}
+        row = {"group": 1, "status": "passed", "before_peak": 3, "before_peak_offset_ms": 120_000,
+               "after_peak": 1, "after_peak_offset_ms": 60_000, "excess_ticks": 0,
+               "first_excess_count": None, "first_excess_offset_ms": None}
+        gate = {"mode": "max-firing-instances", "max_firing_instances": 1, "passed": True,
+                "checked_groups": 1, "groups": [row]}
+        check = {"fixture_path": "incident.yml", "alertname": "Queue", "start_offset_ms": 0,
+                 "evaluation_interval_ms": 60_000, "end_offset_ms": 120_000, "groups": [group], "instance_gate": gate}
+        report["timeline"] = check
+        self.write_archive("first.zip")
+        args = ["last.zip", "--explain", "--also-passed", "first.zip"]
+        self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+        markdown = self.cli(*args).decode()
+        self.assertIn("Max firing instances 1", markdown)
+        self.assertIn("peak firing instances 1 at 60s", markdown)
+        quiet = {"first_firing_offset_ms": None, "firing_ticks": 0, "firing_intervals": []}
+        for invalid in (
+            {"groups": [group, {**group, "group": 2}]}, {"groups": [{**group, "before": quiet}]},
+            {"start_offset_ms": 60_000}, {"groups": [{**group, "after": {**after, "firing_ticks": 1}}]},
+            {"instance_gate": {**gate, "max_firing_instances": True}},
+            *({"instance_gate": {**gate, "groups": [{**row, **edit}]}} for edit in (
+                {"after_peak": 2}, {"after_peak": True}, {"after_peak": 0, "after_peak_offset_ms": None},
+                {"after_peak_offset_ms": 120_000}, {"before_peak_offset_ms": 60_000}, {"before_peak_offset_ms": 1},
+                {"excess_ticks": 1}, {"first_excess_count": 3}, {"first_excess_offset_ms": 0},
+            )),
+        ):
+            with self.subTest(invalid=invalid):
+                report["timeline"] = {**check, **invalid}
+                self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+                self.cli(*args, status=2)
+
     def test_repeated_earlier_archives_preserve_cli_order_and_duplicate_rule_slots(self):
         archives = ["z-first.zip", "a-second.zip", "final.zip"]
         rules = [RULES[0], RULES[1], RULES[0]]

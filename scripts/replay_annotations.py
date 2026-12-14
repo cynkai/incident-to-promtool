@@ -103,6 +103,16 @@ def refire_failure(gate, end):
     return f"Maximum refires {gate['max_refires']}. In group {group['group']}, {candidate}. {baseline}."
 
 
+def instance_failure(gate):
+    group = next(row for row in gate["groups"] if row["status"] != "passed")
+    first = as_duration(group["first_excess_offset_ms"])
+    peak = as_duration(group["after_peak_offset_ms"])
+    count = group["first_excess_count"]
+    return (f"In group {group['group']}, {count} {'instance was' if count == 1 else 'instances were'} firing at {first}, "
+            f"the first tick over the limit of {gate['max_firing_instances']}. "
+            f"Candidate peak {group['after_peak']} at {peak}. Baseline peak {group['before_peak']}.")
+
+
 def timing_findings(report):
     checks = (report["timeline"],) if "timeline" in report else report.get("timeline_policy", {}).get("checks", ())
     for check in checks:
@@ -120,6 +130,8 @@ def timing_findings(report):
             reasons.append(resolution_failure(resolution, end))
         if (refires := check.get("refire_gate")) and not refires["passed"]:
             reasons.append(refire_failure(refires, end))
+        if (instances := check.get("instance_gate")) and not instances["passed"]:
+            reasons.append(instance_failure(instances))
         bundle = check.get("bundle")
         path = bundle["path"] if bundle else check["fixture_path"]
         yield "Alert timing failed", path, " ".join(reasons)

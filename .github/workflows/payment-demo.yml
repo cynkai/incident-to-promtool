@@ -3,6 +3,7 @@ run-name: >-
   ${{ inputs.scenario == 'kubernetes' && 'Check a redeployed Kubernetes payment alert'
   || inputs.scenario == 'routing' && 'Replay payment on-call routes'
   || inputs.scenario == 'quiet' && 'Catch a false alarm and compare four queue alert holds'
+  || inputs.scenario == 'fanout' && 'Catch simultaneous alerts between four passing checkpoints'
   || inputs.scenario == 'missing-rule' && 'Catch a renamed alert and verify the restored rule'
   || inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)'
   || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline')
@@ -20,6 +21,7 @@ on:
         options:
           - firing
           - quiet
+          - fanout
           - missing-rule
           - recovery
           - flapping
@@ -161,7 +163,10 @@ jobs:
 
   queue:
     name: Replay payment queue ${{ inputs.scenario }}
-    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep' || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' || inputs.scenario == 'missing-rule' }}
+    if: >-
+      ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep'
+      || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' || inputs.scenario == 'missing-rule'
+      || inputs.scenario == 'fanout' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -178,6 +183,34 @@ jobs:
         run: |
           python3 incident_to_promtool.py demo "--$SCENARIO" --promtool "$RUNNER_TEMP/promtool" \
             --output-dir "$RUNNER_TEMP/queue-replay" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Catch concurrent pod alerts and verify a narrower threshold
+        if: ${{ inputs.scenario == 'fanout' }}
+        shell: bash
+        run: |
+          cli=(python3 "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          results="$RUNNER_TEMP/queue-replay"
+          echo '# 1. Expect a failure when three pods fire between passing checkpoints.' >> "$GITHUB_STEP_SUMMARY"
+          "${cli[@]}" demo --fanout --output-dir "$results" \
+            --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
+          cd "$results"
+          sed 's/queue > 10$/queue > 50/' after.rules.yml > fixed.rules.yml
+          "${cli[@]}" compare queue.test.yml --capture-summary capture.json \
+            --before after.rules.yml --after fixed.rules.yml \
+            --timeline-alertname QueueBacklog --timeline-end 5m --timeline-fire-by 1m \
+            --timeline-resolve-by 5m --timeline-max-refires 0 --timeline-max-firing-instances 1 \
+            --promtool "$RUNNER_TEMP/promtool" --json-report fixed.json --junit-report fixed.xml > fixed.md
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          fixed = json.loads(Path("fixed.json").read_bytes())
+          assert fixed["summary"]["before"] == fixed["summary"]["after"] == {"matched": 4, "total": 4}
+          row, = fixed["timeline"]["instance_gate"]["groups"]
+          assert (row["before_peak"], row["after_peak"], row["excess_ticks"]) == (3, 1, 0)
+          PY
+          printf '\n# 2. Try a threshold of 50 on this trace. Only one pod should fire.\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat fixed.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install the YAML parser for alert rules
         if: ${{ inputs.scenario == 'sweep' || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' || inputs.scenario == 'missing-rule' }}

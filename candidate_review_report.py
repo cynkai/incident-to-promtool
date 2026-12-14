@@ -1,7 +1,9 @@
 """Render one candidate's recorded comparisons across passing archives."""
 
-from candidate_reports import TIMING_REQUIREMENTS, timeline_checks, verdict
-from incident_to_promtool import as_duration, markdown_code, resolution_result, timeline_alert_label, timeline_passed
+from candidate_reports import TIMING_REQUIREMENTS, timeline_checks, timing_requirement, verdict
+from incident_to_promtool import (
+    as_duration, format_instance_peak, markdown_code, resolution_result, timeline_alert_label, timeline_passed,
+)
 
 
 def code(value):
@@ -28,14 +30,10 @@ def timing_summary(comparison):
 
 
 def timing_row(stage, check):
-    limits = []
-    for key, (label, field) in TIMING_REQUIREMENTS.items():
-        if key in check:
-            value = check[key][field]
-            limit = value if key == "refire_gate" else as_duration(value)
-            limits.append(f"{label} {limit}")
+    limits = [timing_requirement(key, check[key]) for key in TIMING_REQUIREMENTS if key in check]
     resolutions = {row["group"]: row for row in check.get("resolution_gate", {}).get("groups", ())}
     refires = {row["group"]: row for row in check.get("refire_gate", {}).get("groups", ())}
+    peaks = {row["group"]: row for row in check.get("instance_gate", {}).get("groups", ())}
     observations = []
     for group in check["groups"]:
         number = group["group"]
@@ -50,6 +48,8 @@ def timing_row(stage, check):
             count = refires[number]["after_refires"]
             details.append("no firing through the check's end" if count is None else
                            f"{count} {'refire' if count == 1 else 'refires'}")
+        if number in peaks:
+            details.append(f"peak firing instances {format_instance_peak(peaks[number])}")
         observations.append(f"Group {number} — {', '.join(details)}")
     fixture = code(check["fixture_path"])
     alert = code(timeline_alert_label(check))
