@@ -5,9 +5,11 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from xml.etree import ElementTree
 
+from incident_to_promtool import firing_observations, format_varying_labels
 from timeline_labels import firing_instance_count, firing_labels_match
 
 
@@ -26,6 +28,26 @@ PROBE = (
 
 
 class TimelineFiringLabelTests(unittest.TestCase):
+    def test_distinct_instances_use_tick_order_and_the_first_full_breach_count(self):
+        # promtool's JUnit failure order is not part of the timeline contract.
+        replay = SimpleNamespace(group_numbers=[1], max_distinct_instances=1,
+                                 max_firing_instances=2, match_labels=None)
+        later = PROBE.replace("1m30s", "2m").replace('region="west"', 'region="south"')
+        probes = {(1, "Backlog", 120_000): later, (1, "Backlog", 90_000): PROBE}
+        group, = firing_observations(probes, replay)
+        self.assertEqual(group.ticks, [(90_000, 2), (120_000, 2)])
+        self.assertEqual(group.distinct, 3)
+        self.assertEqual(group.varying_labels, ["region", "service"])
+        self.assertEqual((group.first_excess_offset_ms, group.first_excess_count), (90_000, 2))
+
+    def test_varying_labels_keep_control_bytes_out_of_markdown(self):
+        self.assertEqual(format_varying_labels(["  "]), '<code>"  "</code>')
+        rendered = format_varying_labels(["pod", "zone\x1b\n|"])
+        self.assertIn("<code>pod</code>", rendered)
+        self.assertNotIn("\x1b", rendered)
+        self.assertNotIn("\n", rendered)
+        self.assertNotIn("|", rendered)
+
     def test_requires_all_labels_on_one_instance_and_ignores_annotations(self):
         for prefix in ("", "    name: queue, 1,\n"):
             detail = prefix + PROBE

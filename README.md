@@ -11,6 +11,7 @@ Replay past incidents before merging changes to Prometheus alert rules or Alertm
 | A Prometheus alert rule | [See which rule meets the seven-minute deadline](demo/payment-rule-review.md) | [Run the payment rule demo](#install-the-cli-from-github) |
 | An alert name | [See why two quiet checkpoints pass after a rename](demo/missing_rule/review.md) | [Check alert rule coverage](#catch-a-renamed-alert) |
 | A per-pod alert threshold | [See three pods firing between passing checkpoints](demo/fanout/review.md) | [Limit simultaneous alerts](#limit-simultaneous-alerts) |
+| A `topk` expression | [See one alert rotate across three pods](demo/churn/review.md) | [Count distinct alert instances](#count-distinct-alert-instances) |
 | An alert’s `for` duration | [See a false alarm despite 3/3 passing checkpoints](demo/quiet/review.md) | [Check the quiet period](#catch-a-false-alarm-between-checkpoints) |
 | An alert shared by several regions | [See how one region hides a late page in another](demo/region/review.md) | [Check alert timing by region](#check-alert-timing-by-region) |
 | An alert built on OpenTelemetry metrics | [See the firing alert point to the wrong cluster](demo/otel/review.md) | [Replay the CPU alert](#replay-an-opentelemetry-cpu-alert) |
@@ -26,7 +27,7 @@ With Python 3.10+ and `promtool` 3.9+ on your `PATH`, run these commands from an
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.20.0.zip'
+python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.21.0.zip'
 incident-to-promtool demo --output-dir payment-demo
 ```
 
@@ -73,7 +74,7 @@ A teammate renames `QueueBacklog` to `CheckoutQueueBacklog`, but the tests still
 Install the `review` extra for PyYAML 6 in your virtual environment.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[review] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.20.0.zip'
+python3 -m pip install 'incident-to-promtool[review] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.21.0.zip'
 incident-to-promtool demo --missing-rule --output-dir missing-demo
 cd missing-demo
 incident-to-promtool compare queue.test.yml --before before.rules.yml --after after.rules.yml \
@@ -184,16 +185,39 @@ incident-to-promtool compare queue.test.yml --before after.rules.yml --after fix
 
 In a fork, choose **Run workflow → fanout** in [Payment replay demo](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml) to download both `review.md` and `fixed.md`.
 
-| Where to set the limit | Allow one firing instance |
-| --- | --- |
-| `timeline` | `--max-firing-instances 1` |
-| `compare`, `compare-candidates`, `compare-bundle` | `--timeline-max-firing-instances 1` |
-| Timing policy | `"max_firing_instances": 1` |
-| GitHub Action | `timeline-max-firing-instances: '1'` |
+In `review.json`, `timeline.instance_gate.groups` shows each peak, the first time the candidate exceeded the limit and how many evaluations exceeded it. [Compare the two instance limits](#count-distinct-alert-instances)
 
-At each evaluation the check counts distinct [matching final label sets](#check-alert-timing-by-region) for the selected alert. Alertmanager may group several instances into one notification. The limit applies to the candidate in each test group with a checkpoint for the alert, including quiet groups. It covers **0s through the end** even if `--start` hides earlier ticks. Use a nonnegative integer. A limit of `0` requires silence and conflicts with firing, recovery, delay and refire checks.
+### Count distinct alert instances
 
-In `review.json`, `timeline.instance_gate.groups` shows each peak, the first time the candidate exceeded the limit and how many evaluations exceeded it.
+What if only one pod fires at a time, but the pod keeps changing? Both rules pass **4/4 checkpoints** and peak at one firing instance. The candidate reaches **three distinct instances** during the incident. [Read the report](demo/churn/review.md)
+
+The baseline uses `topk` to select the pod with the highest two-minute average queue depth in each service. It picks `worker-1` from **1m** through **4m**. Switching to the latest queue depth selects `worker-1 → worker-2 → worker-3 → worker-1`.
+
+![The distinct count rises to two at minute two and three at minute three. Returning to worker-1 leaves it at three.](demo/churn/timeline.svg)
+
+```sh
+incident-to-promtool demo --churn --output-dir churn-demo
+cd churn-demo
+incident-to-promtool compare queue.test.yml --before before.rules.yml --after after.rules.yml \
+  --capture-summary capture.json --timeline-alertname QueueBacklog --timeline-end 5m \
+  --timeline-fire-by 1m --timeline-resolve-by 5m --timeline-max-refires 0 \
+  --timeline-max-firing-instances 1 --timeline-max-distinct-instances 1
+```
+
+The demo exits **0** when it reproduces the change. The comparison exits **1** because `worker-2` becomes the second distinct instance at **2m**. In `review.json`, `timeline.distinct_instance_gate.groups` shows the counts for both rules and names `pod` in `after_varying_labels`. This list includes label keys whose value or presence varies among the firing instances.
+
+To restore the averaging rule, rerun the comparison with `--before after.rules.yml --after before.rules.yml`. Both limits now pass. In a fork, choose **Run workflow → churn** in [Payment replay demo](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml) to download `review.md` and `restored.md`.
+
+| Where to set the limit | At most one at a time | At most one across the replay |
+| --- | --- | --- |
+| `timeline` | `--max-firing-instances 1` | `--max-distinct-instances 1` |
+| `compare`, `compare-candidates`, `compare-bundle` | `--timeline-max-firing-instances 1` | `--timeline-max-distinct-instances 1` |
+| Timing policy | `"max_firing_instances": 1` | `"max_distinct_instances": 1` |
+| GitHub Action | `timeline-max-firing-instances: '1'` | `timeline-max-distinct-instances: '1'` |
+
+Each [matching final label set](#check-alert-timing-by-region) identifies one firing instance. Returning after a gap or changing annotations leaves its identity unchanged. Alertmanager may group several instances into one notification.
+
+Both limits apply to the candidate in each test group with a checkpoint for the alert, including quiet groups. They cover **0s through the end** even if `--start` hides earlier ticks. Use nonnegative integers. A limit of `0` requires silence and conflicts with firing, recovery, delay and refire checks.
 
 ### Check alert timing by region
 
@@ -255,7 +279,7 @@ Replay a payment page and a warning before changing who handles them. The exampl
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.20.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.21.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -289,7 +313,7 @@ Open `combined.json` or `combined.junit.xml` to see both failures on the payment
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.20.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.21.0.zip'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
   --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
   --output-dir queue-review --save-passing --include-evidence
@@ -384,7 +408,7 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 ```yaml
 - name: Verify reviewed payment rule
-  uses: cynkai/incident-to-promtool/check-current@v0.20.0
+  uses: cynkai/incident-to-promtool/check-current@v0.21.0
   with:
     archive: review/holdout-passing.zip
     rules: rules/payment-queue.yml
@@ -773,7 +797,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.20.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.21.0
         id: routes
         with:
           before: alertmanager.yml
@@ -799,7 +823,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.20.0`. Use `@v0.20` to follow patch releases in the 0.20 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.21.0`. Use `@v0.21` to follow patch releases in the 0.21 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -902,7 +926,7 @@ Use the same archive in CI after rendering the manifests.
 
 ```yaml
 - name: Check rendered payment alert
-  uses: cynkai/incident-to-promtool/check-current@v0.20.0
+  uses: cynkai/incident-to-promtool/check-current@v0.21.0
   with:
     archive: review/passing-rules.zip
     rules: rendered/payment.yaml
@@ -935,7 +959,7 @@ A Kubernetes `v1/List` or `PrometheusRuleList` with `items: []` supplies zero ru
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
-git clone --branch v0.20.0 https://github.com/cynkai/incident-to-promtool.git
+git clone --branch v0.21.0 https://github.com/cynkai/incident-to-promtool.git
 cd incident-to-promtool
 bash scripts/demo.sh
 ```
@@ -948,7 +972,7 @@ Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule p
 
 ### Check a rule change in CI
 
-Use `timeline` to compare an alert across Git revisions. The GitHub Action can enforce quiet periods, firing and recovery deadlines, first-firing delay limits, refire limits and [limits on simultaneous alerts](#limit-simultaneous-alerts) from a committed policy. [GitHub Action timing policy](#발화-지연-정책)
+Use `timeline` to compare an alert across Git revisions. The GitHub Action can enforce quiet periods, firing and recovery deadlines, first-firing delay limits, refire limits and [limits on simultaneous and distinct alert instances](#count-distinct-alert-instances) from a committed policy. [GitHub Action timing policy](#발화-지연-정책)
 
 When a rule change fails replay, GitHub Checks shows the failed checkpoint, timing limit, [alert rule coverage](#catch-a-renamed-alert) or sample coverage check. The report includes a replay command pinned to the same Git commits. If CI generated the fixture, set `archive-working-inputs: 'true'` and save `replay.sh` and `working-inputs.zip` together. From a clone with the recorded commits, run `sh /path/to/replay.sh` to reproduce the check with the original samples. [Pull request checks](#github-actions에서-pr-검사) · [Save CI-generated fixtures](#ci에서-생성한-입력까지-보관하기)
 
@@ -956,7 +980,7 @@ Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a 
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.20.0.zip'`.
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.21.0.zip'`.
 
 장애 구간의 시계열과 팀이 정한 알람 기대 동작으로 `promtool` 테스트 파일을 만듭니다. 같은 데이터에서 기존 룰과 수정 룰을 비교해 PR에 붙일 Markdown 리포트를 만들고, 테스트 파일을 커밋해 이후 변경에도 같은 검사를 실행할 수 있습니다.
 
@@ -1135,7 +1159,7 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.20.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.21.0.zip'
 incident-to-promtool demo --flapping --output-dir queue-sweep
 cd queue-sweep
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
@@ -1309,7 +1333,7 @@ python3 incident_to_promtool.py timeline demo/generated/after.test.yml \
 
 종료 코드는 게이트 없이 보고를 완료했거나 게이트를 통과했을 때 `0`, 게이트 실패 `1`, 입력 또는 실행 오류 `2`입니다.
 
-`compare`, `compare-candidates`, `compare-bundle`에서 체크포인트와 타임라인을 함께 검사하려면 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-quiet-through`, `--timeline-fire-by`, `--timeline-resolve-by`, `--timeline-max-refires`, `--timeline-max-firing-instances` 중 필요한 조건을 지정합니다. 입력이 여러 개면 테스트 파일은 `--timeline-fixture`, 번들은 `--timeline-bundle`로 선택합니다. 여러 검사는 `--timeline-policy`로 구성할 수 있습니다. [발화 지연 정책](#발화-지연-정책)
+`compare`, `compare-candidates`, `compare-bundle`에서 체크포인트와 타임라인을 함께 검사하려면 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-quiet-through`, `--timeline-fire-by`, `--timeline-resolve-by`, `--timeline-max-refires`, `--timeline-max-firing-instances`, `--timeline-max-distinct-instances` 중 필요한 조건을 지정합니다. 입력이 여러 개면 테스트 파일은 `--timeline-fixture`, 번들은 `--timeline-bundle`로 선택합니다. 여러 검사는 `--timeline-policy`로 구성할 수 있습니다. [발화 지연 정책](#발화-지연-정책)
 
 #### 체크포인트 사이의 오탐 검사
 
@@ -1435,6 +1459,29 @@ incident-to-promtool compare queue.test.yml --before after.rules.yml --after fix
 
 `review.json`의 `timeline.instance_gate.groups`에서 그룹별 기준·수정 룰의 최대 동시 발화 수(`before_peak`, `after_peak`)와 그 수에 처음 도달한 시각(`before_peak_offset_ms`, `after_peak_offset_ms`)을 확인할 수 있습니다. 한도를 넘으면 `status`가 `too_many_instances`이고 최초 초과 시각(`first_excess_offset_ms`), 당시 발화 수(`first_excess_count`), 초과한 평가 시점 수(`excess_ticks`)가 기록됩니다.
 
+#### 장애 전체의 고유 경보 인스턴스 수 제한
+
+![2분에는 누적 2개, 3분에는 누적 3개가 발화했습니다. 4분에 원래 파드가 다시 선택돼도 누적 개수는 그대로입니다.](demo/churn/timeline.svg)
+
+서비스마다 최근 2분간 평균 큐 깊이가 가장 큰 파드를 `topk`로 선택하면 1분부터 4분까지 `worker-1`에서만 경보가 울립니다. 최신 값으로 비교하면 매분 `worker-1 → worker-2 → worker-3 → worker-1` 순서로 대상이 바뀝니다. 두 룰 모두 체크포인트 4개와 동시 발화 한도 1개를 통과하지만, 장애 전체에서 경보가 울린 파드는 **1개에서 3개**로 늘어납니다. [고유 인스턴스 검사 보고서](demo/churn/review.md)
+
+```sh
+incident-to-promtool demo --churn --output-dir churn-demo
+cd churn-demo
+incident-to-promtool compare queue.test.yml --before before.rules.yml --after after.rules.yml \
+  --capture-summary capture.json --timeline-alertname QueueBacklog --timeline-end 5m \
+  --timeline-fire-by 1m --timeline-resolve-by 5m --timeline-max-refires 0 \
+  --timeline-max-firing-instances 1 --timeline-max-distinct-instances 1
+```
+
+데모는 이 상황을 재현하면 `0`으로 종료합니다. 위 비교는 2분에 `worker-2`에서 두 번째 고유 인스턴스가 발화해 `1`로 종료합니다. `--before after.rules.yml --after before.rules.yml`로 순서를 바꿔 평균을 쓰던 룰로 복원하면 두 한도를 모두 통과합니다. 포크에서 **Payment replay demo → Run workflow → churn**을 실행하면 `review.md`와 `restored.md`를 함께 받을 수 있습니다.
+
+`timeline`에서는 `--max-distinct-instances 1`, [정책](#발화-지연-정책)에서는 `"max_distinct_instances": 1`, GitHub Action에서는 `timeline-max-distinct-instances: '1'`을 사용합니다. 해당 경보의 체크포인트가 있는 그룹마다 `0s`부터 `--end`까지 검사합니다. 발화를 기대하는 체크포인트가 없어도 되며 `--start`로 표시 범위를 줄여도 검사 구간은 같습니다.
+
+조건에 맞는 최종 라벨 조합이 같으면 잠시 해제됐다 다시 발화하거나 주석이 바뀌어도 한 번만 셉니다. Alertmanager의 알림 수는 그룹화 설정에 따라 달라집니다.
+
+`review.json`의 `timeline.distinct_instance_gate.groups`에는 고유 인스턴스 수(`before_distinct`, `after_distinct`)와 값이나 존재 여부가 달라지는 라벨 키(`before_varying_labels`, `after_varying_labels`)가 기록됩니다. 이 예제에서 수정 룰의 인스턴스를 구분하는 키는 `pod`입니다. 한도를 넘으면 `status`가 `too_many_distinct_instances`이고 최초 초과 시각(`first_excess_offset_ms`)과 그때까지의 고유 인스턴스 수(`first_excess_count`)가 기록됩니다.
+
 #### Git 커밋의 룰로 타임라인 재생
 
 `timeline`에서도 `--before-ref`와 `--after-ref`를 지정해 각 커밋의 룰을 읽을 수 있습니다. 두 커밋의 공통 경로를 `--rule-file`로 제공하거나, `--before-rule-file`과 `--after-rule-file`로 양쪽 목록을 각각 제공합니다. 룰 경로는 저장소 루트 기준이며 각 옵션을 반복할 수 있습니다. `--repo DIR`을 생략하면 현재 디렉터리의 Git 저장소를 사용합니다.
@@ -1538,7 +1585,7 @@ jobs:
           persist-credentials: false
       - name: Compare alert rules
         id: compare
-        uses: cynkai/incident-to-promtool@v0.20.0
+        uses: cynkai/incident-to-promtool@v0.21.0
         with:
           fixtures: |
             tests/fixtures/payment.test.yml
@@ -1652,7 +1699,7 @@ CI가 생성한 `replay.sh`와 복사 가능한 재실행 명령에도 파일별
 
 #### PR에서 최초 발화 지연 검사
 
-`timeline-alertname`, `timeline-end`와 함께 최초 발화 지연(`timeline-max-delay`), 오탐 검사(`timeline-quiet-through`), 발화 기한(`timeline-fire-by`), 해제 기한(`timeline-resolve-by`), 재발화 한도(`timeline-max-refires`), [동시 발화 한도](#동시에-발화하는-경보-수-제한)(`timeline-max-firing-instances`) 중 하나 이상을 설정합니다. `fixture` 또는 `fixtures`에서는 `timeline-fixture`, `bundle` 또는 `bundles`에서는 `timeline-bundle`로 대상을 선택합니다. 입력이 하나면 그 파일을 기본으로 선택합니다. 여러 개면 해당 선택 옵션이 필요합니다. 선택할 때는 입력에 적은 경로를 그대로 사용합니다.
+`timeline-alertname`, `timeline-end`와 함께 최초 발화 지연(`timeline-max-delay`), 오탐 검사(`timeline-quiet-through`), 발화 기한(`timeline-fire-by`), 해제 기한(`timeline-resolve-by`), 재발화 한도(`timeline-max-refires`), [동시 발화 한도](#동시에-발화하는-경보-수-제한)(`timeline-max-firing-instances`), [고유 인스턴스 한도](#장애-전체의-고유-경보-인스턴스-수-제한)(`timeline-max-distinct-instances`) 중 하나 이상을 설정합니다. `fixture` 또는 `fixtures`에서는 `timeline-fixture`, `bundle` 또는 `bundles`에서는 `timeline-bundle`로 대상을 선택합니다. 입력이 하나면 그 파일을 기본으로 선택합니다. 여러 개면 해당 선택 옵션이 필요합니다. 선택할 때는 입력에 적은 경로를 그대로 사용합니다.
 
 체크포인트 검사에서 읽은 테스트와 룰을 사용해 `0s`부터 `timeline-end`까지 발화 상태를 관측합니다. `timeline-end`는 선택한 테스트의 평가 간격에 맞춥니다. 선택한 체크포인트 게이트(`strict` 또는 `regressions`)와 지정한 타임라인 조건을 모두 통과하면 단계가 성공합니다.
 
@@ -1685,12 +1732,16 @@ Markdown은 체크포인트 결과와 발화 타임라인을 함께 보여줍니
   "schema_version": 1,
   "checks": [
     {"source": "tests/fixtures/payment-timeout.test.yml", "alertname": "PaymentErrorsHigh", "end": "10m", "max_delay": "0s", "fire_by": "7m"},
-    {"source": "tests/fixtures/payment-peak.test.yml", "alertname": "PaymentErrorsHigh", "end": "10m", "fire_by": "7m", "max_refires": 0, "max_firing_instances": 1}
+    {"source": "tests/fixtures/payment-peak.test.yml", "alertname": "PaymentErrorsHigh", "end": "10m", "fire_by": "7m", "max_refires": 0, "max_firing_instances": 1, "max_distinct_instances": 3}
   ]
 }
 ```
 
-입력이 하나면 `source`를 생략할 수 있습니다. 여러 개면 각 검사에 명령이나 액션에 지정한 테스트 또는 ZIP 경로를 그대로 적습니다. 같은 `source`와 `alertname`도 `match_labels`가 다르면 여러 번 검사할 수 있습니다. 예를 들어 `"match_labels": {"region": "east"}`로 동부를 지정합니다. 각 검사에는 `max_delay`, `quiet_through`, `fire_by`, `resolve_by`, `max_refires`, `max_firing_instances` 중 하나 이상을 지정합니다. `max_refires`와 `max_firing_instances`에는 0 이상의 정수를 사용합니다. [동시 발화 한도](#동시에-발화하는-경보-수-제한)가 0이면 `quiet_through`만 함께 지정할 수 있습니다. `end`는 해당 테스트의 평가 시점에 맞추고 발화·해제 기한은 `end` 이하로 지정합니다. [오탐 검사](#체크포인트-사이의-오탐-검사)의 `quiet_through`는 `end` 이하여야 하며 `fire_by`와 함께 사용하면 `fire_by`보다 빨라야 합니다. `max_delay`에는 `0s`도 사용할 수 있습니다. 전체 정책은 룰 버전마다 최대 10,000개의 평가 시점을 사용할 수 있습니다.
+입력이 하나면 `source`를 생략할 수 있습니다. 여러 개면 각 검사에 명령이나 액션에 지정한 테스트 또는 ZIP 경로를 그대로 적습니다. 같은 `source`와 `alertname`도 `match_labels`가 다르면 여러 번 검사할 수 있습니다. 예를 들어 `"match_labels": {"region": "east"}`로 동부를 지정합니다. 각 검사에는 `max_delay`, `quiet_through`, `fire_by`, `resolve_by`, `max_refires`, `max_firing_instances`, `max_distinct_instances` 중 하나 이상을 지정합니다.
+
+`max_refires`, `max_firing_instances`, `max_distinct_instances`에는 0 이상의 정수를 사용합니다. [동시 발화 한도](#동시에-발화하는-경보-수-제한)나 [고유 인스턴스 한도](#장애-전체의-고유-경보-인스턴스-수-제한)가 0이면 `fire_by`, `resolve_by`, `max_delay`, `max_refires`와 함께 지정할 수 없습니다.
+
+`end`는 해당 테스트의 평가 시점에 맞추고 발화·해제 기한은 `end` 이하로 지정합니다. [오탐 검사](#체크포인트-사이의-오탐-검사)의 `quiet_through`는 `end` 이하여야 하며 `fire_by`와 함께 사용하면 `fire_by`보다 빨라야 합니다. `max_delay`에는 `0s`도 사용할 수 있습니다. 전체 정책은 룰 버전마다 최대 10,000개의 평가 시점을 사용할 수 있습니다.
 
 `compare`에서 `--fixture-ref`를 사용하면 그 커밋에서 정책을 읽습니다. Git의 `compare-bundle`은 `--bundle-ref`에서, Action의 번들 비교는 `before-ref`에서 정책을 읽습니다. 이때 정책과 `source` 경로는 저장소 루트 기준입니다. 나머지 경우에는 로컬 파일 경로를 사용합니다.
 
@@ -1709,7 +1760,7 @@ python3 incident_to_promtool.py compare \
 ```yaml
 - name: Compare alert rules and timing policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.20.0
+  uses: cynkai/incident-to-promtool@v0.21.0
   with:
     fixtures: |
       tests/fixtures/payment-timeout.test.yml
@@ -1737,7 +1788,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - id: verify
-        uses: cynkai/incident-to-promtool/verify-bundle@v0.20.0
+        uses: cynkai/incident-to-promtool/verify-bundle@v0.21.0
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
@@ -1771,7 +1822,7 @@ jobs:
 ```yaml
 - name: Compare alert rules from bundles
   id: compare
-  uses: cynkai/incident-to-promtool@v0.20.0
+  uses: cynkai/incident-to-promtool@v0.21.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -2116,7 +2167,7 @@ python3 incident_to_promtool.py compare-bundle tests/fixtures/payment-baseline.z
 
 ##### 번들의 최초 발화 지연 검사
 
-`compare-bundle`에서 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-quiet-through`, `--timeline-fire-by`, `--timeline-resolve-by`, `--timeline-max-refires`, `--timeline-max-firing-instances` 중 하나 이상을 지정하면 체크포인트 검사에서 검증한 테스트와 룰로 지정한 타임라인 조건을 검사합니다. ZIP에 보관한 기준 룰과 외부 기준 룰 모두 사용할 수 있습니다.
+`compare-bundle`에서 `--timeline-alertname`, `--timeline-end`와 함께 `--timeline-max-delay`, `--timeline-quiet-through`, `--timeline-fire-by`, `--timeline-resolve-by`, `--timeline-max-refires`, `--timeline-max-firing-instances`, `--timeline-max-distinct-instances` 중 하나 이상을 지정하면 체크포인트 검사에서 검증한 테스트와 룰로 지정한 타임라인 조건을 검사합니다. ZIP에 보관한 기준 룰과 외부 기준 룰 모두 사용할 수 있습니다.
 
 ```sh
 python3 incident_to_promtool.py compare-bundle demo/generated/payment-baseline.zip \
@@ -2180,7 +2231,7 @@ GitHub Actions는 `before-ref`에서 ZIP과 정책을 읽습니다. 아래 예�
 ```yaml
 - name: Compare alert rules and bundle coverage policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.20.0
+  uses: cynkai/incident-to-promtool@v0.21.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip

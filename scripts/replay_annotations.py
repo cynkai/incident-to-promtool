@@ -9,6 +9,7 @@ from action_annotations import (
 from incident_to_promtool import (
     alert_coverage_result, as_duration, coverage_failures, coverage_passed, timeline_alert_label, timeline_passed,
 )
+from prometheus_rules import promql_label_name
 
 
 def checkpoint_findings(report):
@@ -113,6 +114,20 @@ def instance_failure(gate):
             f"Candidate peak {group['after_peak']} at {peak}. Baseline peak {group['before_peak']}.")
 
 
+def distinct_instance_failure(gate):
+    group = next(row for row in gate["groups"] if row["status"] != "passed")
+    first = as_duration(group["first_excess_offset_ms"])
+    detail = (f"In group {group['group']}, the distinct instance count first exceeded the limit of "
+              f"{gate['max_distinct_instances']} at {first} ({group['first_excess_count']} observed). "
+              f"Candidate total {group['after_distinct']}. Baseline total {group['before_distinct']}.")
+    if names := group["after_varying_labels"]:
+        keys = [promql_label_name(log_excerpt(name, 40)) for name in names[:3]]
+        if len(names) > len(keys):
+            keys.append(f"{len(names) - len(keys)} more")
+        detail += " Varying labels include " + ", ".join(keys) + "."
+    return detail
+
+
 def timing_findings(report):
     checks = (report["timeline"],) if "timeline" in report else report.get("timeline_policy", {}).get("checks", ())
     for check in checks:
@@ -132,6 +147,8 @@ def timing_findings(report):
             reasons.append(refire_failure(refires, end))
         if (instances := check.get("instance_gate")) and not instances["passed"]:
             reasons.append(instance_failure(instances))
+        if (distinct := check.get("distinct_instance_gate")) and not distinct["passed"]:
+            reasons.append(distinct_instance_failure(distinct))
         bundle = check.get("bundle")
         path = bundle["path"] if bundle else check["fixture_path"]
         yield "Alert timing failed", path, " ".join(reasons)

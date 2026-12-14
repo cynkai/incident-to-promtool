@@ -80,7 +80,19 @@ def firing_labels_match(detail, alertname, match_labels):
     return matched
 
 
-def firing_instance_count(detail, alertname, match_labels=None):
-    """Count distinct final label sets at one tick, independent of annotations and rule order."""
+def firing_identities(detail, alertname, match_labels=None):
+    """Return final label sets at one tick, independent of annotations and rule order."""
     matches = _matching_firing_labels(detail, alertname, match_labels)
-    return len({frozenset(labels.items()) for labels in matches})
+    return {frozenset(labels.items()) for labels in matches}
+
+
+def firing_instance_count(detail, alertname, match_labels=None):
+    return len(firing_identities(detail, alertname, match_labels))
+
+
+def varying_label_names(identities):
+    """Find keys with different values or missing from some identities, without exposing values."""
+    if len(identities) < 2:
+        return []
+    reference = next(iter(identities))
+    return sorted({name for identity in identities for name, _ in identity ^ reference})

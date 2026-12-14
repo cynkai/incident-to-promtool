@@ -69,12 +69,23 @@ if [[ -n "${INCIDENT_TIMELINE_MATCH_LABELS:-}" && -z "${timeline_label_arguments
     exit 2
 fi
 timeline_end=${INCIDENT_TIMELINE_END:-}
-timeline_max_delay=${INCIDENT_TIMELINE_MAX_DELAY:-}
-timeline_fire_by=${INCIDENT_TIMELINE_FIRE_BY:-}
-timeline_quiet_through=${INCIDENT_TIMELINE_QUIET_THROUGH:-}
-timeline_resolve_by=${INCIDENT_TIMELINE_RESOLVE_BY:-}
-timeline_max_refires=${INCIDENT_TIMELINE_MAX_REFIRES:-}
-timeline_max_firing_instances=${INCIDENT_TIMELINE_MAX_FIRING_INSTANCES:-}
+timeline_limit_arguments=()
+add_timeline_limit() {
+    if [[ -n "$2" ]]; then
+        if [[ ! "$2" =~ [^[:space:]] ]]; then
+            printf '%s requires a value.\n' "$1" >&2
+            exit 2
+        fi
+        timeline_limit_arguments+=("--$1=$2")
+    fi
+}
+add_timeline_limit timeline-max-delay "${INCIDENT_TIMELINE_MAX_DELAY:-}"
+add_timeline_limit timeline-fire-by "${INCIDENT_TIMELINE_FIRE_BY:-}"
+add_timeline_limit timeline-quiet-through "${INCIDENT_TIMELINE_QUIET_THROUGH:-}"
+add_timeline_limit timeline-resolve-by "${INCIDENT_TIMELINE_RESOLVE_BY:-}"
+add_timeline_limit timeline-max-refires "${INCIDENT_TIMELINE_MAX_REFIRES:-}"
+add_timeline_limit timeline-max-firing-instances "${INCIDENT_TIMELINE_MAX_FIRING_INSTANCES:-}"
+add_timeline_limit timeline-max-distinct-instances "${INCIDENT_TIMELINE_MAX_DISTINCT_INSTANCES:-}"
 timeline_fixture=${INCIDENT_TIMELINE_FIXTURE:-}
 timeline_bundle=${INCIDENT_TIMELINE_BUNDLE:-}
 timeline_policy=${INCIDENT_TIMELINE_POLICY:-}
@@ -115,9 +126,7 @@ if [[ -n "$timeline_policy" ]]; then
     timeline_mode=policy
 fi
 if [[ -n "$timeline_alertname" || -n "${timeline_label_arguments[0]:-}" || -n "$timeline_end" ||
-      -n "$timeline_max_delay" || -n "$timeline_fire_by" || -n "$timeline_quiet_through" ||
-      -n "$timeline_resolve_by" || -n "$timeline_max_refires" || -n "$timeline_max_firing_instances" ||
-      -n "$timeline_fixture" || -n "$timeline_bundle" ]]; then
+      -n "${timeline_limit_arguments[0]:-}" || -n "$timeline_fixture" || -n "$timeline_bundle" ]]; then
     if [[ "$timeline_mode" == policy ]]; then
         printf 'Provide timeline-policy or individual timeline inputs.\n' >&2
         exit 2
@@ -131,10 +140,8 @@ if [[ -n "$timeline_alertname" || -n "${timeline_label_arguments[0]:-}" || -n "$
         exit 2
     fi
     if [[ ! "$timeline_alertname" =~ [^[:space:]] || ! "$timeline_end" =~ [^[:space:]] ||
-          ( ! "$timeline_max_delay" =~ [^[:space:]] && ! "$timeline_fire_by" =~ [^[:space:]] &&
-            ! "$timeline_quiet_through" =~ [^[:space:]] && ! "$timeline_resolve_by" =~ [^[:space:]] &&
-            ! "$timeline_max_refires" =~ [^[:space:]] && ! "$timeline_max_firing_instances" =~ [^[:space:]] ) ]]; then
-        printf 'Provide timeline-alertname, timeline-end, and at least one of timeline-max-delay, timeline-fire-by, timeline-quiet-through, timeline-resolve-by, timeline-max-refires or timeline-max-firing-instances.\n' >&2
+          -z "${timeline_limit_arguments[0]:-}" ]]; then
+        printf 'Provide timeline-alertname, timeline-end, and at least one timing or instance limit.\n' >&2
         exit 2
     fi
     timeline_mode=single
@@ -200,25 +207,7 @@ if [[ "$timeline_mode" == policy ]]; then
     comparison_arguments+=(--timeline-policy="$timeline_policy")
 elif [[ "$timeline_mode" == single ]]; then
     comparison_arguments+=(--timeline-alertname="$timeline_alertname" --timeline-end="$timeline_end")
-    comparison_arguments+=("${timeline_label_arguments[@]}")
-    if [[ -n "$timeline_max_delay" ]]; then
-        comparison_arguments+=(--timeline-max-delay="$timeline_max_delay")
-    fi
-    if [[ -n "$timeline_fire_by" ]]; then
-        comparison_arguments+=(--timeline-fire-by="$timeline_fire_by")
-    fi
-    if [[ -n "$timeline_quiet_through" ]]; then
-        comparison_arguments+=(--timeline-quiet-through="$timeline_quiet_through")
-    fi
-    if [[ -n "$timeline_resolve_by" ]]; then
-        comparison_arguments+=(--timeline-resolve-by="$timeline_resolve_by")
-    fi
-    if [[ -n "$timeline_max_refires" ]]; then
-        comparison_arguments+=(--timeline-max-refires="$timeline_max_refires")
-    fi
-    if [[ -n "$timeline_max_firing_instances" ]]; then
-        comparison_arguments+=(--timeline-max-firing-instances="$timeline_max_firing_instances")
-    fi
+    comparison_arguments+=("${timeline_label_arguments[@]}" "${timeline_limit_arguments[@]}")
     if [[ -n "$timeline_fixture" ]]; then
         comparison_arguments+=(--timeline-fixture="$timeline_fixture")
     elif [[ -n "$timeline_bundle" ]]; then

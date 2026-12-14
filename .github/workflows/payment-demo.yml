@@ -4,6 +4,7 @@ run-name: >-
   || inputs.scenario == 'routing' && 'Replay payment on-call routes'
   || inputs.scenario == 'quiet' && 'Catch a false alarm and compare four queue alert holds'
   || inputs.scenario == 'fanout' && 'Catch simultaneous alerts between four passing checkpoints'
+  || inputs.scenario == 'churn' && 'Catch a single alert rotating across three pods'
   || inputs.scenario == 'missing-rule' && 'Catch a renamed alert and verify the restored rule'
   || inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)'
   || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline')
@@ -22,6 +23,7 @@ on:
           - firing
           - quiet
           - fanout
+          - churn
           - missing-rule
           - recovery
           - flapping
@@ -166,7 +168,7 @@ jobs:
     if: >-
       ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep'
       || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' || inputs.scenario == 'missing-rule'
-      || inputs.scenario == 'fanout' }}
+      || inputs.scenario == 'fanout' || inputs.scenario == 'churn' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -183,6 +185,35 @@ jobs:
         run: |
           python3 incident_to_promtool.py demo "--$SCENARIO" --promtool "$RUNNER_TEMP/promtool" \
             --output-dir "$RUNNER_TEMP/queue-replay" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Detect rotating pod labels and restore the two-minute average
+        if: ${{ inputs.scenario == 'churn' }}
+        shell: bash
+        run: |
+          cli=(python3 "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          results="$RUNNER_TEMP/queue-replay"
+          echo '# 1. Expect the distinct instance check to fail even though only one pod fires at a time.' >> "$GITHUB_STEP_SUMMARY"
+          "${cli[@]}" demo --churn --output-dir "$results" \
+            --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
+          cd "$results"
+          "${cli[@]}" compare queue.test.yml --capture-summary capture.json \
+            --before after.rules.yml --after before.rules.yml \
+            --timeline-alertname QueueBacklog --timeline-end 5m --timeline-fire-by 1m \
+            --timeline-resolve-by 5m --timeline-max-refires 0 --timeline-max-firing-instances 1 \
+            --timeline-max-distinct-instances 1 --promtool "$RUNNER_TEMP/promtool" \
+            --json-report restored.json --junit-report restored.xml > restored.md
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          restored = json.loads(Path("restored.json").read_bytes())
+          assert restored["summary"]["before"] == restored["summary"]["after"] == {"matched": 4, "total": 4}
+          row, = restored["timeline"]["distinct_instance_gate"]["groups"]
+          assert (row["before_distinct"], row["after_distinct"]) == (3, 1)
+          assert row["before_varying_labels"] == ["pod"] and not row["after_varying_labels"]
+          PY
+          printf '\n# 2. Restore the rolling average. One pod stays selected until recovery.\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat restored.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Catch concurrent pod alerts and verify a narrower threshold
         if: ${{ inputs.scenario == 'fanout' }}

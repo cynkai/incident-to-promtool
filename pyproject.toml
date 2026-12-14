@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "incident-to-promtool"
-version = "0.20.0"
+version = "0.21.0"
 description = "Replay past incidents to test Prometheus alert rules and Alertmanager routes offline."
 readme = "README.md"
 license = "MIT"
@@ -35,7 +35,7 @@ packages = ["incident_to_promtool_demo", "incident_to_promtool_demo.samples",
             "incident_to_promtool_demo.samples.recovery", "incident_to_promtool_demo.samples.otel",
             "incident_to_promtool_demo.samples.group_order", "incident_to_promtool_demo.samples.region",
             "incident_to_promtool_demo.samples.quiet", "incident_to_promtool_demo.samples.missing_rule",
-            "incident_to_promtool_demo.samples.fanout"]
+            "incident_to_promtool_demo.samples.fanout", "incident_to_promtool_demo.samples.churn"]
 include-package-data = false
 
 [tool.setuptools.package-dir]
@@ -54,6 +54,7 @@ include-package-data = false
 "incident_to_promtool_demo.samples.quiet" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
 "incident_to_promtool_demo.samples.missing_rule" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
 "incident_to_promtool_demo.samples.fanout" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
+"incident_to_promtool_demo.samples.churn" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
 "incident_to_promtool_demo.samples.region" = [
     "demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml", "timing.policy.json",
 ]

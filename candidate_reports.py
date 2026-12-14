@@ -5,8 +5,8 @@ from xml.etree import ElementTree
 
 from incident_to_promtool import (
     TIMELINE_GATE_KEYS, XML_INVALID, alert_coverage_result, as_duration, comparison_junit_suites, format_instance_peak,
-    format_refire_count, format_timeline_shift, markdown_code, quiet_result, refire_result, resolution_result,
-    serialize_junit, timeline_alert_label, timeline_passed,
+    format_refire_count, format_timeline_shift, format_varying_labels, markdown_code, quiet_result, refire_result,
+    resolution_result, serialize_junit, timeline_alert_label, timeline_passed,
 )
 
 TIMING_REQUIREMENTS = {
@@ -16,6 +16,7 @@ TIMING_REQUIREMENTS = {
     "refire_gate": ("Max refires", "max_refires"),
     "quiet_gate": ("Quiet through", "quiet_through_ms"),
     "instance_gate": ("Max firing instances", "max_firing_instances"),
+    "distinct_instance_gate": ("Max distinct instances", "max_distinct_instances"),
 }
 
 
@@ -25,11 +26,17 @@ def timing_requirement(key, gate):
     return f"{label} {value}"
 
 
-def instance_observation(group):
+def instance_observation(group, kind="firing"):
     if group["status"] == "passed":
         return "Passed"
     offset = as_duration(group["first_excess_offset_ms"])
-    return f"First exceeded at {offset} ({group['first_excess_count']} firing)"
+    return f"First exceeded at {offset} ({group['first_excess_count']} {kind})"
+
+
+def distinct_summary(group, side="after"):
+    total = str(group[f"{side}_distinct"])
+    keys = group[f"{side}_varying_labels"]
+    return f"{total} (varying labels {format_varying_labels(keys)})" if keys else total
 
 
 def verdict(passed):
@@ -111,6 +118,8 @@ def first_timing_blocker(comparison):
                 observation = quiet_result(group)
             elif key == "instance_gate":
                 observation = f"{instance_observation(group)}. Peak {format_instance_peak(group)}"
+            elif key == "distinct_instance_gate":
+                observation = f"{instance_observation(group, 'distinct')}. Total {distinct_summary(group)}"
             else:
                 observation = f"{group['after_refires']} observed. {refire_result(group)}"
             return (
@@ -148,10 +157,13 @@ def print_timing_observations(candidates):
     has_resolution = any("resolution_gate" in check for check in checks)
     has_refires = any("refire_gate" in check for check in checks)
     has_instances = any("instance_gate" in check for check in checks)
+    has_distinct = any("distinct_instance_gate" in check for check in checks)
     title = "First observed firing and final resolution" if has_resolution else "First observed firing"
     if has_refires:
         title = "First firing, final resolution and refires" if has_resolution else "First observed firing and refires"
-    if has_instances:
+    if has_distinct:
+        title = "Alert timing and distinct firing instances"
+    elif has_instances:
         title = "Alert timing and peak firing instances"
     print(f"\n### {title}\n")
     print("Times are offsets from each test group's start.\n")
@@ -160,6 +172,8 @@ def print_timing_observations(candidates):
     if has_instances:
         print("A peak is the maximum number of distinct alert label sets firing at one evaluation. "
               "Its offset marks the first time that count was reached.\n")
+    if has_distinct:
+        print("Each distinct total counts a firing label set once across the whole check, even if it fires again.\n")
     headers = ["Candidate", "Incident fixture", "Alert", "Group", "Observation window",
                "Baseline first firing", "Candidate first firing"]
     if has_resolution:
@@ -168,6 +182,8 @@ def print_timing_observations(candidates):
         headers.append("Refires (baseline → candidate)")
     if has_instances:
         headers.append("Peak firing instances (baseline → candidate)")
+    if has_distinct:
+        headers.append("Distinct instances (baseline → candidate)")
     headers.append("Timing checks")
     table_row(headers)
     separators = ["---"] * len(headers)
@@ -183,6 +199,7 @@ def print_timing_observations(candidates):
             baseline_resolutions = {}
             refire_counts = {}
             peaks = {}
+            totals = {}
             for key, limit_key, label in (
                 ("gate", "max_delay_ms", "Max delay"), ("deadline_gate", "fire_by_ms", "Fire by"),
             ):
@@ -206,12 +223,17 @@ def print_timing_observations(candidates):
                 limit = as_duration(gate["quiet_through_ms"])
                 for group in gate["groups"]:
                     results[group["group"]].append(f"Quiet through {limit} — {quiet_result(group)}")
-            if gate := check.get("instance_gate"):
-                limit = timing_requirement("instance_gate", gate)
+            for key, kind, cells, render in (
+                ("instance_gate", "firing", peaks, format_instance_peak),
+                ("distinct_instance_gate", "distinct", totals, distinct_summary),
+            ):
+                if not (gate := check.get(key)):
+                    continue
+                limit = timing_requirement(key, gate)
                 for group in gate["groups"]:
                     number = group["group"]
-                    peaks[number] = f"{format_instance_peak(group, 'before')} → {format_instance_peak(group)}"
-                    results[number].append(f"{limit} — {instance_observation(group)}")
+                    cells[number] = f"{render(group, 'before')} → {render(group)}"
+                    results[number].append(f"{limit} — {instance_observation(group, kind)}")
             window = f"{as_duration(check['start_offset_ms'])}–{as_duration(check['end_offset_ms'])}"
             alert = markdown_code(timeline_alert_label(check))
             for group in check["groups"]:
@@ -223,6 +245,8 @@ def print_timing_observations(candidates):
                     observed.append(refire_counts.get(group["group"], "Not checked"))
                 if has_instances:
                     observed.append(peaks.get(group["group"], "Not checked"))
+                if has_distinct:
+                    observed.append(totals.get(group["group"], "Not checked"))
                 table_row([
                     markdown_code(candidate["name"]), markdown_code(check["fixture_path"]), alert,
                     group["group"], window, *observed, "<br>".join(results[group["group"]]) or "Not checked",

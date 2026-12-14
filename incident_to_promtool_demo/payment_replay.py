@@ -86,17 +86,25 @@ def verify_missing_rule_demo(workspace, status):
         raise ValueError("expected quiet checks to pass and alert coverage to flag both sides of the rename")
 
 
-def verify_fanout_demo(workspace, status):
+def verify_instance_demo(workspace, status, *, churn):
     report = json.loads((workspace / "review.json").read_bytes())
     timeline = report["timeline"]
     instances = timeline["instance_gate"]
     group, = instances["groups"]
     if (status != 1 or not report["gate"]["passed"]
             or any(report["summary"][side] != {"matched": 4, "total": 4} for side in ("before", "after"))
-            or not all(timeline[key]["passed"] for key in ("deadline_gate", "resolution_gate", "refire_gate"))
-            or instances["passed"] or group["before_peak"] != 1 or group["after_peak"] != 3
+            or not all(timeline[key]["passed"] for key in ("deadline_gate", "resolution_gate", "refire_gate"))):
+        raise ValueError("expected all four checkpoints and the firing, recovery and refire checks to pass")
+    if churn:
+        distinct = timeline["distinct_instance_gate"]
+        identities, = distinct["groups"]
+        if (not instances["passed"] or group["before_peak"] != 1 or group["after_peak"] != 1
+                or distinct["passed"] or identities["before_distinct"] != 1 or identities["after_distinct"] != 3
+                or identities["after_varying_labels"] != ["pod"] or identities["first_excess_offset_ms"] != 120_000):
+            raise ValueError("expected the candidate to fire on three different pods, one at a time")
+    elif (instances["passed"] or group["before_peak"] != 1 or group["after_peak"] != 3
             or group["first_excess_offset_ms"] != 120_000 or group["after_peak_offset_ms"] != 180_000):
-        raise ValueError("expected all four checkpoints to pass and the candidate to peak at three alerts at 3m")
+        raise ValueError("expected the candidate to peak at three alerts at 3m")
 
 
 def demo_main(argv):
@@ -132,6 +140,8 @@ def demo_main(argv):
                       help="catch a renamed alert that passes every quiet check (requires the review extra)")
     mode.add_argument("--fanout", action="store_true",
                       help="catch three pods firing at once between passing checkpoints")
+    mode.add_argument("--churn", action="store_true",
+                      help="catch an alert moving across three pods while only one fires at a time")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -203,12 +213,15 @@ def demo_main(argv):
 
                 return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
             inputs = SAMPLES
-            if args.fanout:
+            if args.fanout or args.churn:
                 fixture = "queue.test.yml"
                 timing = [*deadline_options("QueueBacklog", "5m", "1m"), "--timeline-resolve-by", "5m",
                           "--timeline-max-refires", "0", "--timeline-max-firing-instances", "1"]
-                status = run_rule_replay(workspace, sample_files().joinpath("fanout"), promtool, fixture, timing)
-                verify_fanout_demo(workspace, status)
+                if args.churn:
+                    timing.extend(["--timeline-max-distinct-instances", "1"])
+                samples = sample_files().joinpath("churn" if args.churn else "fanout")
+                status = run_rule_replay(workspace, samples, promtool, fixture, timing)
+                verify_instance_demo(workspace, status, churn=args.churn)
                 status = 0
             elif args.missing_rule:
                 fixture = "queue.test.yml"

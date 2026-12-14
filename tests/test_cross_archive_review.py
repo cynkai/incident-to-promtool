@@ -243,6 +243,52 @@ class CrossArchiveReviewTests(unittest.TestCase):
                 self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
                 self.cli(*args, status=2)
 
+    def test_distinct_instances_must_agree_with_label_scope_firing_ticks_and_peaks(self):
+        report = comparison([("incident.yml", None)], "strict")
+        fired = {"first_firing_offset_ms": 0, "firing_ticks": 2,
+                 "firing_intervals": [{"start_offset_ms": 0, "end_offset_ms": 60_000}]}
+        group = {"group": 1, "before": fired, "after": fired}
+        row = {"group": 1, "status": "passed", "before_distinct": 3, "after_distinct": 2,
+               "before_varying_labels": ["pod"], "after_varying_labels": ["pod", "worker|<name>"],
+               "first_excess_count": None, "first_excess_offset_ms": None}
+        gate = {"mode": "max-distinct-instances", "max_distinct_instances": 2, "passed": True,
+                "checked_groups": 1, "groups": [row]}
+        peak = {"group": 1, "status": "passed", "before_peak": 3, "before_peak_offset_ms": 0,
+                "after_peak": 1, "after_peak_offset_ms": 0, "excess_ticks": 0,
+                "first_excess_count": None, "first_excess_offset_ms": None}
+        check = {"fixture_path": "incident.yml", "alertname": "Queue", "match_labels": {"region": "west"},
+                 "start_offset_ms": 0, "end_offset_ms": 60_000, "evaluation_interval_ms": 60_000, "groups": [group],
+                 "instance_gate": {"mode": "max-firing-instances", "max_firing_instances": 1,
+                                   "passed": True, "checked_groups": 1, "groups": [peak]},
+                 "distinct_instance_gate": gate}
+        report["timeline"] = check
+        self.write_archive("first.zip")
+        args = ["last.zip", "--explain", "--also-passed", "first.zip"]
+        self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+        markdown = self.cli(*args).decode()
+        self.assertIn("Max distinct instances 2", markdown)
+        self.assertIn("distinct firing instances 2", markdown)
+        self.assertNotIn("worker|<name>", markdown)
+        self.assertIn("worker|<name>", unescape(markdown))
+        invalid_rows = [
+            {"before_distinct": 2}, {"before_distinct": 7}, {"after_distinct": True},
+            {"first_excess_count": 3}, {"first_excess_offset_ms": 0},
+            {"after_distinct": 0, "after_varying_labels": []}, {"after_distinct": 1},
+        ]
+        invalid_rows.extend({"after_varying_labels": labels} for labels in (
+            [], None, ["pod", "pod"], ["zone", "pod"], ["alertname"], ["region"], [1], [""], ["\ud800"],
+        ))
+        for edit in (
+            {"max_distinct_instances": 1}, {"max_distinct_instances": True},
+            # Three identities are impossible at a peak of one over two firing ticks.
+            {"max_distinct_instances": 3, "groups": [{**row, "after_distinct": 3}]},
+            *({"groups": [{**row, **changes}]} for changes in invalid_rows),
+        ):
+            with self.subTest(edit=edit):
+                report["timeline"] = {**check, "distinct_instance_gate": {**gate, **edit}}
+                self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+                self.cli(*args, status=2)
+
     def test_repeated_earlier_archives_preserve_cli_order_and_duplicate_rule_slots(self):
         archives = ["z-first.zip", "a-second.zip", "final.zip"]
         rules = [RULES[0], RULES[1], RULES[0]]

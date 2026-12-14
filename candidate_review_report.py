@@ -1,6 +1,6 @@
 """Render one candidate's recorded comparisons across passing archives."""
 
-from candidate_reports import TIMING_REQUIREMENTS, timeline_checks, timing_requirement, verdict
+from candidate_reports import TIMING_REQUIREMENTS, distinct_summary, timeline_checks, timing_requirement, verdict
 from incident_to_promtool import (
     as_duration, format_instance_peak, markdown_code, resolution_result, timeline_alert_label, timeline_passed,
 )
@@ -34,6 +34,7 @@ def timing_row(stage, check):
     resolutions = {row["group"]: row for row in check.get("resolution_gate", {}).get("groups", ())}
     refires = {row["group"]: row for row in check.get("refire_gate", {}).get("groups", ())}
     peaks = {row["group"]: row for row in check.get("instance_gate", {}).get("groups", ())}
+    distinct = {row["group"]: row for row in check.get("distinct_instance_gate", {}).get("groups", ())}
     observations = []
     for group in check["groups"]:
         number = group["group"]
@@ -50,6 +51,8 @@ def timing_row(stage, check):
                            f"{count} {'refire' if count == 1 else 'refires'}")
         if number in peaks:
             details.append(f"peak firing instances {format_instance_peak(peaks[number])}")
+        if number in distinct:
+            details.append(f"distinct firing instances {distinct_summary(distinct[number])}")
         observations.append(f"Group {number} — {', '.join(details)}")
     fixture = code(check["fixture_path"])
     alert = code(timeline_alert_label(check))

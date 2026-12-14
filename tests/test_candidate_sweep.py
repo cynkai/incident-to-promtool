@@ -203,6 +203,59 @@ class CandidateSweepTests(unittest.TestCase):
         self.assertEqual(review.stdout.count("peak firing instances 1 at 180s"), 2)
         self.assertIn("Max firing instances 0 | Group 1 — no firing observed, peak firing instances 0", review.stdout)
 
+    def test_distinct_instances_filter_a_sweep_with_identical_peaks_and_survive_replay(self):
+        fixture = json.loads((self.source / FIXTURE).read_bytes())
+        # Two extra pods only fire in gaps between the usual pod's firings.
+        series = fixture["tests"][0]["input_series"]
+        series.extend([
+            {"series": 'worker_queue_depth{queue="payments",pod="temporary-a"}',
+             "values": "0 0 0 120 0 0 0 0 0 0 0 0 0"},
+            {"series": 'worker_queue_depth{queue="payments",pod="temporary-b"}',
+             "values": "0 0 0 0 0 0 0 120 0 0 0 0 0"},
+        ])
+        incident = self.source / "pods.yml"
+        incident.write_text(json.dumps(fixture), encoding="utf-8")
+        args = [incident.name, "--before", RULES, "--promtool", PROMTOOL, "--include-evidence"]
+        result = cli(self.source, "compare-candidates", *args, "--vary-alert", ALERT, "--for", "0s", "--for", "1m",
+                     "--timeline-end", "12m", "--timeline-match-label", "queue=payments",
+                     "--timeline-max-firing-instances", "1", "--timeline-max-distinct-instances", "1",
+                     "--json-report", self.machine, "--junit-report", self.junit, "--export-passing", "passing.zip")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(self.machine.read_bytes())
+        self.assertEqual(report["sweep"]["passing_values"], ["1m"])
+        for row in report["candidates"]:
+            self.assertTrue(row["comparison"]["gate"]["passed"])
+            self.assertTrue(row["comparison"]["timeline"]["instance_gate"]["passed"])
+        self.assertIn("Max distinct instances 1 | First exceeded at 180s (2 distinct). Total 3", result.stdout)
+        self.assertIn("| 1 → 3 (varying labels <code>pod</code>) |", result.stdout)
+        self.assertNotIn("temporary-", result.stdout + self.machine.read_text() + self.junit.read_text())
+        failure, = ElementTree.parse(self.junit).findall(".//testcase[failure]")
+        self.assertIn("for=0s", failure.get("classname"))
+        self.assertEqual(json.loads(failure.findtext("failure"))["distinct_instance_gate"],
+                         report["candidates"][0]["comparison"]["timeline"]["distinct_instance_gate"])
+
+        # A longer run of the second pod now survives a one-minute hold.
+        series[-1]["values"] = "0 0 0 0 0 0 0 120 120 0 0 0 0"
+        incident.write_text(json.dumps(fixture), encoding="utf-8")
+        scope = {"source": incident.name, "alertname": ALERT, "end": "12m"}
+        checks = [
+            {**scope, "max_distinct_instances": 2},
+            {**scope, "match_labels": {"pod": "temporary-a"}, "max_distinct_instances": 0},
+            {**scope, "match_labels": {"queue": "payments"}, "fire_by": "2m"},
+        ]
+        policy = {"schema_version": 1, "checks": checks}
+        (self.source / "pods.json").write_text(json.dumps(policy), encoding="utf-8")
+        replay = cli(self.source, "compare-candidates", *args, "--timeline-policy", "pods.json",
+                     "--from-passing", "passing.zip", "--export-passing", "replay.zip")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertIn("| 0 → 0 | Max distinct instances 0 — Passed |", replay.stdout)
+        self.assertIn("| Not checked | Fire by 120s (Passed) |", replay.stdout)
+        review = cli(self.source, "export-candidate", "replay.zip", "--explain", "--also-passed", "passing.zip")
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertIn("distinct firing instances 1", review.stdout)
+        self.assertIn("distinct firing instances 2 (varying labels <code>pod</code>)", review.stdout)
+        self.assertNotIn("temporary-b", review.stdout)
+
     def test_queue_sweep_matches_independent_rule_replays_without_changing_sources(self):
         values = ["0s", "1m", "2m", "4m"]
         options = ["--vary-alert", ALERT, *(arg for value in values for arg in ("--keep-firing-for", value))]

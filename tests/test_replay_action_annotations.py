@@ -42,11 +42,12 @@ class ReplayActionAnnotationTests(unittest.TestCase):
             fixture = archive.read("incident.test.yml")
         (repo / PINNED_FIXTURE).write_bytes(fixture)
         (cls.workspace / WORKING_DIR / LOCAL_FIXTURE).write_bytes(fixture)
-        fanout = DEMO / "fanout"
-        subprocess.run([
-            sys.executable, ROOT / "incident_to_promtool.py", fanout / "demo.json",
-            "--matrix", fanout / "incident.matrix.json", "--output", cls.workspace / WORKING_DIR / "queue.test.yml",
-        ], check=True, capture_output=True, timeout=30)
+        samples = {"queue": DEMO / "fanout", "churn": DEMO / "churn"}
+        for name, sample in samples.items():
+            subprocess.run([
+                sys.executable, ROOT / "incident_to_promtool.py", sample / "demo.json",
+                "--matrix", sample / "incident.matrix.json", "--output", cls.workspace / WORKING_DIR / f"{name}.test.yml",
+            ], check=True, capture_output=True, timeout=30)
 
         def git(*args):
             subprocess.run([
@@ -56,16 +57,18 @@ class ReplayActionAnnotationTests(unittest.TestCase):
 
         shutil.copyfile(DEMO / "after.rules.yml", repo / "rules.yml")
         shutil.copyfile(DEMO / "kubernetes" / "after.yml", repo / "manifest.yml")
-        shutil.copyfile(fanout / "before.rules.yml", repo / "queue.yml")
+        for name, sample in samples.items():
+            shutil.copyfile(sample / "before.rules.yml", repo / f"{name}.yml")
         git("init", "-q")
-        git("add", "--", "archives", "rules.yml", "manifest.yml", "queue.yml")
+        git("add", "--", "archives", "rules.yml", "manifest.yml", "queue.yml", "churn.yml")
         git("commit", "-qm", "Capture original evidence and fast rule")
         git("rm", "--", BUNDLE, PINNED_FIXTURE)
         shutil.copyfile(DEMO / "before.rules.yml", repo / "rules.yml")
-        shutil.copyfile(fanout / "after.rules.yml", repo / "queue.yml")
+        for name, sample in samples.items():
+            shutil.copyfile(sample / "after.rules.yml", repo / f"{name}.yml")
         rules = (repo / "rules.yml").read_bytes()
         (repo / "renamed.yml").write_bytes(rules.replace(b"PaymentErrorsHigh", b"PaymentPage"))
-        git("add", "--", "rules.yml", "renamed.yml", "queue.yml")
+        git("add", "--", "rules.yml", "renamed.yml", "queue.yml", "churn.yml")
         git("commit", "-qm", "Delay the alert and remove historical captures")
 
     def action(self, status, *, reports=True, compact_checks=(), **inputs):
@@ -228,8 +231,11 @@ class ReplayActionAnnotationTests(unittest.TestCase):
         self.assertEqual(props["file"], (WORKING_DIR / "queue.test.yml").as_posix())
         for detail in details:
             self.assertIn(detail, message)
+        self.assert_archived_failure_replays(outputs, "--timeline-max-firing-instances=1")
+
+    def assert_archived_failure_replays(self, outputs, option):
         script = Path(outputs["replay-script-path"])
-        self.assertIn("--timeline-max-firing-instances=1", script.read_text())
+        self.assertIn(option, script.read_text())
         cli = script.with_name("incident-to-promtool")
         cli.write_text(
             f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(ROOT / "incident_to_promtool.py"))} "$@"\n'
@@ -253,9 +259,14 @@ class ReplayActionAnnotationTests(unittest.TestCase):
         )
         self.assertEqual((outputs["timeline-passed"], annotations), ("true", []))
 
+        message = self.scoped_policy_failure(inputs, "max_firing_instances")
+        for text in ("1 instance was firing at 120s", "limit of 0", "Baseline peak 0"):
+            self.assertIn(text, message)
+
+    def scoped_policy_failure(self, inputs, limit):
         policy = self.workspace / WORKING_DIR / "instances.json"
         policy.write_text(json.dumps({"schema_version": 1, "checks": [
-            {"alertname": "QueueBacklog", "end": "5m", "match_labels": {"pod": pod}, "max_firing_instances": cap}
+            {"alertname": "QueueBacklog", "end": "5m", "match_labels": {"pod": pod}, limit: cap}
             for pod, cap in (("worker-1", 1), ("worker-2", 0))
         ]}))
         self.addCleanup(policy.unlink)
@@ -265,8 +276,64 @@ class ReplayActionAnnotationTests(unittest.TestCase):
         self.assertEqual(outputs["timeline-passed"], "false")
         self.assertEqual([c["passed"] for c in report["timeline_policy"]["checks"]], [True, False])
         (_, message), = annotations
-        for text in ('QueueBacklog{pod="worker-2"}', "1 instance was firing at 120s", "limit of 0", "Baseline peak 0"):
-            self.assertIn(text, message)
+        self.assertIn('QueueBacklog{pod="worker-2"}', message)
+        return message
+
+    def test_distinct_instance_failure_replays_even_when_peak_passes(self):
+        details = ("distinct instance count", "limit of 1 at 120s (2 observed)", "Candidate total 3",
+                   "Baseline total 1", "Varying labels include pod")
+        annotations, outputs, report = self.action(
+            1, INCIDENT_FIXTURE="churn.test.yml", INCIDENT_RULE_FILES="churn.yml",
+            INCIDENT_TIMELINE_ALERTNAME="QueueBacklog", INCIDENT_TIMELINE_END="5m",
+            INCIDENT_TIMELINE_MAX_FIRING_INSTANCES="1", INCIDENT_TIMELINE_MAX_DISTINCT_INSTANCES="1",
+            INCIDENT_ARCHIVE_WORKING_INPUTS="true", compact_checks=("Timing gate **Failed**", *details),
+        )
+        self.assertTrue(report["gate"]["passed"])
+        self.assertTrue(report["timeline"]["instance_gate"]["passed"])
+        self.assertFalse(report["timeline"]["distinct_instance_gate"]["passed"])
+        self.assertEqual((outputs["newly-failed"], outputs["timeline-passed"]), ("0", "false"))
+        (props, message), = annotations
+        self.assertEqual(props["file"], (WORKING_DIR / "churn.test.yml").as_posix())
+        self.assertNotIn("worker-", message)
+        for detail in details:
+            self.assertIn(detail, message)
+        self.assert_archived_failure_replays(outputs, "--timeline-max-distinct-instances=1")
+
+    def test_distinct_limit_counts_returning_pod_once_and_respects_zero_in_policy(self):
+        inputs = {"INCIDENT_FIXTURE": "churn.test.yml", "INCIDENT_RULE_FILES": "churn.yml"}
+        annotations, outputs, _ = self.action(
+            0, INCIDENT_TIMELINE_ALERTNAME="QueueBacklog", INCIDENT_TIMELINE_END="5m",
+            INCIDENT_TIMELINE_MAX_DISTINCT_INSTANCES="3", **inputs,
+        )
+        self.assertEqual((outputs["timeline-passed"], annotations), ("true", []))
+        message = self.scoped_policy_failure(inputs, "max_distinct_instances")
+        self.assertIn("limit of 0 at 120s (1 observed)", message)
+        self.assertNotIn("Varying labels", message)
+
+    def test_distinct_limit_quotes_and_bounds_varying_label_names(self):
+        fixture = self.workspace / WORKING_DIR / "labels.test.yml"
+        data = json.loads(fixture.with_name("churn.test.yml").read_bytes())
+        group, = data["tests"]
+        names = ("a<id>\n%0A", "b" * 200, "cluster", "zone")
+        for i, series in enumerate(group["input_series"], start=1):
+            keys = ",".join(f'{json.dumps(name)}="worker-{i}"' for name in names)
+            series["series"] = f'queue{{{keys},service="checkout"}}'
+        for checkpoint in group["alert_rule_test"]:
+            for alert in checkpoint["exp_alerts"]:
+                labels = alert["exp_labels"]
+                labels.update(dict.fromkeys(names, labels.pop("pod")))
+        fixture.write_text(json.dumps(data))
+        self.addCleanup(fixture.unlink)
+        annotations, _, _ = self.action(
+            1, INCIDENT_FIXTURE=fixture.name, INCIDENT_RULE_FILES="churn.yml",
+            INCIDENT_TIMELINE_ALERTNAME="QueueBacklog", INCIDENT_TIMELINE_END="5m",
+            INCIDENT_TIMELINE_MAX_DISTINCT_INSTANCES="1", compact_checks=("a&#60;id&#62;", "1 more"),
+        )
+        (_, message), = annotations
+        self.assertIn(r'"a<id>\n%0A"', message)
+        self.assertNotIn("b" * 50, message)
+        self.assertNotIn("zone", message)
+        self.assertNotIn("worker-", message)
 
     def test_quiet_fixture_requires_positive_expectation_and_replays_the_same_gate(self):
         fixture = self.workspace / WORKING_DIR / "quiet.test.yml"
@@ -319,6 +386,9 @@ class ReplayActionAnnotationTests(unittest.TestCase):
             ({"INCIDENT_ALERT_COVERAGE": "unknown"}, "alert-coverage"),
             ({"INCIDENT_TIMELINE_MAX_FIRING_INSTANCES": "0"}, "timeline-alertname"),
             ({"INCIDENT_TIMELINE_POLICY": "timing.json", "INCIDENT_TIMELINE_MAX_FIRING_INSTANCES": "0"}, "timeline-policy"),
+            ({"INCIDENT_TIMELINE_MAX_DISTINCT_INSTANCES": "0"}, "timeline-alertname"),
+            ({"INCIDENT_TIMELINE_MAX_DISTINCT_INSTANCES": " "}, "timeline-max-distinct-instances"),
+            ({"INCIDENT_TIMELINE_POLICY": "policy", "INCIDENT_TIMELINE_MAX_DISTINCT_INSTANCES": "0"}, "timeline-policy"),
             ({"INCIDENT_FIXTURE_REF": "unavailable-fixture-ref"}, "unavailable-fixture-ref"),
         ):
             with self.subTest(inputs=inputs):

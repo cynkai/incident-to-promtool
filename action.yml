@@ -53,7 +53,7 @@ inputs:
     description: Show up to ten GitHub error annotations for failed checkpoint, timing, sample coverage, and alert coverage checks.
     default: 'true'
   timeline-alertname:
-    description: Alert name for the timing gate. Provide with timeline-end and at least one of timeline-max-delay, timeline-fire-by, timeline-quiet-through, timeline-resolve-by, timeline-max-refires or timeline-max-firing-instances.
+    description: Alert name for the timing gate. Provide with timeline-end and at least one timing or instance limit.
     required: false
   timeline-match-labels:
     description: Newline-separated NAME=VALUE pairs. Only alert instances matching every pair count toward the timing gate. Use with timeline-alertname.
@@ -78,6 +78,9 @@ inputs:
     required: false
   timeline-max-firing-instances:
     description: Maximum number of matching alert instances that may fire at once in each test group from 0s through timeline-end. Use 0 to require silence.
+    required: false
+  timeline-max-distinct-instances:
+    description: Maximum number of distinct matching alert instances that may fire in each test group from 0s through timeline-end. A returning alert with the same final labels counts once.
     required: false
   timeline-fixture:
     description: Choose the timing gate fixture by its exact fixture path. Required for the timing gate when comparing multiple fixtures.
@@ -161,6 +164,7 @@ runs:
         INCIDENT_TIMELINE_RESOLVE_BY: ${{ inputs.timeline-resolve-by }}
         INCIDENT_TIMELINE_MAX_REFIRES: ${{ inputs.timeline-max-refires }}
         INCIDENT_TIMELINE_MAX_FIRING_INSTANCES: ${{ inputs.timeline-max-firing-instances }}
+        INCIDENT_TIMELINE_MAX_DISTINCT_INSTANCES: ${{ inputs.timeline-max-distinct-instances }}
         INCIDENT_TIMELINE_FIXTURE: ${{ inputs.timeline-fixture }}
         INCIDENT_TIMELINE_BUNDLE: ${{ inputs.timeline-bundle }}
         INCIDENT_TIMELINE_POLICY: ${{ inputs.timeline-policy }}

@@ -8,6 +8,10 @@ from candidate_archive import open_candidate_archive, select_candidate
 from candidate_reports import TIMING_REQUIREMENTS
 from fixture_inputs import checked_sha256, inventory_from_report, reject_constant, unique_object
 from incident_to_promtool import ALERT_COVERAGE_MODES, validate_match_labels
+from prometheus_rules import valid_prometheus_name
+
+
+HISTORY_GATES = ("quiet_gate", "instance_gate", "distinct_instance_gate")
 
 
 def finite_float(value):
@@ -207,6 +211,22 @@ def validate_instance_group(check, group, row, limit):
             raise ValueError("instance peak disagrees with the recorded firing intervals")
 
 
+def validate_distinct_instance_group(group, row, limit, labels):
+    if row["first_excess_offset_ms"] is not None or row["first_excess_count"] is not None:
+        raise ValueError("passing distinct instance check records an excess")
+    for side in ("before", "after"):
+        count = number(row[f"{side}_distinct"], "distinct firing instances")
+        varying = row[f"{side}_varying_labels"]
+        if (not isinstance(varying, list)
+                or any(not valid_prometheus_name(key) or key == "alertname" or key in labels for key in varying)
+                or varying != sorted(set(varying))):
+            raise ValueError("invalid varying label names in distinct instance check")
+        if bool(count) != bool(group[side]["firing_ticks"]) or bool(varying) != (count > 1):
+            raise ValueError("distinct instance count disagrees with firing ticks or varying labels")
+        if side == "after" and count > limit:
+            raise ValueError("candidate exceeds its recorded distinct instance limit")
+
+
 def validate_timeline(check, paths, *, policy=False):
     fixture = text_label(check["fixture_path"], "timeline fixture path")
     if fixture not in paths:
@@ -215,7 +235,7 @@ def validate_timeline(check, paths, *, policy=False):
     labels = validate_match_labels(check["match_labels"]) if "match_labels" in check else {}
     start = number(check["start_offset_ms"], "timeline start")
     end = number(check["end_offset_ms"], "timeline end", start)
-    verify_history = "quiet_gate" in check or "instance_gate" in check
+    verify_history = any(key in check for key in HISTORY_GATES)
     groups = {}
     for group in rows(check["groups"], "timeline groups"):
         group_id = number(group["group"], "timeline group", 1)
@@ -259,6 +279,9 @@ def validate_timeline(check, paths, *, policy=False):
             if key == "instance_gate":
                 validate_instance_group(check, groups[group_id], row, limit)
                 continue
+            if key == "distinct_instance_gate":
+                validate_distinct_instance_group(groups[group_id], row, limit, labels)
+                continue
             if key == "gate":
                 observed = row["first_firing_delta_ms"]
                 if type(observed) is not int:
@@ -285,10 +308,20 @@ def validate_timeline(check, paths, *, policy=False):
                         raise ValueError(f"{label} disagrees with the recorded firing intervals")
             if observed > limit:
                 raise ValueError(f"{label} group {group_id} exceeds its recorded limit")
-        if key in ("quiet_gate", "instance_gate") and checked_groups != groups.keys():
+        if key in HISTORY_GATES and checked_groups != groups.keys():
             raise ValueError(f"{label} must cover every selected timeline group")
         if number(gate["checked_groups"], "checked_groups", 1) != len(checked_groups):
             raise ValueError(f"{label} checked_groups is inconsistent with its recorded groups")
+    if "instance_gate" in check and "distinct_instance_gate" in check:
+        # Gate rows can arrive in a different order. Both cover every group.
+        peaks = {row["group"]: row for row in check["instance_gate"]["groups"]}
+        for row in check["distinct_instance_gate"]["groups"]:
+            group_id = row["group"]
+            for side in ("before", "after"):
+                peak = peaks[group_id][f"{side}_peak"]
+                ticks = groups[group_id][side]["firing_ticks"]
+                if not peak <= row[f"{side}_distinct"] <= peak * ticks:
+                    raise ValueError("distinct instance count disagrees with peak and firing ticks")
     return fixture, alertname, tuple(labels.items())
 
 

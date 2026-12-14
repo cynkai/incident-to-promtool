@@ -2085,7 +2085,9 @@ def add_gap_junit_case(suite, path, coverage):
     return 1
 
 
-TIMELINE_GATE_KEYS = ("gate", "deadline_gate", "resolution_gate", "refire_gate", "quiet_gate", "instance_gate")
+TIMELINE_GATE_KEYS = (
+    "gate", "deadline_gate", "resolution_gate", "refire_gate", "quiet_gate", "instance_gate", "distinct_instance_gate",
+)
 
 
 def add_timeline_junit_case(suite, timeline):
@@ -2102,6 +2104,8 @@ def add_timeline_junit_case(suite, timeline):
         limits.append(f"quiet through {as_duration(quiet['quiet_through_ms'])}")
     if instances := timeline.get("instance_gate"):
         limits.append(f"max firing instances {instances['max_firing_instances']}")
+    if distinct := timeline.get("distinct_instance_gate"):
+        limits.append(f"max distinct instances {distinct['max_distinct_instances']}")
     title = f"{timeline_alert_label(timeline)} ({', '.join(limits)})"
     case = ElementTree.SubElement(suite, "testcase", {
         "classname": XML_INVALID.sub("\ufffd", timeline["fixture_path"]),
@@ -2113,6 +2117,8 @@ def add_timeline_junit_case(suite, timeline):
         message, kind = "Alert timing gate failed", "timing"
         details = {key: timeline[key] for key in TIMELINE_GATE_KEYS if key in timeline}
         details["passed"] = False
+    elif distinct:
+        message, kind, details = "Too many distinct alert instances", "max-distinct-instances", distinct
     elif instances:
         message, kind, details = "Too many firing alert instances", "max-firing-instances", instances
     elif quiet:
@@ -2441,26 +2447,46 @@ def timeline_alert_label(check):
     return alertname + "{" + ",".join(pairs) + "}"
 
 
+@dataclass
+class FiringObservations:
+    ticks: list[tuple[int, int]] = field(default_factory=list)
+    distinct: int = 0
+    varying_labels: list[str] = field(default_factory=list)
+    first_excess_offset_ms: int | None = None
+    first_excess_count: int | None = None
+
+
 def firing_observations(mismatches, timeline):
-    """Return firing ticks in order. Only decode and count instances when requested."""
-    from timeline_labels import firing_instance_count, firing_labels_match
+    """Process each group in time order, even when promtool lists failures out of order."""
+    from timeline_labels import firing_identities, firing_labels_match, varying_label_names
 
     groups = [[] for _ in timeline.group_numbers]
     for group, alertname, offset in mismatches:
-        # An empty expectation mismatch alone proves the alert was firing.
-        count = 1
-        if timeline.max_firing_instances is not None:
-            detail = mismatches[group, alertname, offset]
-            count = firing_instance_count(detail, alertname, timeline.match_labels)
-        elif timeline.match_labels is not None:
-            detail = mismatches[group, alertname, offset]
-            if not firing_labels_match(detail, alertname, timeline.match_labels):
-                continue
-        if count:
-            groups[group - 1].append((offset, count))
-    for observations in groups:
-        observations.sort()
-    return groups
+        groups[group - 1].append((offset, alertname))
+    limit = timeline.max_distinct_instances
+    for group, probes in enumerate(groups, start=1):
+        result = FiringObservations()
+        seen = set()
+        for offset, alertname in sorted(probes):
+            # A mismatch with an empty expectation already proves firing.
+            count = 1
+            if limit is not None or timeline.max_firing_instances is not None:
+                current = firing_identities(mismatches[group, alertname, offset], alertname, timeline.match_labels)
+                count = len(current)
+                if limit is not None:
+                    seen.update(current)
+                    if len(seen) > limit and result.first_excess_offset_ms is None:
+                        result.first_excess_offset_ms = offset
+                        result.first_excess_count = len(seen)
+            elif timeline.match_labels is not None:
+                detail = mismatches[group, alertname, offset]
+                if not firing_labels_match(detail, alertname, timeline.match_labels):
+                    continue
+            if count:
+                result.ticks.append((offset, count))
+        result.distinct = len(seen)
+        result.varying_labels = varying_label_names(seen)
+        yield result
 
 
 def firing_intervals(firing, evaluation):
@@ -2591,6 +2617,15 @@ def timeline_instance_result(group, before, after, limit):
     }
 
 
+def timeline_distinct_instance_result(group, before, after, limit):
+    return {
+        "group": group, "status": "too_many_distinct_instances" if after.distinct > limit else "passed",
+        "before_distinct": before.distinct, "after_distinct": after.distinct,
+        "before_varying_labels": before.varying_labels, "after_varying_labels": after.varying_labels,
+        "first_excess_offset_ms": after.first_excess_offset_ms, "first_excess_count": after.first_excess_count,
+    }
+
+
 @dataclass(frozen=True)
 class TimelineReplay:
     fixture: ReplayFixture
@@ -2609,6 +2644,7 @@ class TimelineReplay:
     match_labels: dict[str, str] | None = None
     quiet_through: int | None = None
     max_firing_instances: int | None = None
+    max_distinct_instances: int | None = None
 
 
 def has_positive_checkpoint(checkpoint, alertname, match_labels):
@@ -2626,7 +2662,7 @@ def has_positive_checkpoint(checkpoint, alertname, match_labels):
 
 def prepare_timeline(
     fixture, alertname, start, end, max_delay, *, fire_by=None, resolve_by=None, max_refires=None, tick_budget=None,
-    match_labels=None, quiet_through=None, max_firing_instances=None,
+    match_labels=None, quiet_through=None, max_firing_instances=None, max_distinct_instances=None,
 ):
     deadline_groups = set()
     if fire_by is not None and fire_by > end:
@@ -2637,13 +2673,15 @@ def prepare_timeline(
         raise ValueError("quiet-through must be at or before the timeline end")
     if max_refires is not None and (type(max_refires) is not int or max_refires < 0):
         raise ValueError("max-refires must be a nonnegative integer")
-    if max_firing_instances is not None and (type(max_firing_instances) is not int or max_firing_instances < 0):
-        raise ValueError("max-firing-instances must be a nonnegative integer")
     positive_checks = [name for name, value in (("fire-by", fire_by), ("resolve-by", resolve_by),
                                                 ("max-refires", max_refires)) if value is not None]
-    if max_firing_instances == 0 and (positive_checks or max_delay is not None):
-        option = positive_checks[0] if positive_checks else "max-delay"
-        raise ValueError(f"max-firing-instances 0 cannot be combined with {option}, which requires firing")
+    instance_limits = (("max-firing-instances", max_firing_instances), ("max-distinct-instances", max_distinct_instances))
+    for name, limit in instance_limits:
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError(f"{name} must be a nonnegative integer")
+        if limit == 0 and (positive_checks or max_delay is not None):
+            option = positive_checks[0] if positive_checks else "max-delay"
+            raise ValueError(f"{name} 0 cannot be combined with {option}, which requires firing")
     if positive_checks:
         deadline_groups = {
             number for number, group in enumerate(fixture.data["tests"], start=1)
@@ -2656,7 +2694,7 @@ def prepare_timeline(
     probes, group_numbers, evaluation, evaluation_ticks = timeline_probes(
         fixture, alertname, start, end,
         probe_from_zero=(max_delay is not None or quiet_through is not None
-                         or max_firing_instances is not None or bool(deadline_groups)),
+                         or any(limit is not None for _, limit in instance_limits) or bool(deadline_groups)),
         tick_budget=tick_budget,
     )
     if quiet_through is not None:
@@ -2672,7 +2710,9 @@ def prepare_timeline(
             raise ValueError("quiet-through must leave a firing tick for max-delay")
     return TimelineReplay(
         fixture, probes, group_numbers, evaluation, evaluation_ticks, alertname, start, end, max_delay,
-        fire_by, deadline_groups, resolve_by, max_refires, match_labels, quiet_through, max_firing_instances,
+        fire_by, deadline_groups, resolve_by=resolve_by, max_refires=max_refires,
+        match_labels=match_labels, quiet_through=quiet_through,
+        max_firing_instances=max_firing_instances, max_distinct_instances=max_distinct_instances,
     )
 
 
@@ -2686,9 +2726,15 @@ def build_timeline_report(timeline, before, after):
     refire_results = []
     quiet_results = []
     instance_results = []
-    for number, before_ticks, after_ticks in zip(
+    distinct_results = []
+    for number, original, proposed in zip(
         group_numbers, firing_observations(before, timeline), firing_observations(after, timeline), strict=True,
     ):
+        before_ticks, after_ticks = original.ticks, proposed.ticks
+        if timeline.max_distinct_instances is not None:
+            distinct_results.append(timeline_distinct_instance_result(
+                number, original, proposed, timeline.max_distinct_instances,
+            ))
         if timeline.max_firing_instances is not None:
             instance_results.append(timeline_instance_result(
                 number, before_ticks, after_ticks, timeline.max_firing_instances,
@@ -2737,47 +2783,26 @@ def build_timeline_report(timeline, before, after):
             "checked_groups": checked,
             "groups": gate_groups,
         }
-    if timeline.fire_by is not None:
-        report["deadline_gate"] = {
-            "mode": "fire-by",
-            "fire_by_ms": timeline.fire_by,
-            "passed": all(group["status"] == "passed" for group in deadline_results),
-            "checked_groups": len(deadline_results),
-            "groups": deadline_results,
-        }
-    if timeline.resolve_by is not None:
-        report["resolution_gate"] = {
-            "mode": "resolve-by",
-            "resolve_by_ms": timeline.resolve_by,
-            "passed": all(group["status"] == "passed" for group in resolution_results),
-            "checked_groups": len(resolution_results),
-            "groups": resolution_results,
-        }
-    if timeline.max_refires is not None:
-        report["refire_gate"] = {
-            "mode": "max-refires",
-            "max_refires": timeline.max_refires,
-            "passed": all(group["status"] == "passed" for group in refire_results),
-            "checked_groups": len(refire_results),
-            "groups": refire_results,
-        }
-    if timeline.quiet_through is not None:
-        report["quiet_gate"] = {
-            "mode": "quiet-through",
-            "quiet_through_ms": timeline.quiet_through,
-            "passed": all(group["status"] == "passed" for group in quiet_results),
-            "checked_groups": len(quiet_results),
-            "groups": quiet_results,
-        }
-    if timeline.max_firing_instances is not None:
-        report["instance_gate"] = {
-            "mode": "max-firing-instances",
-            "max_firing_instances": timeline.max_firing_instances,
-            "passed": all(group["status"] == "passed" for group in instance_results),
-            "checked_groups": len(instance_results),
-            "groups": instance_results,
-        }
-    if any(key in report for key in TIMELINE_GATE_KEYS if key != "gate"):
+    # The delay check above can skip groups without a baseline. The other
+    # checks require every selected group to pass.
+    checks = (
+        ("deadline_gate", "fire_by_ms", timeline.fire_by, deadline_results),
+        ("resolution_gate", "resolve_by_ms", timeline.resolve_by, resolution_results),
+        ("refire_gate", "max_refires", timeline.max_refires, refire_results),
+        ("quiet_gate", "quiet_through_ms", timeline.quiet_through, quiet_results),
+        ("instance_gate", "max_firing_instances", timeline.max_firing_instances, instance_results),
+        ("distinct_instance_gate", "max_distinct_instances", timeline.max_distinct_instances, distinct_results),
+    )
+    for key, field, limit, results in checks:
+        if limit is not None:
+            report[key] = {
+                "mode": field.removesuffix("_ms").replace("_", "-"),
+                field: limit,
+                "passed": all(group["status"] == "passed" for group in results),
+                "checked_groups": len(results),
+                "groups": results,
+            }
+    if any(key in report for key, *_ in checks):
         report["passed"] = timeline_passed(report)
     return report
 
@@ -2936,6 +2961,12 @@ def format_instance_peak(row, side="after"):
     return f"{count} at {as_duration(offset)}" if offset is not None else "0"
 
 
+def format_first_excess(row):
+    if row["first_excess_offset_ms"] is None:
+        return "—"
+    return f"{row['first_excess_count']} at {as_duration(row['first_excess_offset_ms'])}"
+
+
 def print_instance_gate(gate, end):
     verdict = "Passed" if gate["passed"] else "Failed"
     limit = gate["max_firing_instances"]
@@ -2944,12 +2975,31 @@ def print_instance_gate(gate, end):
     print("| Group | Before peak | After peak | First over limit | Ticks over limit | Result |")
     print("| ---: | --- | --- | --- | ---: | --- |")
     for row in gate["groups"]:
-        first = "—"
-        if row["first_excess_offset_ms"] is not None:
-            first = f"{row['first_excess_count']} at {as_duration(row['first_excess_offset_ms'])}"
+        first = format_first_excess(row)
         result = "Passed" if row["status"] == "passed" else "Too many firing instances"
         print(f"| {row['group']} | {format_instance_peak(row, 'before')} | {format_instance_peak(row)} "
               f"| {first} | {row['excess_ticks']} | {result} |")
+
+
+def format_varying_labels(names):
+    def display(name):
+        return name if name.isprintable() and name == name.strip() else json.dumps(name)
+
+    return ", ".join(markdown_code(display(name)) for name in names) or "—"
+
+
+def print_distinct_instance_gate(gate, end):
+    verdict = "Passed" if gate["passed"] else "Failed"
+    limit = gate["max_distinct_instances"]
+    print(f"\nTiming gate `max-distinct-instances {limit}` **{verdict}**. "
+          f"Counted each firing label set once per group from 0s through {end}, even if it returned.\n")
+    print("| Group | Before distinct | After distinct | First over limit | Varying labels before | Varying labels after | Result |")
+    print("| ---: | ---: | ---: | --- | --- | --- | --- |")
+    for row in gate["groups"]:
+        result = "Passed" if row["status"] == "passed" else "Too many distinct instances"
+        print(f"| {row['group']} | {row['before_distinct']} | {row['after_distinct']} | {format_first_excess(row)} "
+              f"| {format_varying_labels(row['before_varying_labels'])} "
+              f"| {format_varying_labels(row['after_varying_labels'])} | {result} |")
 
 
 def print_timeline_report(report, *, heading="##"):
@@ -3003,6 +3053,8 @@ def print_timeline_report(report, *, heading="##"):
         print_quiet_gate(report["quiet_gate"])
     if "instance_gate" in report:
         print_instance_gate(report["instance_gate"], end)
+    if "distinct_instance_gate" in report:
+        print_distinct_instance_gate(report["distinct_instance_gate"], end)
 
 
 def print_timeline_policy(policy):
@@ -3051,6 +3103,8 @@ def timeline_main(argv):
                         help="maximum times the proposed alert may fire again after clearing, per test group from 0s")
     parser.add_argument("--max-firing-instances", metavar="N", type=nonnegative_count,
                         help="maximum distinct alert label sets firing at any one tick per test group from 0s")
+    parser.add_argument("--max-distinct-instances", metavar="N", type=nonnegative_count,
+                        help="maximum distinct firing label sets across all ticks per test group from 0s")
     parser.add_argument("--promtool", default="promtool", help="promtool executable or path")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="report format (default: markdown)")
     args = parser.parse_args(argv)
@@ -3071,6 +3125,7 @@ def timeline_main(argv):
             match_labels=parse_match_labels(args.match_label),
             quiet_through=duration_ms(args.quiet_through) if args.quiet_through is not None else None,
             max_firing_instances=args.max_firing_instances,
+            max_distinct_instances=args.max_distinct_instances,
         )
         before_rules = comparison_rule_bytes(sources.before, args.rule_format)
         after_rules = comparison_rule_bytes(sources.after, args.rule_format)
@@ -3106,6 +3161,8 @@ def add_comparison_timeline_options(parser, source, *, path_type):
                         help="maximum times the proposed alert may fire again after clearing, per test group from 0s")
     parser.add_argument("--timeline-max-firing-instances", metavar="N", type=nonnegative_count,
                         help="maximum distinct alert label sets firing at any one tick per test group from 0s")
+    parser.add_argument("--timeline-max-distinct-instances", metavar="N", type=nonnegative_count,
+                        help="maximum distinct firing label sets across all ticks per test group from 0s")
     parser.add_argument(
         f"--timeline-{source}", type=path_type,
         help=f"one of the listed {source}s (required for timing with multiple {source}s)",
@@ -3114,7 +3171,7 @@ def add_comparison_timeline_options(parser, source, *, path_type):
 
 def comparison_timeline_index(parser, args, paths, selection, source):
     limits = (args.timeline_max_delay, args.timeline_fire_by, args.timeline_resolve_by, args.timeline_max_refires,
-              args.timeline_quiet_through, args.timeline_max_firing_instances)
+              args.timeline_quiet_through, args.timeline_max_firing_instances, args.timeline_max_distinct_instances)
     options = (args.timeline_alertname, args.timeline_end, args.timeline_match_label, *limits)
     if args.timeline_policy is not None and (any(option is not None for option in options) or selection is not None):
         parser.error("--timeline-policy cannot be combined with individual timeline options")
@@ -3123,7 +3180,7 @@ def comparison_timeline_index(parser, args, paths, selection, source):
     if args.timeline_alertname is None or args.timeline_end is None or all(limit is None for limit in limits):
         parser.error("--timeline-alertname and --timeline-end are required together with "
                      "--timeline-max-delay or --timeline-fire-by or --timeline-resolve-by or --timeline-max-refires "
-                     "or --timeline-quiet-through or --timeline-max-firing-instances")
+                     "or --timeline-quiet-through or --timeline-max-firing-instances or --timeline-max-distinct-instances")
     if not args.timeline_alertname.strip():
         parser.error("--timeline-alertname must not be empty")
     if selection is None:
@@ -3211,7 +3268,8 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
     checks, origin = load_checks_policy(path, repo, commit, "timeline policy", source=policy_source)
     positions = {source: index for index, source in enumerate(paths)}
     required = {"alertname", "end"}
-    limits = {"max_delay", "fire_by", "resolve_by", "max_refires", "quiet_through", "max_firing_instances"}
+    limits = {"max_delay", "fire_by", "resolve_by", "max_refires", "quiet_through", "max_firing_instances",
+              "max_distinct_instances"}
     allowed = required | limits | {"source", "match_labels"}
     seen = set()
     timelines = []
@@ -3220,7 +3278,7 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
         try:
             if not isinstance(check, dict) or not required <= check.keys() or not limits.intersection(check):
                 raise ValueError("requires alertname, end, and at least one of max_delay or fire_by or resolve_by "
-                                 "or max_refires or quiet_through or max_firing_instances")
+                                 "or max_refires or quiet_through or max_firing_instances or max_distinct_instances")
             if check.keys() - allowed:
                 raise ValueError("contains unknown fields")
             alertname = check["alertname"]
@@ -3246,13 +3304,14 @@ def prepare_policy_timelines(path, fixtures, paths, repo, commit, *, policy_sour
             max_delay = duration_ms(check["max_delay"]) if "max_delay" in check else None
             fire_by = duration_ms(check["fire_by"]) if "fire_by" in check else None
             resolve_by = duration_ms(check["resolve_by"]) if "resolve_by" in check else None
-            for field in ("max_refires", "max_firing_instances"):
+            for field in ("max_refires", "max_firing_instances", "max_distinct_instances"):
                 if field in check and (type(check[field]) is not int or check[field] < 0):
                     raise ValueError(f"{field} must be a nonnegative integer")
             timeline = prepare_timeline(
                 fixtures[index], alertname, 0, end, max_delay,
                 fire_by=fire_by, resolve_by=resolve_by, max_refires=check.get("max_refires"), tick_budget=remaining_ticks,
                 max_firing_instances=check.get("max_firing_instances"),
+                max_distinct_instances=check.get("max_distinct_instances"),
                 match_labels=match_labels,
                 quiet_through=duration_ms(check["quiet_through"]) if "quiet_through" in check else None,
             )
@@ -3277,6 +3336,7 @@ def prepare_comparison_timelines(args, fixtures, index, paths, *, repo=None, com
         fire_by=fire_by, resolve_by=resolve_by, max_refires=args.timeline_max_refires,
         match_labels=parse_match_labels(args.timeline_match_label),
         max_firing_instances=args.timeline_max_firing_instances,
+        max_distinct_instances=args.timeline_max_distinct_instances,
         quiet_through=duration_ms(args.timeline_quiet_through) if args.timeline_quiet_through is not None else None,
     )
     return ((index, timeline),), None
