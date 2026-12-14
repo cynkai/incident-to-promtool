@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "fixture_path": "queue.test.yml",
+  "fixture_sha256": "0f62ffbe61ea1cdc3d84143d4da18061e932d6d1a87cd2f17bf4963cc94fafec",
+  "start": "2025-01-01T00:00:00+00:00",
+  "end": "2025-01-01T00:05:00+00:00",
+  "evaluation_interval_ms": 60000,
+  "sample_interval_ms": 60000,
+  "sampling_mode": "fixed_exact",
+  "max_shift_ms": 0,
+  "max_shift_limit_ms": null,
+  "series_count": 3,
+  "sample_count": 18,
+  "shifted_sample_count": 0,
+  "checkpoint_count": 4,
+  "expanded_slots": 18
+}

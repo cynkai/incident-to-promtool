@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites name="incident-to-promtool" tests="5" errors="0" skipped="0" failures="0">
+  <testsuite name="queue.test.yml" tests="4" errors="0" skipped="0" failures="0">
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 0s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 60s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 240s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 300s [group 1]" />
+  </testsuite>
+  <testsuite name="Alert firing delay" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="queue.test.yml" name="QueueBacklog (fire by 60s, resolve by 300s, max refires 0, max firing instances 1)" />
+  </testsuite>
+</testsuites>

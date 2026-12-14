@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="264" viewBox="0 0 900 264" role="img" aria-labelledby="title description">
+  <title id="title">QueueBacklog alerts during the five-minute replay</title>
+  <desc id="description">All four checkpoints pass at minutes 0, 1, 4 and 5. With the lower threshold, 2 pods fire at minute 2 and 3 pods at minute 3. The original rule peaks at 1.</desc>
+  <rect width="900" height="264" rx="14" fill="#101c30"/>
+  <g font-family="Arial, Liberation Sans, sans-serif" fill="#f7faff">
+    <text x="28" y="37" font-family="monospace" font-size="17" fill="#a1bdda">QueueBacklog</text>
+    <g font-size="24" font-weight="bold">
+      <text x="28" y="78">4/4 checkpoints pass</text>
+      <text x="28" y="111">Peak rises from 1 to 3</text>
+    </g>
+    <g font-size="16">
+      <rect x="28" y="142" width="14" height="14" rx="3" fill="#65c9f1"/>
+      <text x="54" y="155">Before</text>
+      <rect x="28" y="172" width="14" height="14" rx="3" fill="#ffaf61"/>
+      <text x="54" y="185">After</text>
+      <g font-family="monospace">
+        <text x="131" y="155">queue &gt; 100</text>
+        <text x="131" y="185">queue &gt; 10</text>
+      </g>
+      <path d="M28 227l5 5 10-12" stroke="#57dfbc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      <text x="54" y="232" fill="#c1d2e5">Checkpoint passed</text>
+    </g>
+    <path d="M316 24V240" stroke="#33435b"/>
+    <text x="350" y="37" font-size="16" font-weight="bold">Firing pods at each evaluation</text>
+    <path d="M378 70H872 M378 110H872 M378 150H872 M378 190H872" stroke="#394962"/>
+    <g font-size="16" fill="#b5cbe3" text-anchor="middle">
+      <text x="357" y="76">3</text><text x="357" y="116">2</text>
+      <text x="357" y="156">1</text><text x="357" y="196">0</text>
+      <text x="420" y="217">0m</text><text x="502" y="217">1m</text>
+      <text x="584" y="217">2m</text><text x="666" y="217">3m</text>
+      <text x="748" y="217">4m</text><text x="830" y="217">5m</text>
+    </g>
+    <path d="M477 190v-40h22v40 M559 190v-40h22v40 M641 190v-40h22v40 M723 190v-40h22v40" fill="#65c9f1"/>
+    <path d="M505 190v-40h22v40 M587 190v-80h22v80 M669 190V70h22v120 M751 190v-40h22v40" fill="#ffaf61"/>
+    <g font-size="17" font-weight="bold" text-anchor="middle" fill="#311900">
+      <text x="598" y="131">2</text><text x="680" y="91">3</text>
+    </g>
+    <path d="M413 234l5 5 10-12 M495 234l5 5 10-12 M741 234l5 5 10-12 M823 234l5 5 10-12"
+          fill="none" stroke="#57dfbc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

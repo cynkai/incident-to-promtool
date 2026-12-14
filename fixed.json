@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "gate": {
+    "mode": "strict",
+    "passed": true
+  },
+  "commits": null,
+  "summary": {
+    "before": {
+      "matched": 4,
+      "total": 4
+    },
+    "after": {
+      "matched": 4,
+      "total": 4
+    },
+    "newly_failed": 0,
+    "fixed": 0,
+    "still_failing": 0
+  },
+  "fixtures": [
+    {
+      "path": "queue.test.yml",
+      "before": {
+        "matched": 4,
+        "total": 4
+      },
+      "after": {
+        "matched": 4,
+        "total": 4
+      },
+      "changes": [],
+      "sha256": "0f62ffbe61ea1cdc3d84143d4da18061e932d6d1a87cd2f17bf4963cc94fafec",
+      "capture_summary": "capture.json"
+    }
+  ],
+  "timeline": {
+    "schema_version": 1,
+    "fixture_path": "queue.test.yml",
+    "alertname": "QueueBacklog",
+    "evaluation_interval_ms": 60000,
+    "start_offset_ms": 0,
+    "end_offset_ms": 300000,
+    "groups": [
+      {
+        "group": 1,
+        "before": {
+          "first_firing_offset_ms": 60000,
+          "firing_ticks": 4,
+          "firing_intervals": [
+            {
+              "start_offset_ms": 60000,
+              "end_offset_ms": 240000
+            }
+          ]
+        },
+        "after": {
+          "first_firing_offset_ms": 60000,
+          "firing_ticks": 4,
+          "firing_intervals": [
+            {
+              "start_offset_ms": 60000,
+              "end_offset_ms": 240000
+            }
+          ]
+        },
+        "first_firing_delta_ms": 0
+      }
+    ],
+    "deadline_gate": {
+      "mode": "fire-by",
+      "fire_by_ms": 60000,
+      "passed": true,
+      "checked_groups": 1,
+      "groups": [
+        {
+          "group": 1,
+          "status": "passed",
+          "after_first_firing_offset_ms": 60000
+        }
+      ]
+    },
+    "resolution_gate": {
+      "mode": "resolve-by",
+      "resolve_by_ms": 300000,
+      "passed": true,
+      "checked_groups": 1,
+      "groups": [
+        {
+          "group": 1,
+          "status": "passed",
+          "before_last_firing_offset_ms": 240000,
+          "before_resolved_offset_ms": 300000,
+          "after_last_firing_offset_ms": 240000,
+          "after_resolved_offset_ms": 300000
+        }
+      ]
+    },
+    "refire_gate": {
+      "mode": "max-refires",
+      "max_refires": 0,
+      "passed": true,
+      "checked_groups": 1,
+      "groups": [
+        {
+          "group": 1,
+          "status": "passed",
+          "before_refires": 0,
+          "after_refires": 0,
+          "first_excess_refire_offset_ms": null
+        }
+      ]
+    },
+    "instance_gate": {
+      "mode": "max-firing-instances",
+      "max_firing_instances": 1,
+      "passed": true,
+      "checked_groups": 1,
+      "groups": [
+        {
+          "group": 1,
+          "status": "passed",
+          "before_peak": 3,
+          "before_peak_offset_ms": 180000,
+          "after_peak": 1,
+          "after_peak_offset_ms": 60000,
+          "first_excess_offset_ms": null,
+          "first_excess_count": null,
+          "excess_ticks": 0
+        }
+      ]
+    },
+    "passed": true,
+    "fixture_sha256": "0f62ffbe61ea1cdc3d84143d4da18061e932d6d1a87cd2f17bf4963cc94fafec",
+    "capture_summary": "capture.json"
+  }
+}
