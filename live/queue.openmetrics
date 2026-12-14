@@ -1,0 +1,20 @@
+# TYPE queue gauge
+queue{pod="worker-1",service="checkout"} 90 1735689600
+queue{pod="worker-1",service="checkout"} 120 1735689660
+queue{pod="worker-1",service="checkout"} 120 1735689720
+queue{pod="worker-1",service="checkout"} 120 1735689780
+queue{pod="worker-1",service="checkout"} 120 1735689840
+queue{pod="worker-1",service="checkout"} 0 1735689900
+queue{pod="worker-2",service="checkout"} 0 1735689600
+queue{pod="worker-2",service="checkout"} 0 1735689660
+queue{pod="worker-2",service="checkout"} 160 1735689720
+queue{pod="worker-2",service="checkout"} 0 1735689780
+queue{pod="worker-2",service="checkout"} 0 1735689840
+queue{pod="worker-2",service="checkout"} 0 1735689900
+queue{pod="worker-3",service="checkout"} 0 1735689600
+queue{pod="worker-3",service="checkout"} 0 1735689660
+queue{pod="worker-3",service="checkout"} 0 1735689720
+queue{pod="worker-3",service="checkout"} 180 1735689780
+queue{pod="worker-3",service="checkout"} 0 1735689840
+queue{pod="worker-3",service="checkout"} 0 1735689900
+# EOF
