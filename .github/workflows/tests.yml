@@ -294,6 +294,13 @@ jobs:
           [[ "$report" == '## Prometheus alert comparison'* ]]
           [[ "$report" == *'| Before | Failed | 1/2 |'* ]]
           [[ "$report" == *'| After | Passed | 2/2 |'* ]]
+      - name: Record six checks from outside the checkout and run the native test
+        run: |
+          cd "$RUNNER_TEMP"
+          PROMTOOL="$RUNNER_TEMP/promtool" bash "$GITHUB_WORKSPACE/scripts/demo.sh" --record \
+            --output-dir "recorded tests"
+          cmp "recorded tests/queue.test.yml" "$GITHUB_WORKSPACE/demo/record/queue.test.yml"
+          "$RUNNER_TEMP/promtool" test rules "recorded tests/queue.test.yml"
       - name: Run the timing quickstart from outside the checkout
         run: |
           demo="$GITHUB_WORKSPACE/scripts/demo.sh"
@@ -580,6 +587,9 @@ jobs:
             cmp "$smoke/fanout.md" "$checkout/demo/fanout/review.md"
             "$cli" demo --churn --output-dir "$RUNNER_TEMP/churn-replay" > "$smoke/churn.md"
             cmp "$smoke/churn.md" "$checkout/demo/churn/review.md"
+            "$cli" demo --record --output-dir "$RUNNER_TEMP/record-replay" > "$smoke/record.md"
+            cmp "$RUNNER_TEMP/record-replay/queue.test.yml" "$checkout/demo/record/queue.test.yml"
+            "$RUNNER_TEMP/promtool" test rules "$RUNNER_TEMP/record-replay/queue.test.yml"
             "$cli" demo --recovery --output-dir "queue recovery" > "$smoke/recovery.md"
             grep -Fx '| held | 3/3 | 120s | 300s | Late |' "$smoke/recovery.md"
             test -s "queue recovery/review.xml"
@@ -1211,6 +1221,14 @@ jobs:
           failure, = ElementTree.parse(os.environ["JUNIT"]).findall(".//failure")
           assert json.loads(failure.text)["quiet_gate"] == check["quiet_gate"]
           PY
+
+      - name: Save the recorded native test and replay
+        if: github.event_name == 'push' && matrix.version == '3.11.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: record-replay
+          path: ${{ runner.temp }}/record-replay
+          if-no-files-found: error
 
       - name: Save the alert identity replay
         if: github.event_name == 'push' && matrix.version == '3.11.0'

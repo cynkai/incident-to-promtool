@@ -16,7 +16,8 @@ from . import capture_demo_fixture, run_demo_cli, sample_files
 from .export_example import export_example
 
 
-SAMPLES = ("demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml")
+TRACE_AND_RULES = ("incident.matrix.json", "before.rules.yml", "after.rules.yml")
+SAMPLES = ("demo.json", *TRACE_AND_RULES)
 REPORTS = ("review.md", "review.json", "review.xml")
 
 
@@ -36,6 +37,10 @@ def run_rule_replay(workspace, samples, promtool, fixture, timing, *, inputs=SAM
         (workspace / name).write_bytes(document)
 
     capture_demo_fixture(workspace, "demo.json", fixture)
+    return compare_demo_rules(workspace, promtool, fixture, timing)
+
+
+def compare_demo_rules(workspace, promtool, fixture, timing=()):
     with (workspace / "review.md").open("wb") as markdown:
         comparison = run_demo_cli(
             workspace,
@@ -49,6 +54,33 @@ def run_rule_replay(workspace, samples, promtool, fixture, timing, *, inputs=SAM
     if any((workspace / name).stat().st_size == 0 for name in REPORTS):
         raise ValueError("the comparison produced an incomplete report")
     return comparison.returncode
+
+
+def run_record_demo(workspace, promtool, fixture):
+    samples = sample_files().joinpath("churn")
+    for name in TRACE_AND_RULES:
+        (workspace / name).write_bytes(samples.joinpath(name).read_bytes())
+    config = json.loads(samples.joinpath("demo.json").read_bytes())
+    del config["expectations"]
+    config["rule_files"] = ["before.rules.yml"]
+    cli.write_new_json(workspace / "record.json", config)
+    with (workspace / "capture.json").open("wb") as summary:
+        run_demo_cli(
+            workspace,
+            ["record", "record.json", "--matrix", "incident.matrix.json", "--alertname", "QueueBacklog",
+             "--output", fixture, "--summary-format", "json", "--promtool", promtool],
+            stdout=summary, check=True,
+        )
+    status = compare_demo_rules(workspace, promtool, fixture)
+    report = json.loads((workspace / "review.json").read_bytes())
+    changes = report["fixtures"][0]["changes"]
+    if (status != 1 or report["gate"]["passed"]
+            or report["summary"]["before"] != {"matched": 6, "total": 6}
+            or report["summary"]["after"] != {"matched": 4, "total": 6}
+            or [row["offset_ms"] for row in changes] != [120_000, 180_000]):
+        raise ValueError("expected the candidate to differ from the recorded baseline only at 2m and 3m")
+    print("Recorded six QueueBacklog checkpoints. The candidate selects a different pod at 2m and 3m.",
+          file=sys.stderr)
 
 
 def verify_region_demo(workspace, status):
@@ -142,6 +174,8 @@ def demo_main(argv):
                       help="catch three pods firing at once between passing checkpoints")
     mode.add_argument("--churn", action="store_true",
                       help="catch an alert moving across three pods while only one fires at a time")
+    mode.add_argument("--record", action="store_true",
+                      help="record a native promtool test from a baseline rule and catch two changes in the firing pod")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -213,7 +247,12 @@ def demo_main(argv):
 
                 return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
             inputs = SAMPLES
-            if args.fanout or args.churn:
+            if args.record:
+                fixture = "queue.test.yml"
+                inputs = ("record.json", *TRACE_AND_RULES)
+                run_record_demo(workspace, promtool, fixture)
+                status = 0
+            elif args.fanout or args.churn:
                 fixture = "queue.test.yml"
                 timing = [*deadline_options("QueueBacklog", "5m", "1m"), "--timeline-resolve-by", "5m",
                           "--timeline-max-refires", "0", "--timeline-max-firing-instances", "1"]

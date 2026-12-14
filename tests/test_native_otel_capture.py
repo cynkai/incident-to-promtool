@@ -91,7 +91,22 @@ class NativeOtelCaptureTests(unittest.TestCase):
                 config["selectors"] = json.loads(plan)["selectors"]
                 (root / "incident.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
                 run(sys.executable, CLI, "incident.json", "--prometheus-url", url, "--output", "live.test.yml")
+                summary = run(sys.executable, CLI, "record", "incident.json", "--prometheus-url", url,
+                              "--alertname", "CpuUtilizationHigh", "--output", "recorded.test.yml",
+                              "--promtool", PROMTOOL, "--summary-format", "json")
+            # The test must still work with the server stopped. The original 90s
+            # expectation also applies to the newly recorded first firing at 60s.
+            run(PROMTOOL, "test", "rules", "recorded.test.yml")
+            recorded = json.loads((root / "recorded.test.yml").read_bytes())["tests"][0]
+            self.assertEqual(json.loads(summary)["recording"]["added_checkpoints"], 5)
+            self.assertEqual(len(recorded["alert_rule_test"]), 7)
+            first = recorded["alert_rule_test"][2]
+            self.assertEqual(first["eval_time"], "60s")
+            expected = config["expectations"][1]["alerts"][0]
+            self.assertEqual(first["exp_alerts"], [{"exp_labels": expected["labels"],
+                                                    "exp_annotations": expected["annotations"]}])
             series, = json.loads((root / "live.test.yml").read_bytes())["tests"][0]["input_series"]
+            self.assertEqual(recorded["input_series"], [series])
             self.assertIn('"cpu.mode"="user"', series["series"])
             self.assertIn('"배치.리전"="checkout"', series["series"])
             self.assertEqual(list(map(float, series["values"].split())), list(map(float, values)))

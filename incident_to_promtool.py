@@ -243,6 +243,10 @@ def rule_test_cases(expectations, window, evaluation, config_dir):
                 }
                 for alert in item["alerts"]
             ]
+            # Promtool overwrites this label with the checkpoint name before
+            # comparison, so a contradictory expectation would silently pass.
+            if any(alert["exp_labels"].get("alertname", alertname) != alertname for alert in expected):
+                raise ValueError(f"expected alertname label conflicts with checkpoint {alertname!r} at {item['at']}")
         tests.append({"eval_time": as_duration(offset), "alertname": alertname, "exp_alerts": expected})
     return tests
 
@@ -771,7 +775,7 @@ def group_eval_order_field(config):
     return {"group_eval_order": names}
 
 
-def prepare_capture(args, config, rule_files):
+def prepare_capture(args, config, rule_files, *, recording=False):
     policy = parse_coverage_policy(args.max_gap, args.required_metrics)
     start, begin_ms = timestamp_ms(config["start"])
     end, end_ms = timestamp_ms(config["end"])
@@ -791,7 +795,10 @@ def prepare_capture(args, config, rule_files):
 
     order = group_eval_order_field(config)
     context = rule_template_context(config)
-    tests = rule_test_cases(config["expectations"], window, evaluation, args.config.parent)
+    if recording and config.get("expectations", []) == []:
+        tests = []
+    else:
+        tests = rule_test_cases(config["expectations"], window, evaluation, args.config.parent)
     samples = load_capture_samples(args, config, end, begin_ms, end_ms, allow_empty=policy is not None)
     coverage = check_capture_coverage(samples, start, end, policy)
     if automatic:
@@ -837,11 +844,14 @@ def prepare_capture(args, config, rule_files):
     return PreparedCapture(fixture, summary, samples, start, end, begin_ms, coverage)
 
 
-def write_capture_fixture(path, prepared, *, relative=False):
+def write_capture_fixture(path, prepared, *, relative=False, verify=None):
     # JSON syntax is also valid YAML, which lets promtool read it without a Python YAML dependency.
     document = (escape_prometheus_text(json.dumps(prepared.fixture, ensure_ascii=False, indent=2)) + "\n").encode("utf-8")
     with new_output_file(path, "wb") as output:
         output.write(document)
+        if verify is not None:
+            output.flush()
+            verify(Path(output.name))
     return {
         "schema_version": 1,
         "fixture_path": path.name if relative else str(path),
@@ -1488,6 +1498,11 @@ def test_rule_version(promtool, fixtures, rule_sets, directory):
             raise ValueError(f"{fixture.path}: cannot stage fixture data: {exc}") from exc
         test_path.write_text(document, encoding="utf-8")
         test_paths.append(test_path)
+    return run_rule_tests(promtool, fixtures, test_paths, directory)
+
+
+def run_rule_tests(promtool, fixtures, test_paths, directory):
+    """Read one JUnit case per test group, treating only known alert mismatches as data."""
     junit_path = directory / "results.xml"
     result = subprocess.run(
         [promtool, "test", "rules", f"--junit={junit_path}", *test_paths],
@@ -3995,6 +4010,10 @@ def verify_inputs_main(argv):
 
 
 def main():
+    if sys.argv[1:2] == ["record"]:
+        from alert_recording import record_main
+
+        return record_main(sys.argv[2:])
     if sys.argv[1:2] == ["demo"]:
         from incident_to_promtool_demo.payment_replay import demo_main
 
@@ -4049,7 +4068,7 @@ def main():
         "plan-capture --help for metric selectors, "
         "check-routing --help to test Alertmanager receiver selection, "
         "compare-routing --help to compare receivers before and after a routing change, "
-        "snapshot --help for sample capture, "
+        "snapshot --help for sample capture, record --help to generate tests from observed alerts, "
         "inspect --help for sample coverage, timeline --help for firing times, "
         "compare --help and compare-bundle --help for rule comparisons, compare-candidates --help for multiple rulesets "
         "or to retest a passing-rules archive, export-candidate --help to inspect patches, reports and tested rules, "
@@ -4068,7 +4087,11 @@ def main():
         parser.exit(1, f"error: output file already exists: {args.output}\n")
     except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation, OSError) as exc:
         parser.exit(1, f"error: {exc}\n")
-    if args.summary_format == "json":
+    print_capture_summary(summary, args.summary_format)
+
+
+def print_capture_summary(summary, summary_format):
+    if summary_format == "json":
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return
     print(f"Wrote {summary['fixture_path']} ({summary['series_count']} series, {summary['checkpoint_count']} checkpoints).")

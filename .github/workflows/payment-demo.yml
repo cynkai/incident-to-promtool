@@ -5,6 +5,7 @@ run-name: >-
   || inputs.scenario == 'quiet' && 'Catch a false alarm and compare four queue alert holds'
   || inputs.scenario == 'fanout' && 'Catch simultaneous alerts between four passing checkpoints'
   || inputs.scenario == 'churn' && 'Catch a single alert rotating across three pods'
+  || inputs.scenario == 'record' && 'Record six checkpoints and replay them with promtool'
   || inputs.scenario == 'missing-rule' && 'Catch a renamed alert and verify the restored rule'
   || inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)'
   || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline')
@@ -24,6 +25,7 @@ on:
           - quiet
           - fanout
           - churn
+          - record
           - missing-rule
           - recovery
           - flapping
@@ -168,7 +170,7 @@ jobs:
     if: >-
       ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep'
       || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' || inputs.scenario == 'missing-rule'
-      || inputs.scenario == 'fanout' || inputs.scenario == 'churn' }}
+      || inputs.scenario == 'fanout' || inputs.scenario == 'churn' || inputs.scenario == 'record' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -185,6 +187,49 @@ jobs:
         run: |
           python3 incident_to_promtool.py demo "--$SCENARIO" --promtool "$RUNNER_TEMP/promtool" \
             --output-dir "$RUNNER_TEMP/queue-replay" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the baseline and replay both rules with promtool
+        if: ${{ inputs.scenario == 'record' }}
+        shell: bash
+        run: |
+          cli=(python3 "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          results="$RUNNER_TEMP/queue-replay"
+          echo '# Record six checkpoints and catch a pod change at 2m and 3m' >> "$GITHUB_STEP_SUMMARY"
+          "${cli[@]}" demo --record --output-dir "$results" \
+            --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
+
+          # Rebuild in a fresh directory and leave the exported files untouched.
+          mkdir "$RUNNER_TEMP/native-replay"
+          cd "$RUNNER_TEMP/native-replay"
+          cp "$results"/{record.json,incident.matrix.json,before.rules.yml} .
+          "${cli[@]}" record record.json --matrix incident.matrix.json --alertname QueueBacklog \
+            --promtool "$RUNNER_TEMP/promtool" --output queue.test.yml --summary-format json > capture.json
+          cmp queue.test.yml "$results/queue.test.yml"
+          cmp capture.json "$results/capture.json"
+          "$RUNNER_TEMP/promtool" test rules queue.test.yml
+          cp "$results/after.rules.yml" before.rules.yml
+          status=0
+          "$RUNNER_TEMP/promtool" test rules --junit=candidate.xml queue.test.yml || status=$?
+          if (( status != 1 )); then echo "Expected two checkpoint failures, got exit $status." >&2; exit 1; fi
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          assert "expectations" not in json.loads(Path("record.json").read_bytes())
+          report = ElementTree.parse("candidate.xml")
+          assert not report.findall(".//error") and not report.findall(".//skipped")
+          failures = sorted(node.text.splitlines()[0].strip() for node in report.findall(".//failure"))
+          assert failures == [f"alertname: QueueBacklog, time: {minute}m," for minute in (2, 3)]
+          PY
+          {
+            echo
+            echo '## Replay with promtool'
+            echo
+            echo 'Extract `payment-queue-record` and run `promtool test rules queue.test.yml`. All six checks pass.'
+            echo 'To reproduce both failures, copy the fixture to `candidate.test.yml`, change `before.rules.yml` to'
+            echo '`after.rules.yml` in that copy and run `promtool test rules candidate.test.yml`.'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Detect rotating pod labels and restore the two-minute average
         if: ${{ inputs.scenario == 'churn' }}

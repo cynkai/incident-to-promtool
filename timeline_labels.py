@@ -1,4 +1,4 @@
-"""Read firing labels from promtool's empty-expectation alert probes."""
+"""Read firing labels and annotations from promtool's empty-expectation alert probes."""
 
 from ast import literal_eval
 import re
@@ -46,7 +46,7 @@ def _label_set(line, field):
     return labels
 
 
-def _matching_firing_labels(detail, alertname, match_labels):
+def _firing_alerts(detail, alertname):
     """Consume to the end to reject malformed instances even after a valid match."""
     header, _, body = detail.rpartition("\n        exp:[], \n        got:[\n")
     match = _HEADER.fullmatch(header)
@@ -67,7 +67,21 @@ def _matching_firing_labels(detail, alertname, match_labels):
             if not annotations.endswith(","):
                 raise ValueError(_INVALID)
             annotations = annotations[:-1]
-        _label_set(annotations, "Annotations")
+        yield labels, _label_set(annotations, "Annotations")
+
+
+def recorded_alerts(detail, alertname):
+    """Preserve promtool's sorted, duplicate-inclusive output for a native exp_alerts list."""
+    alerts = []
+    for labels, annotations in _firing_alerts(detail, alertname):
+        # promtool adds the checkpoint's alertname to every expected label set.
+        del labels["alertname"]
+        alerts.append({"exp_labels": labels, "exp_annotations": annotations})
+    return alerts
+
+
+def _matching_firing_labels(detail, alertname, match_labels):
+    for labels, _ in _firing_alerts(detail, alertname):
         if match_labels is None or match_labels.items() <= labels.items():
             yield labels
 

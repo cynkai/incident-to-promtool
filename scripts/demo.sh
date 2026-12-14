@@ -2,12 +2,13 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: bash scripts/demo.sh [--timing | --coverage | --recovery | --flapping] [--output-dir DIR]\n'
+    printf 'Usage: bash scripts/demo.sh [--record | --timing | --coverage | --recovery | --flapping] [--output-dir DIR]\n'
+    printf 'Use --record to generate six native promtool checks and catch two unexpected pod changes.\n'
     printf 'Use --timing to compare two versions of the payment alert against a firing deadline.\n'
     printf 'Use --coverage to replay two captures and see the effect of one missing scrape.\n'
     printf 'Use --recovery to compare when two payment queue alerts clear after the backlog drains.\n'
     printf 'Use --flapping to compare alert refires during a short dip in the queue backlog.\n'
-    printf 'Use --output-dir with --coverage, --recovery or --flapping to keep the replay inputs and reports.\n'
+    printf 'Use --output-dir with --record, --coverage, --recovery or --flapping to keep the replay inputs and reports.\n'
 }
 
 if [[ $# -eq 1 && ( $1 == -h || $1 == --help ) ]]; then
@@ -18,7 +19,7 @@ mode=checkpoints
 output_dir=
 while (( $# )); do
     case "$1" in
-        --timing|--coverage|--recovery|--flapping)
+        --record|--timing|--coverage|--recovery|--flapping)
             [[ $mode == checkpoints ]] || { usage >&2; exit 2; }
             mode=${1#--}
             ;;
@@ -31,7 +32,7 @@ while (( $# )); do
     esac
     shift
 done
-if [[ -n $output_dir && $mode != coverage && $mode != recovery && $mode != flapping ]]; then
+if [[ -n $output_dir && ( $mode == checkpoints || $mode == timing ) ]]; then
     usage >&2
     exit 2
 fi
@@ -81,7 +82,7 @@ fi
         "$python" "$repo/scripts/demo-coverage.py" "$promtool" "$output_dir"
         exit
     fi
-    if [[ $mode == recovery || $mode == flapping ]]; then
+    if [[ $mode == record || $mode == recovery || $mode == flapping ]]; then
         queue_replay=("$python" "$repo/incident_to_promtool.py" demo "--$mode" --promtool "$promtool")
         if [[ -n $output_dir ]]; then
             queue_replay+=(--output-dir "$output_dir")
