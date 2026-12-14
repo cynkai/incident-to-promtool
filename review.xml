@@ -1,0 +1,34 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites name="incident-to-promtool" tests="5" errors="0" skipped="0" failures="2">
+  <testsuite name="queue.test.yml" tests="2" errors="0" skipped="0" failures="0">
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 0s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 240s [group 1]" />
+  </testsuite>
+  <testsuite name="Alert rule coverage" tests="2" failures="2" errors="0" skipped="0">
+    <testcase classname="Alert rule coverage" name="CheckoutQueueBacklog">
+      <failure type="untested" message="No checkpoints">{
+  "alertname": "CheckoutQueueBacklog",
+  "rule_count": 1,
+  "checkpoints": 0,
+  "positive_checkpoints": 0,
+  "fixtures": [],
+  "status": "untested"
+}</failure>
+    </testcase>
+    <testcase classname="Alert rule coverage" name="QueueBacklog">
+      <failure type="missing_rule" message="Missing alert rule">{
+  "alertname": "QueueBacklog",
+  "rule_count": 0,
+  "checkpoints": 2,
+  "positive_checkpoints": 0,
+  "fixtures": [
+    "queue.test.yml"
+  ],
+  "status": "missing_rule"
+}</failure>
+    </testcase>
+  </testsuite>
+  <testsuite name="Alert firing delay" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="queue.test.yml" name="QueueBacklog (quiet through 240s)" />
+  </testsuite>
+</testsuites>

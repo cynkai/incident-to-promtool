@@ -1,0 +1,13 @@
+{
+  "start": "2025-01-01T00:00:00Z",
+  "end": "2025-01-01T00:08:00Z",
+  "sample_interval": "1m",
+  "evaluation_interval": "1m",
+  "selectors": ["queue"],
+  "rule_files": ["after.rules.yml"],
+  "expectations": [
+    {"at": "0s", "alertname": "QueueBacklog", "alerts": []},
+    {"at": "4m", "alertname": "QueueBacklog", "alerts": []},
+    {"at": "7m", "alertname": "QueueBacklog", "alerts": [{"labels": {"service": "checkout"}}]}
+  ]
+}

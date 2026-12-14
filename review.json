@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "gate": {
+    "mode": "strict",
+    "passed": true
+  },
+  "commits": null,
+  "summary": {
+    "before": {
+      "matched": 2,
+      "total": 2
+    },
+    "after": {
+      "matched": 2,
+      "total": 2
+    },
+    "newly_failed": 0,
+    "fixed": 0,
+    "still_failing": 0
+  },
+  "fixtures": [
+    {
+      "path": "queue.test.yml",
+      "before": {
+        "matched": 2,
+        "total": 2
+      },
+      "after": {
+        "matched": 2,
+        "total": 2
+      },
+      "changes": [],
+      "sha256": "4923bbecb2e7e7993445e1d1e8deb6b5296573327b58ab6202f5265acdc98662",
+      "capture_summary": "capture.json"
+    }
+  ],
+  "alert_coverage": {
+    "mode": "all",
+    "passed": false,
+    "checks": [
+      {
+        "alertname": "CheckoutQueueBacklog",
+        "rule_count": 1,
+        "checkpoints": 0,
+        "positive_checkpoints": 0,
+        "fixtures": [],
+        "status": "untested"
+      },
+      {
+        "alertname": "QueueBacklog",
+        "rule_count": 0,
+        "checkpoints": 2,
+        "positive_checkpoints": 0,
+        "fixtures": [
+          "queue.test.yml"
+        ],
+        "status": "missing_rule"
+      }
+    ]
+  },
+  "timeline": {
+    "schema_version": 1,
+    "fixture_path": "queue.test.yml",
+    "alertname": "QueueBacklog",
+    "evaluation_interval_ms": 60000,
+    "start_offset_ms": 0,
+    "end_offset_ms": 240000,
+    "groups": [
+      {
+        "group": 1,
+        "before": {
+          "first_firing_offset_ms": null,
+          "firing_ticks": 0,
+          "firing_intervals": []
+        },
+        "after": {
+          "first_firing_offset_ms": null,
+          "firing_ticks": 0,
+          "firing_intervals": []
+        },
+        "first_firing_delta_ms": null
+      }
+    ],
+    "quiet_gate": {
+      "mode": "quiet-through",
+      "quiet_through_ms": 240000,
+      "passed": true,
+      "checked_groups": 1,
+      "groups": [
+        {
+          "group": 1,
+          "status": "passed",
+          "before_firing_ticks": 0,
+          "after_firing_ticks": 0,
+          "before_first_firing_offset_ms": null,
+          "after_first_firing_offset_ms": null
+        }
+      ]
+    },
+    "passed": true,
+    "fixture_sha256": "4923bbecb2e7e7993445e1d1e8deb6b5296573327b58ab6202f5265acdc98662",
+    "capture_summary": "capture.json"
+  }
+}

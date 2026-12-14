@@ -1,0 +1,42 @@
+{
+  "rule_files": [
+    "after.rules.yml"
+  ],
+  "evaluation_interval": "60s",
+  "tests": [
+    {
+      "start_timestamp": "2025-01-01T00:00:00+00:00",
+      "interval": "60s",
+      "input_series": [
+        {
+          "series": "queue{service=\"checkout\"}",
+          "values": "0 0 120 0 0 120 120 120 120"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "0s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "240s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "420s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "service": "checkout"
+              },
+              "exp_annotations": {}
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

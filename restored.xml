@@ -1,0 +1,29 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites name="incident-to-promtool" tests="7" errors="0" skipped="0" failures="0">
+  <testsuite name="queue.test.yml" tests="2" errors="0" skipped="0" failures="0">
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 0s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 240s [group 1]" />
+  </testsuite>
+  <testsuite name="sustained.test.yml" tests="3" errors="0" skipped="0" failures="0">
+    <testcase classname="sustained.test.yml" name="QueueBacklog @ 0s [group 1]" />
+    <testcase classname="sustained.test.yml" name="QueueBacklog @ 240s [group 1]" />
+    <testcase classname="sustained.test.yml" name="QueueBacklog @ 420s [group 1]">
+      <system-out>Fixed checkpoint.
+
+Baseline
+alertname: QueueBacklog, time: 7m, 
+        exp:[
+            0:
+              Labels:{alertname="QueueBacklog", service="checkout"}
+              Annotations:{}
+            ], 
+        got:[]</system-out>
+    </testcase>
+  </testsuite>
+  <testsuite name="Alert rule coverage" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="Alert rule coverage" name="QueueBacklog" />
+  </testsuite>
+  <testsuite name="Alert firing delay" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="sustained.test.yml" name="QueueBacklog (fire by 420s, quiet through 240s)" />
+  </testsuite>
+</testsuites>

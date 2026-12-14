@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "gate": {
+    "mode": "strict",
+    "passed": true
+  },
+  "commits": null,
+  "summary": {
+    "before": {
+      "matched": 4,
+      "total": 5
+    },
+    "after": {
+      "matched": 5,
+      "total": 5
+    },
+    "newly_failed": 0,
+    "fixed": 1,
+    "still_failing": 0
+  },
+  "fixtures": [
+    {
+      "path": "queue.test.yml",
+      "before": {
+        "matched": 2,
+        "total": 2
+      },
+      "after": {
+        "matched": 2,
+        "total": 2
+      },
+      "changes": [],
+      "sha256": "4923bbecb2e7e7993445e1d1e8deb6b5296573327b58ab6202f5265acdc98662",
+      "capture_summary": "capture.json"
+    },
+    {
+      "path": "sustained.test.yml",
+      "before": {
+        "matched": 2,
+        "total": 3
+      },
+      "after": {
+        "matched": 3,
+        "total": 3
+      },
+      "changes": [
+        {
+          "group": 1,
+          "alertname": "QueueBacklog",
+          "offset_ms": 420000,
+          "change": "fixed",
+          "before_diagnostic": "    alertname: QueueBacklog, time: 7m, \n        exp:[\n            0:\n              Labels:{alertname=\"QueueBacklog\", service=\"checkout\"}\n              Annotations:{}\n            ], \n        got:[]",
+          "after_diagnostic": null
+        }
+      ],
+      "sha256": "686f49df60343ab652e0fcea60fad81a1d2146a80f0651b560205478ae825907",
+      "capture_summary": "sustained.capture.json"
+    }
+  ],
+  "alert_coverage": {
+    "mode": "positive",
+    "passed": true,
+    "checks": [
+      {
+        "alertname": "QueueBacklog",
+        "rule_count": 1,
+        "checkpoints": 5,
+        "positive_checkpoints": 1,
+        "fixtures": [
+          "queue.test.yml",
+          "sustained.test.yml"
+        ],
+        "status": "covered"
+      }
+    ]
+  },
+  "timeline": {
+    "schema_version": 1,
+    "fixture_path": "sustained.test.yml",
+    "alertname": "QueueBacklog",
+    "evaluation_interval_ms": 60000,
+    "start_offset_ms": 0,
+    "end_offset_ms": 480000,
+    "groups": [
+      {
+        "group": 1,
+        "before": {
+          "first_firing_offset_ms": null,
+          "firing_ticks": 0,
+          "firing_intervals": []
+        },
+        "after": {
+          "first_firing_offset_ms": 420000,
+          "firing_ticks": 2,
+          "firing_intervals": [
+            {
+              "start_offset_ms": 420000,
+              "end_offset_ms": 480000
+            }
+          ]
+        },
+        "first_firing_delta_ms": null
+      }
+    ],
+    "deadline_gate": {
+      "mode": "fire-by",
+      "fire_by_ms": 420000,
+      "passed": true,
+      "checked_groups": 1,
+      "groups": [
+        {
+          "group": 1,
+          "status": "passed",
+          "after_first_firing_offset_ms": 420000
+        }
+      ]
+    },
+    "quiet_gate": {
+      "mode": "quiet-through",
+      "quiet_through_ms": 240000,
+      "passed": true,
+      "checked_groups": 1,
+      "groups": [
+        {
+          "group": 1,
+          "status": "passed",
+          "before_firing_ticks": 0,
+          "after_firing_ticks": 0,
+          "before_first_firing_offset_ms": null,
+          "after_first_firing_offset_ms": null
+        }
+      ]
+    },
+    "passed": true,
+    "fixture_sha256": "686f49df60343ab652e0fcea60fad81a1d2146a80f0651b560205478ae825907",
+    "capture_summary": "sustained.capture.json"
+  }
+}
