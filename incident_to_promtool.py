@@ -41,6 +41,7 @@ with suppress(ImportError):
     ZIP_READ_ERRORS += (LZMAError,)
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MILLISECOND = Decimal("0.001")
 DURATION_PART = re.compile(r"(\d+)(ms|s|m|h|d|w|y)", re.ASCII)
 UNIT_MS = {"ms": 1, "s": 1_000, "m": 60_000, "h": 3_600_000, "d": 86_400_000,
            "w": 7 * 86_400_000, "y": 365 * 86_400_000}
@@ -85,6 +86,10 @@ def as_duration(milliseconds):
 def timestamp_ms(value):
     if not isinstance(value, str):
         raise ValueError("start and end must be ISO 8601 timestamps with a timezone")
+    # fromisoformat can truncate fractional seconds beyond six places,
+    # including fractions in the UTC offset. Check before that conversion.
+    if any(digits[3:].strip("0") for digits in re.findall(r"[.,](\d+)", value, re.ASCII)):
+        raise ValueError("timestamps require a timezone and at most millisecond precision")
     instant = datetime.fromisoformat(value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value)
     if (
         instant.tzinfo is None
@@ -451,15 +456,9 @@ def capture_matrix_chunks(request_json, selectors, end, range_width, chunk_windo
             )
 
 
-def capture_matrices(args, config, end, window):
+def capture_matrices(args, config, end, window, *, plan_selectors=None):
     if args.matrix:
         return (read_json(path) for path in args.matrix)
-    selectors = config["selectors"]
-    if not isinstance(selectors, list) or not selectors or any(
-        not isinstance(selector, str) or not selector or not SELECTOR.fullmatch(selector)
-        for selector in selectors
-    ):
-        raise ValueError("selectors must contain raw metric selectors, such as requests_total{job=\"api\"}")
     chunk_window = None
     if args.chunk_window is not None:
         try:
@@ -468,7 +467,17 @@ def capture_matrices(args, config, end, window):
             raise ValueError(f"--chunk-window: {exc}") from None
         if chunk_window <= 0:
             raise ValueError("--chunk-window requires a positive duration")
-    request_json = prometheus_client(args)
+    # Plan only after local capture validation. Use one authenticated client
+    # for the parser requests and the subsequent sample queries.
+    request_json = prometheus_client(args) if plan_selectors else None
+    selectors = plan_selectors(request_json) if plan_selectors else config["selectors"]
+    if not isinstance(selectors, list) or not selectors or any(
+        not isinstance(selector, str) or not selector or not SELECTOR.fullmatch(selector)
+        for selector in selectors
+    ):
+        raise ValueError("selectors must contain raw metric selectors, such as requests_total{job=\"api\"}")
+    if request_json is None:
+        request_json = prometheus_client(args)
     # PromQL ranges are left-open. Start 1ms before the requested capture start.
     range_width = window + 1
     if args.split_on_limit or (chunk_window is not None and chunk_window < range_width):
@@ -524,7 +533,22 @@ def format_nonfinite_counts(counts):
     return ", ".join(f"{token} = {counts[token]}" for token in NONFINITE_TOKENS if counts[token])
 
 
+def sample_timestamp_ms(timestamp):
+    # Multiplying a high-precision decimal first can round away a fraction
+    # of a millisecond and incorrectly merge distinct samples.
+    try:
+        seconds = timestamp if isinstance(timestamp, Decimal) else Decimal(str(timestamp))
+        if seconds.is_finite() and seconds == seconds.quantize(MILLISECOND):
+            return int(seconds * 1000)
+    except DecimalException:
+        pass
+    raise ValueError("sample timestamps must have millisecond precision")
+
+
 def capture_samples(matrices, start, end, *, allow_empty=False, allow_nonfinite=False):
+    """Collect offsets in the window, or absolute milliseconds if both bounds are None."""
+    if (start is None) != (end is None):
+        raise ValueError("sample bounds must be specified together")
     samples_by_series = {}
     for matrix in matrices:
         if matrix.get("status") != "success" or matrix.get("warnings"):
@@ -549,12 +573,11 @@ def capture_samples(matrices, start, end, *, allow_empty=False, allow_nonfinite=
                 if not isinstance(sample, (list, tuple)) or len(sample) != 2:
                     raise ValueError("matrix samples must be timestamp and value pairs")
                 timestamp, value = sample
-                milliseconds = Decimal(str(timestamp)) * 1000
-                if not milliseconds.is_finite() or milliseconds != milliseconds.to_integral_value():
-                    raise ValueError("sample timestamps must have millisecond precision")
-                offset = int(milliseconds) - start
-                if offset < 0 or offset > end - start:
-                    continue
+                offset = sample_timestamp_ms(timestamp)
+                if start is not None:
+                    if not start <= offset <= end:
+                        continue
+                    offset -= start
                 special = value in NONFINITE_TOKENS
                 if special:
                     if not allow_nonfinite:
@@ -775,7 +798,7 @@ def group_eval_order_field(config):
     return {"group_eval_order": names}
 
 
-def prepare_capture(args, config, rule_files, *, recording=False):
+def prepare_capture(args, config, rule_files, *, recording=False, sample_loader=load_capture_samples):
     policy = parse_coverage_policy(args.max_gap, args.required_metrics)
     start, begin_ms = timestamp_ms(config["start"])
     end, end_ms = timestamp_ms(config["end"])
@@ -799,7 +822,7 @@ def prepare_capture(args, config, rule_files, *, recording=False):
         tests = []
     else:
         tests = rule_test_cases(config["expectations"], window, evaluation, args.config.parent)
-    samples = load_capture_samples(args, config, end, begin_ms, end_ms, allow_empty=policy is not None)
+    samples = sample_loader(args, config, end, begin_ms, end_ms, allow_empty=policy is not None)
     coverage = check_capture_coverage(samples, start, end, policy)
     if automatic:
         capture, step = encode_automatic_samples(samples, evaluation, window, max_shift)

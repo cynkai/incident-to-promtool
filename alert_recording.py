@@ -1,8 +1,10 @@
 """Record firing and quiet checkpoints from a trusted Prometheus rule set."""
 
 import argparse
-from decimal import InvalidOperation
+from datetime import timedelta
+from decimal import Decimal, DecimalException
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -54,6 +56,94 @@ def recording_offsets(config, names):
     return offsets
 
 
+def validate_source(parser, args):
+    if args.config is not None:
+        if (args.start is not None or args.end is not None or args.evaluation_interval is not None
+                or args.sample_interval is not None or args.selector or args.auto_selectors):
+            parser.error("provide capture settings either in the config file or directly on the command line")
+        return
+    if not args.rule_file:
+        parser.error("--rule-file is required without a capture config")
+    if (args.start is None) != (args.end is None):
+        parser.error("provide --start and --end together")
+    if args.matrix:
+        if args.selector or args.auto_selectors:
+            parser.error("--selector and --auto-selectors require --prometheus-url")
+        if args.matrix.count(Path("-")) > 1:
+            parser.error("standard input can only be read once with --matrix -")
+    elif args.start is None or not (args.selector or args.auto_selectors):
+        parser.error("live recording requires --start, --end and either --selector or --auto-selectors")
+    if args.round_up and args.sample_interval in (None, "auto"):
+        parser.error("--round-up requires a fixed --sample-interval")
+
+
+def read_matrices(paths):
+    for path in paths:
+        if path == Path("-"):
+            yield json.load(sys.stdin, parse_float=Decimal)
+        else:
+            yield core.read_json(path)
+
+
+def infer_window(paths):
+    # Consume each response once, including stdin. Merge overlapping series
+    # before calculating the common origin across all selectors.
+    samples = core.capture_samples(read_matrices(paths), None, None)
+    first = min(min(series.samples) for series in samples.values())
+    last = max(max(series.samples) for series in samples.values())
+    if first == last:
+        raise ValueError("cannot infer a window from one timestamp, supply --start and --end")
+    start = (core.EPOCH + timedelta(milliseconds=first)).isoformat()
+    end = (core.EPOCH + timedelta(milliseconds=last)).isoformat()
+    for name, series in samples.items():
+        offsets = {timestamp - first: value for timestamp, value in series.samples.items()}
+        samples[name] = core.CapturedSeries(series.labels, offsets, series.nonfinite_counts)
+    return start, end, samples
+
+
+def prepare_direct_capture(args, sources, names, relative):
+    inferred = args.start is None
+    config = {
+        "start": args.start, "end": args.end,
+        "sample_interval": "auto" if args.sample_interval is None else args.sample_interval,
+        "evaluation_interval": "1m" if args.evaluation_interval is None else args.evaluation_interval,
+        "selectors": args.selector,
+    }
+    if inferred:
+        config["start"], config["end"], samples = infer_window(args.matrix)
+    offsets = recording_offsets(config, names)
+    if args.matrix:
+        source = {"kind": "matrix", "matrix_count": len(args.matrix), "window": "inferred" if inferred else "explicit"}
+    else:
+        source = {"kind": "prometheus", "window": "explicit",
+                  "selector_mode": "auto" if args.auto_selectors else "explicit"}
+
+    def plan(request_json):
+        from capture_planner import plan_capture
+
+        result = plan_capture(sources, names, lambda expr: core.fetch_promql_ast(request_json, expr))
+        selectors = result["selectors"]
+        if not selectors:
+            raise ValueError("no raw selectors found in the selected rules, provide --selector explicitly")
+        source["selector_count"] = len(selectors)
+        return selectors
+
+    def load_samples(args, config, end, begin_ms, end_ms, *, allow_empty):
+        if inferred:
+            return samples
+        if args.matrix:
+            matrices = read_matrices(args.matrix)
+        else:
+            if args.selector:
+                source["selector_count"] = len(args.selector)
+            matrices = core.capture_matrices(args, config, end, end_ms - begin_ms,
+                                             plan_selectors=plan if args.auto_selectors else None)
+        return core.capture_samples(matrices, begin_ms, end_ms, allow_empty=allow_empty)
+
+    prepared = core.prepare_capture(args, config, relative, recording=True, sample_loader=load_samples)
+    return prepared, offsets, source
+
+
 def replay_fixture(path, data, cases):
     group, = data["tests"]
     keys = {(case["alertname"], core.duration_ms(case["eval_time"])) for case in cases}
@@ -97,7 +187,7 @@ def record(args):
     if os.path.lexists(args.output):
         raise FileExistsError(args.output)
     promtool = core.require_promtool(args.promtool)
-    config = core.read_json(args.config)
+    config = core.read_json(args.config) if args.config else None
     paths = [path.resolve() for path in core.capture_rule_paths(args, config)]
     if len(paths) != len(set(paths)):
         raise ValueError("duplicate rule file")
@@ -107,10 +197,14 @@ def record(args):
         raise ValueError("rule file paths must not contain glob metacharacters")
     sources = core.read_rule_sources(paths)
     names = selected_alerts(args, sources)
-    offsets = recording_offsets(config, names)
     parent = args.output.parent.resolve()
     relative = [Path(os.path.relpath(path, parent)).as_posix() for path in paths]
-    prepared = core.prepare_capture(args, config, relative, recording=True)
+    source = None
+    if args.config is None:
+        prepared, offsets, source = prepare_direct_capture(args, sources, names, relative)
+    else:
+        offsets = recording_offsets(config, names)
+        prepared = core.prepare_capture(args, config, relative, recording=True)
     supplied = prepared.fixture["tests"][0]["alert_rule_test"]
     for case in supplied:
         validate_alertname(case["alertname"])
@@ -131,6 +225,7 @@ def record(args):
         fixture = replay_fixture(args.output, prepared.fixture, checks)
         prepared.fixture["tests"] = fixture.data["tests"]
         prepared.summary.update(checkpoint_count=len(checks), recording={
+            **({"source": source} if source else {}),
             "evaluation_ticks": len(offsets), "last_offset_ms": offsets[-1],
             "supplied_checkpoints": len(supplied), "added_checkpoints": len(checks) - len(supplied),
             "alerts": alerts,
@@ -161,9 +256,20 @@ def record_main(argv):
         description="Generate a native promtool test at every evaluation tick from trusted baseline rules. "
                     "Review recorded labels and annotations before sharing the fixture.",
     )
-    parser.add_argument("config", type=Path, help="capture config JSON, existing expectations must pass if provided")
+    parser.add_argument("config", type=Path, nargs="?",
+                        help="optional capture config JSON, existing expectations must pass if provided")
     core.add_capture_source_options(parser)
     core.add_fixture_generation_options(parser)
+    direct = parser.add_argument_group("without a config (requires --rule-file, use --matrix - for stdin)")
+    direct.add_argument("--start", help="inclusive ISO 8601 timestamp with timezone (default: earliest matrix sample)")
+    direct.add_argument("--end", help="inclusive ISO 8601 timestamp with timezone (default: latest matrix sample)")
+    direct.add_argument("--evaluation-interval", help="rule evaluation interval (default: 1m)")
+    direct.add_argument("--sample-interval", help="input sample interval (default: auto)")
+    selectors = direct.add_mutually_exclusive_group()
+    selectors.add_argument("--selector", action="append", help="raw metric selector to query from Prometheus (repeatable)")
+    selectors.add_argument("--auto-selectors", action="store_true",
+                           help="send selected rule expressions and their dependencies to the Prometheus query parser "
+                                "to find raw selectors (requires [planner])")
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--alertname", action="append", help="alert rule to record (repeat for multiple names)")
     selection.add_argument("--all-alerts", action="store_true", help="record every declared alert name (requires [review])")
@@ -173,15 +279,19 @@ def record_main(argv):
     parser.add_argument("--summary-format", choices=("text", "json"), default="text", help="capture summary format")
     parser.add_argument("--output", required=True, type=Path, help="new promtool YAML test file")
     args = core.parse_capture_args(parser, argv)
+    validate_source(parser, args)
     try:
         summary = record(args)
     except FileExistsError:
         parser.exit(1, f"error: output file already exists: {args.output}\n")
-    except (ValueError, KeyError, TypeError, AttributeError, InvalidOperation, OSError, OverflowError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, DecimalException, OSError, OverflowError, RecursionError) as exc:
         parser.exit(1, f"error: {exc}\n")
     core.print_capture_summary(summary, args.summary_format)
     if args.summary_format == "text":
         recording = summary["recording"]
+        if "source" in recording:
+            print(f"Recorded {summary['start']} to {summary['end']} "
+                  f"at {core.as_duration(summary['evaluation_interval_ms'])} evaluation intervals.")
         for row in recording["alerts"]:
             print(f"{row['alertname']!r} fired at {row['firing_checkpoints']}/{recording['evaluation_ticks']} ticks.")
         print("Verified with promtool. Review the recorded labels and annotations before committing.")

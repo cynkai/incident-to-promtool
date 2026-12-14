@@ -57,16 +57,21 @@ def backfilled_server(root):
 
 @unittest.skipUnless(PROMETHEUS and PROMTOOL and importlib.util.find_spec("yaml"), "needs prometheus, promtool and PyYAML")
 class NativeOtelCaptureTests(unittest.TestCase):
+    def commands(self, root):
+        env = dict(os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+        env.pop("PROMETHEUS_BEARER_TOKEN", None)
+
+        def run(*args):
+            result = subprocess.run(args, cwd=root, env=env, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            return result.stdout
+
+        return run
+
     def test_live_planner_selects_utf8_series_and_captured_templates_replay(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            env = dict(os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
-            env.pop("PROMETHEUS_BEARER_TOKEN", None)
-
-            def run(*args):
-                result = subprocess.run(args, cwd=root, env=env, capture_output=True, timeout=30)
-                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-                return result.stdout
+            run = self.commands(root)
 
             def demo_text(name):
                 return (DEMO / name).read_text(encoding="utf-8").replace("k8s.namespace.name", "배치.리전")
@@ -117,6 +122,73 @@ class NativeOtelCaptureTests(unittest.TestCase):
             change, = report["fixtures"][0]["changes"]
             self.assertIn("High CPU in checkout (production)", change["before_diagnostic"])
             self.assertIn("https://prometheus.example.invalid/staging/alerts", change["before_diagnostic"])
+
+    def test_live_record_follows_recording_rules_without_a_config_and_replays_offline(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = self.commands(root)
+            start = (int(time.time()) // 30) * 30 - 10800
+            begin = datetime.fromtimestamp(start, timezone.utc).isoformat()
+            end = datetime.fromtimestamp(start + 120, timezone.utc).isoformat()
+            depth = '{__name__="queue.depth","배치.리전"="east"}'
+            workers = 'workers{region="east"}'
+            (root / "rules.yml").write_text("""groups:
+- name: checkout
+  rules:
+  - record: checkout:depth
+    expr: sum({__name__="queue.depth","배치.리전"="east"})
+  - record: checkout:per_worker
+    expr: checkout:depth / sum(workers{region="east"})
+  - alert: Busy
+    expr: checkout:per_worker > 50
+    for: 30s
+    annotations: {load: '{{ $value }}'}
+  - alert: OtherRegion
+    expr: workers{region="west"} > 100
+""", encoding="utf-8")
+            lines = []
+            for series, values in (
+                ('{"queue.depth","배치.리전"="east"}', [0, 10, 150, 160, 170, 180, 210, 50, 10]),
+                ('{"queue.depth","배치.리전"="west"}', [999] * 9),
+                (workers, [2] * 9),
+                ('workers{region="west"}', [1] * 9),
+            ):
+                lines.extend(f"{series} {value} {start + i * 15}" for i, value in enumerate(values))
+            (root / "samples.om").write_text("\n".join([*lines, "# EOF", ""]), encoding="utf-8")
+            run(PROMTOOL, "tsdb", "create-blocks-from", "openmetrics", "samples.om", "data")
+
+            with backfilled_server(root) as url:
+                common = ["--prometheus-url", url, "--alertname", "Busy", "--promtool", PROMTOOL,
+                          "--summary-format", "json"]
+                window = ["--start", begin, "--end", end, "--evaluation-interval", "30s", "--rule-file", "rules.yml"]
+                # Split the planned queries off the 15s sample grid. Both unchunked
+                # paths below must produce the same fixture, including both endpoints.
+                summary = json.loads(run(sys.executable, CLI, "record", *common, *window, "--auto-selectors",
+                                         "--chunk-window", "37s", "--output", "auto.yml"))
+                manual = json.loads(run(sys.executable, "-E", "-S", CLI, "record", *common, *window,
+                                        "--selector", depth, "--selector", workers, "--output", "explicit.yml"))
+                config = {"start": begin, "end": end, "evaluation_interval": "30s", "sample_interval": "auto",
+                          "rule_files": ["rules.yml"], "selectors": [depth, workers]}
+                (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+                configured = json.loads(run(sys.executable, CLI, "record", "config.json", *common,
+                                            "--output", "configured.yml"))
+
+            run(PROMTOOL, "test", "rules", "auto.yml")
+            fixture = (root / "auto.yml").read_bytes()
+            self.assertEqual(fixture, (root / "explicit.yml").read_bytes())
+            self.assertEqual(fixture, (root / "configured.yml").read_bytes())
+            self.assertNotIn("source", configured["recording"])
+            for mode, report in (("auto", summary), ("explicit", manual)):
+                self.assertEqual(report["recording"]["source"], {
+                    "kind": "prometheus", "window": "explicit", "selector_mode": mode, "selector_count": 2,
+                })
+            self.assertEqual(summary["sample_interval_ms"], 15_000)
+            self.assertEqual(summary["sample_count"], 18)
+            self.assertEqual(summary["series_count"], 2)
+            checks = json.loads(fixture)["tests"][0]["alert_rule_test"]
+            self.assertEqual([row["eval_time"] for row in checks], ["0s", "30s", "60s", "90s", "120s"])
+            self.assertEqual([[alert["exp_annotations"]["load"] for alert in row["exp_alerts"]] for row in checks],
+                             [[], [], ["85"], ["105"], []])
 
 
 if __name__ == "__main__":

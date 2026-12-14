@@ -589,7 +589,15 @@ jobs:
             cmp "$smoke/churn.md" "$checkout/demo/churn/review.md"
             "$cli" demo --record --output-dir "$RUNNER_TEMP/record-replay" > "$smoke/record.md"
             cmp "$RUNNER_TEMP/record-replay/queue.test.yml" "$checkout/demo/record/queue.test.yml"
-            "$RUNNER_TEMP/promtool" test rules "$RUNNER_TEMP/record-replay/queue.test.yml"
+            (
+              mkdir matrix-only
+              cd matrix-only
+              cp "$RUNNER_TEMP/record-replay"/{incident.matrix.json,before.rules.yml} .
+              "$cli" record --matrix incident.matrix.json --rule-file before.rules.yml \
+                --alertname QueueBacklog --output queue.test.yml
+              cmp queue.test.yml "$RUNNER_TEMP/record-replay/queue.test.yml"
+              "$RUNNER_TEMP/promtool" test rules queue.test.yml
+            )
             "$cli" demo --recovery --output-dir "queue recovery" > "$smoke/recovery.md"
             grep -Fx '| held | 3/3 | 120s | 300s | Late |' "$smoke/recovery.md"
             test -s "queue recovery/review.xml"

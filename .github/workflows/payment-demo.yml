@@ -201,15 +201,19 @@ jobs:
           # Rebuild in a fresh directory and leave the exported files untouched.
           mkdir "$RUNNER_TEMP/native-replay"
           cd "$RUNNER_TEMP/native-replay"
-          cp "$results"/{record.json,incident.matrix.json,before.rules.yml} .
+          cp "$results"/{incident.matrix.json,before.rules.yml} .
+          "${cli[@]}" record --matrix incident.matrix.json --rule-file before.rules.yml --alertname QueueBacklog \
+            --promtool "$RUNNER_TEMP/promtool" --output inferred.test.yml --summary-format json > inferred.json
+          cmp inferred.test.yml "$results/queue.test.yml"
+          cp "$results/record.json" .
           "${cli[@]}" record record.json --matrix incident.matrix.json --alertname QueueBacklog \
             --promtool "$RUNNER_TEMP/promtool" --output queue.test.yml --summary-format json > capture.json
           cmp queue.test.yml "$results/queue.test.yml"
           cmp capture.json "$results/capture.json"
-          "$RUNNER_TEMP/promtool" test rules queue.test.yml
+          "$RUNNER_TEMP/promtool" test rules inferred.test.yml
           cp "$results/after.rules.yml" before.rules.yml
           status=0
-          "$RUNNER_TEMP/promtool" test rules --junit=candidate.xml queue.test.yml || status=$?
+          "$RUNNER_TEMP/promtool" test rules --junit=candidate.xml inferred.test.yml || status=$?
           if (( status != 1 )); then echo "Expected two checkpoint failures, got exit $status." >&2; exit 1; fi
           python3 - <<'PY'
           import json
@@ -217,6 +221,9 @@ jobs:
           from xml.etree import ElementTree
 
           assert "expectations" not in json.loads(Path("record.json").read_bytes())
+          inferred = json.loads(Path("inferred.json").read_bytes())
+          assert inferred["sampling_mode"] == "auto_exact"
+          assert inferred["recording"]["source"] == {"kind": "matrix", "window": "inferred", "matrix_count": 1}
           report = ElementTree.parse("candidate.xml")
           assert not report.findall(".//error") and not report.findall(".//skipped")
           failures = sorted(node.text.splitlines()[0].strip() for node in report.findall(".//failure"))
@@ -229,6 +236,11 @@ jobs:
             echo 'Extract `payment-queue-record` and run `promtool test rules queue.test.yml`. All six checks pass.'
             echo 'To reproduce both failures, copy the fixture to `candidate.test.yml`, change `before.rules.yml` to'
             echo '`after.rules.yml` in that copy and run `promtool test rules candidate.test.yml`.'
+            echo
+            echo 'To regenerate the same test from just the saved samples and baseline rule, run'
+            echo '```sh'
+            echo 'incident-to-promtool record --matrix incident.matrix.json --rule-file before.rules.yml --alertname QueueBacklog --output inferred.test.yml'
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Detect rotating pod labels and restore the two-minute average
