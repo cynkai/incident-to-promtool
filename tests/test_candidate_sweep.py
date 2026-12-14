@@ -57,6 +57,70 @@ class CandidateSweepTests(unittest.TestCase):
         return cli(directory or self.source, "compare-candidates", *CHECKS, "--before", rules, *options,
                    "--promtool", promtool, "--json-report", self.machine, "--junit-report", self.junit)
 
+    def capture_spike(self):
+        capture = cli(self.source, SAMPLES / "spike.incident.json", "--matrix", SAMPLES / "spike.matrix.json",
+                      "--output", "spike.yml")
+        self.assertEqual(capture.returncode, 0, capture.stderr)
+
+    def test_coverage_filters_passing_archive_and_rechecks_the_archived_rules(self):
+        self.capture_spike()
+        (self.source / "removed.yml").write_text("groups: []\n", encoding="utf-8")
+        (self.source / "extra.yml").write_text(
+            "groups:\n- name: other\n  rules:\n  - alert: Unchecked\n    expr: queue > 0\n", encoding="utf-8",
+        )
+        args = ["spike.yml", "--before", RULES, "--promtool", PROMTOOL, "--include-evidence"]
+        result = cli(self.source, "compare-candidates", *args, "--candidate", "removed", "removed.yml",
+                     "--candidate", "extra", RULES, "--candidate", "extra", "extra.yml", "--candidate", "kept", RULES,
+                     "--alert-coverage", "all", "--export-passing", "passing.zip",
+                     "--json-report", self.machine, "--junit-report", self.junit)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        candidates = json.loads(self.machine.read_bytes())["candidates"]
+        self.assertTrue(all(row["comparison"]["gate"]["passed"] for row in candidates))
+        self.assertEqual([row["passed"] for row in candidates], [False, False, True])
+        self.assertIn("| Failed (0/1) | Failed |", result.stdout)
+        self.assertIn("| Failed (1/2) | Failed |", result.stdout)
+        self.assertIn("| Passed (1/1) | Passed |", result.stdout)
+        self.assertIn(f"<code>removed</code> | <code>{ALERT}</code> | 0 | 3 | 0 | Missing alert rule |", result.stdout)
+        self.assertIn("| <code>extra</code> | <code>Unchecked</code> | 1 | 0 | 0 | No checkpoints |", result.stdout)
+        failures = ElementTree.parse(self.junit).findall(".//testcase[failure]")
+        self.assertEqual([case.find("failure").get("type") for case in failures], ["missing_rule", "untested"])
+
+        replay = cli(self.source, "compare-candidates", FIXTURE, *args, "--from-passing", "passing.zip",
+                     "--alert-coverage", "positive", "--export-passing", "replay.zip", "--json-report", "replay.json")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        kept, = json.loads((self.source / "replay.json").read_bytes())["candidates"]
+        self.assertEqual(kept["name"], "kept")
+        check, = kept["comparison"]["alert_coverage"]["checks"]
+        self.assertEqual(check["fixtures"], [FIXTURE, "spike.yml"])
+        evidence = cli(self.source, "export-candidate", "replay.zip", "--explain", "--format=json")
+        self.assertEqual(evidence.returncode, 0, evidence.stderr)
+        self.assertEqual(json.loads(evidence.stdout), kept["comparison"])
+        review = cli(self.source, "export-candidate", "replay.zip", "--explain", "--also-passed", "passing.zip")
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertIn(f"| 1 | <code>all</code> | <code>{ALERT}</code> | 1 | 3 | 0 |", review.stdout)
+        self.assertIn(f"| 2 | <code>positive</code> | <code>{ALERT}</code> | 1 | 6 | 1 |", review.stdout)
+
+    def test_quiet_only_checkpoints_block_positive_coverage_for_every_sweep_value(self):
+        self.capture_spike()
+        args = ["spike.yml", "--before", RULES, "--promtool", PROMTOOL,
+                "--vary-alert", ALERT, "--for", "1m", "--for", "2m"]
+        ordinary = cli(self.source, "compare-candidates", *args, "--json-report", "ordinary.json")
+        self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+        self.assertNotIn("Alert coverage", ordinary.stdout)
+        report = json.loads((self.source / "ordinary.json").read_bytes())
+        self.assertEqual(report["sweep"]["passing_values"], ["1m", "2m"])
+        self.assertTrue(all("alert_coverage" not in row["comparison"] for row in report["candidates"]))
+        result = cli(self.source, "compare-candidates", *args, "--alert-coverage", "positive",
+                     "--json-report", self.machine, "--junit-report", self.junit)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(self.machine.read_bytes())["sweep"]["passing_values"], [])
+        self.assertEqual(result.stdout.count("No positive checkpoint"), 2)
+        failures = ElementTree.parse(self.junit).findall(".//testcase[failure]")
+        self.assertEqual(len(failures), 2)
+        for case, value in zip(failures, ("1m", "2m")):
+            self.assertIn(f"for={value}", case.get("classname"))
+            self.assertEqual(case.find("failure").get("type"), "no_positive")
+
     def test_label_filter_uses_the_swept_alert_for_observations_and_blockers(self):
         result = self.compare(["--vary-alert", ALERT, "--keep-firing-for", "0s", "--keep-firing-for", "1m",
                                "--timeline-match-label", "queue=payments"])

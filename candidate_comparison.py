@@ -128,6 +128,7 @@ def evaluate_candidates(args, timing_index, passing_writer=None):
                 comparison = core.evaluated_comparison_report(
                     fixtures, baseline_failures, failures, revisions=None, gate=args.gate, fixture_commit=None,
                     timelines=timelines, timeline_policy=policy, fixture_inputs=inventory,
+                    alert_coverage=core.check_alert_coverage(fixtures, rules, args.alert_coverage),
                 )
             except (OSError, ValueError, TypeError) as exc:
                 raise ValueError(f"candidate {name!r}: {exc}") from exc

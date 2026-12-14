@@ -1,6 +1,8 @@
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -48,19 +50,24 @@ class ReplayActionAnnotationTests(unittest.TestCase):
             ], check=True, capture_output=True, timeout=30)
 
         shutil.copyfile(DEMO / "after.rules.yml", repo / "rules.yml")
+        shutil.copyfile(DEMO / "kubernetes" / "after.yml", repo / "manifest.yml")
         git("init", "-q")
-        git("add", "--", "archives", "rules.yml")
+        git("add", "--", "archives", "rules.yml", "manifest.yml")
         git("commit", "-qm", "Capture original evidence and fast rule")
         git("rm", "--", BUNDLE, PINNED_FIXTURE)
         shutil.copyfile(DEMO / "before.rules.yml", repo / "rules.yml")
-        git("add", "--", "rules.yml")
+        rules = (repo / "rules.yml").read_bytes()
+        (repo / "renamed.yml").write_bytes(rules.replace(b"PaymentErrorsHigh", b"PaymentPage"))
+        git("add", "--", "rules.yml", "renamed.yml")
         git("commit", "-qm", "Delay the alert and remove historical captures")
 
-    def action(self, status, *, reports=True, **inputs):
+    def action(self, status, *, reports=True, compact_checks=(), **inputs):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         runner = Path(directory.name)
         output, summary = runner / "outputs", runner / "summary"
+        if compact_checks:
+            summary.write_bytes(b" " * (1024 * 1024 - 1024))
         env = {key: value for key, value in os.environ.items() if not key.startswith("INCIDENT_")}
         env.update(
             RUNNER_TEMP=str(runner), GITHUB_WORKSPACE=str(self.workspace), GITHUB_OUTPUT=str(output),
@@ -89,7 +96,13 @@ class ReplayActionAnnotationTests(unittest.TestCase):
             properties = dict(part.split("=", 1) for part in header.split(",") if part)
             annotations.append(({key: unquote(value) for key, value in properties.items()}, unquote(message)))
         values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-        self.assertEqual(summary.read_bytes(), Path(values["report-path"]).read_bytes())
+        if compact_checks:
+            self.assertLessEqual(summary.stat().st_size, 1024 * 1024)
+            preview = summary.read_text().lstrip()
+            for expected in compact_checks:
+                self.assertIn(expected, preview)
+        else:
+            self.assertEqual(summary.read_bytes(), Path(values["report-path"]).read_bytes())
         self.assertTrue(ElementTree.parse(values["junit-report-path"]).findall(".//testcase"))
         return annotations, values, json.loads(Path(values["json-report-path"]).read_bytes())
 
@@ -103,6 +116,8 @@ class ReplayActionAnnotationTests(unittest.TestCase):
         self.assertIn("420s", message)
         self.assertEqual(outputs["newly-failed"], "1")
         self.assertEqual(report["gate"], {"mode": "regressions", "passed": False})
+        self.assertNotIn("alert-coverage-passed", outputs)
+        self.assertNotIn("--alert-coverage", Path(outputs["replay-script-path"]).read_text())
 
     def test_strict_marks_existing_mismatch_in_pinned_fixture_removed_from_checkout(self):
         annotations, outputs, report = self.action(
@@ -167,9 +182,79 @@ class ReplayActionAnnotationTests(unittest.TestCase):
         for detail in ("29s", "30s", "missing_payment_metric"):
             self.assertIn(detail, coverage)
 
+    def coverage_action(self, status, mode, **inputs):
+        if not importlib.util.find_spec("yaml"):
+            self.skipTest("PyYAML is required for offline alert coverage")
+        # Exercise the Action's installation path offline, using the test interpreter for replay.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        python = Path(directory.name) / "python3"
+        python.write_text(
+            '#!/bin/sh\nset -eu\n'
+            'if [ "$1 $2" = "-m venv" ]; then\n'
+            '  mkdir -p "$3/bin" && ln -s "$0" "$3/bin/python"\n'
+            'elif [ "$1 $2" = "-m pip" ]; then\n'
+            '  echo "$*" >> "$INSTALL_LOG"\n'
+            'else\n'
+            f'  exec {shlex.quote(sys.executable)} "$@"\n'
+            'fi\n'
+        )
+        python.chmod(0o700)
+        log = python.with_name("install.log")
+        result = self.action(status, INCIDENT_ALERT_COVERAGE=mode, PIP_NO_INDEX="1", INSTALL_LOG=str(log),
+                             PATH=directory.name + os.pathsep + os.environ["PATH"], **inputs)
+        self.assertEqual(log.read_text().splitlines(), ["-m pip install --disable-pip-version-check PyYAML==6.0.3"])
+        return result
+
+    def test_quiet_fixture_requires_positive_expectation_and_replays_the_same_gate(self):
+        fixture = self.workspace / WORKING_DIR / "quiet.test.yml"
+        data = json.loads(fixture.with_name(LOCAL_FIXTURE).read_bytes())
+        data["tests"][0]["alert_rule_test"].pop()
+        fixture.write_text(json.dumps(data))
+        self.addCleanup(fixture.unlink)
+        annotations, outputs, report = self.coverage_action(1, "positive", INCIDENT_FIXTURE=fixture.name)
+        self.assertTrue(report["gate"]["passed"])
+        self.assertEqual(outputs["alert-coverage-passed"], "false")
+        (props, message), = annotations
+        self.assertEqual(props["file"], (WORKING_DIR / fixture.name).as_posix())
+        self.assertIn("No positive checkpoint for PaymentErrorsHigh", message)
+        for key in ("report-path", "replay-script-path"):
+            text = Path(outputs[key]).read_text()
+            self.assertIn("--alert-coverage=positive", text)
+            self.assertIn("PyYAML 6.0.3", text)
+
+    def test_bundle_coverage_links_missing_name_and_leaves_untested_candidate_unattached(self):
+        annotations, outputs, report = self.coverage_action(
+            1, "all", INCIDENT_BUNDLE=BUNDLE, INCIDENT_GATE="regressions", INCIDENT_RULE_FILES="renamed.yml",
+            INCIDENT_BUNDLE_MAX_GAP="30s", INCIDENT_TIMELINE_ALERTNAME="PaymentErrorsHigh",
+            INCIDENT_TIMELINE_END="10m", INCIDENT_TIMELINE_QUIET_THROUGH="90s",
+            compact_checks=("Alert coverage (all) **Failed**", "Missing alert rule", "replay-script-path"),
+        )
+        self.assertTrue(report["gate"]["passed"])
+        self.assertEqual((outputs["newly-failed"], outputs["timeline-passed"], outputs["bundle-coverage-passed"],
+                          outputs["alert-coverage-passed"]), ("0", "true", "true", "false"))
+        self.assertEqual(len(annotations), 2)
+        files = {message.splitlines()[-1]: props.get("file") for props, message in annotations}
+        self.assertEqual(files, {"Missing alert rule for PaymentErrorsHigh.": (CHECKOUT / BUNDLE).as_posix(),
+                                 "No checkpoints for PaymentPage.": None})
+        self.assertIn("--alert-coverage=all", Path(outputs["replay-script-path"]).read_text())
+        self.assertIn("Reproduce locally", Path(outputs["report-path"]).read_text())
+
+    def test_pinned_kubernetes_rule_coverage_passes_with_one_install(self):
+        annotations, outputs, report = self.coverage_action(
+            0, "referenced", INCIDENT_FIXTURE=PINNED_FIXTURE, INCIDENT_FIXTURE_REF="HEAD^",
+            INCIDENT_RULE_FILES="manifest.yml", INCIDENT_RULE_FORMAT="kubernetes",
+        )
+        self.assertTrue(report["alert_coverage"]["passed"])
+        self.assertEqual(outputs["alert-coverage-passed"], "true")
+        self.assertEqual(annotations, [])
+        self.assertNotIn("Reproduce locally", Path(outputs["report-path"]).read_text())
+        self.assertIn("--alert-coverage=referenced", Path(outputs["replay-script-path"]).read_text())
+
     def test_invalid_input_produces_no_annotations_or_reports(self):
         for inputs, expected in (
             ({"INCIDENT_ANNOTATIONS": "sometimes"}, "annotations"),
+            ({"INCIDENT_ALERT_COVERAGE": "unknown"}, "alert-coverage"),
             ({"INCIDENT_FIXTURE_REF": "unavailable-fixture-ref"}, "unavailable-fixture-ref"),
         ):
             with self.subTest(inputs=inputs):

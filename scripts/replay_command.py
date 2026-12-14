@@ -68,6 +68,8 @@ def write_replay_script(
     ]
     if "--rule-format=kubernetes" in options:
         guidance.append("Install PyYAML 6.0.3 in the CLI's Python environment for Kubernetes rules.")
+    elif any(option.startswith("--alert-coverage=") for option in options):
+        guidance.append("Install PyYAML 6.0.3 in the CLI's Python environment for alert coverage.")
 
     redirect = ""
     working = mode == "compare" and not any(option.startswith("--fixture-ref=") for option in options)

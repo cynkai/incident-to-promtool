@@ -3,6 +3,7 @@ run-name: >-
   ${{ inputs.scenario == 'kubernetes' && 'Check a redeployed Kubernetes payment alert'
   || inputs.scenario == 'routing' && 'Replay payment on-call routes'
   || inputs.scenario == 'quiet' && 'Catch a false alarm and compare four queue alert holds'
+  || inputs.scenario == 'missing-rule' && 'Catch a renamed alert and verify the restored rule'
   || inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)'
   || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline')
   || (inputs.scenario == 'recovery' || inputs.scenario == 'flapping') && format('Payment queue {0} replay', inputs.scenario)
@@ -19,6 +20,7 @@ on:
         options:
           - firing
           - quiet
+          - missing-rule
           - recovery
           - flapping
           - sweep
@@ -159,7 +161,7 @@ jobs:
 
   queue:
     name: Replay payment queue ${{ inputs.scenario }}
-    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep' || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' }}
+    if: ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep' || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' || inputs.scenario == 'missing-rule' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -177,11 +179,44 @@ jobs:
           python3 incident_to_promtool.py demo "--$SCENARIO" --promtool "$RUNNER_TEMP/promtool" \
             --output-dir "$RUNNER_TEMP/queue-replay" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Install the YAML parser for varying alert rules
-        if: ${{ inputs.scenario == 'sweep' || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' }}
+      - name: Install the YAML parser for alert rules
+        if: ${{ inputs.scenario == 'sweep' || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' || inputs.scenario == 'missing-rule' }}
         run: |
           python3 -m venv "$RUNNER_TEMP/queue-sweep-venv"
           "$RUNNER_TEMP/queue-sweep-venv/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
+
+      - name: Detect the renamed alert and verify the fix on two incidents
+        if: ${{ inputs.scenario == 'missing-rule' }}
+        shell: bash
+        run: |
+          cli=("$RUNNER_TEMP/queue-sweep-venv/bin/python" "$GITHUB_WORKSPACE/incident_to_promtool.py")
+          results="$RUNNER_TEMP/queue-replay"
+          echo '# 1. Renaming the rule leaves both quiet checkpoints green. Expect two coverage failures.' >> "$GITHUB_STEP_SUMMARY"
+          "${cli[@]}" demo --missing-rule --output-dir "$results" \
+            --promtool "$RUNNER_TEMP/promtool" >> "$GITHUB_STEP_SUMMARY"
+          cd "$results"
+          cp "$GITHUB_WORKSPACE/demo/quiet/demo.json" sustained.json
+          cp "$GITHUB_WORKSPACE/demo/quiet/incident.matrix.json" sustained.matrix.json
+          "${cli[@]}" sustained.json --matrix sustained.matrix.json --output sustained.test.yml \
+            --summary-format json > sustained.capture.json
+          "${cli[@]}" compare queue.test.yml sustained.test.yml \
+            --capture-summary capture.json --capture-summary sustained.capture.json \
+            --before after.rules.yml --after before.rules.yml --alert-coverage positive \
+            --timeline-fixture sustained.test.yml --timeline-alertname QueueBacklog \
+            --timeline-end 8m --timeline-quiet-through 4m --timeline-fire-by 7m \
+            --promtool "$RUNNER_TEMP/promtool" --json-report restored.json --junit-report restored.xml > restored.md
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          result = json.loads(Path("restored.json").read_bytes())
+          assert result["summary"]["before"] == {"matched": 4, "total": 5}
+          assert result["summary"]["after"] == {"matched": 5, "total": 5}
+          check, = result["alert_coverage"]["checks"]
+          assert check["alertname"] == "QueueBacklog" and check["positive_checkpoints"] == 1
+          PY
+          printf '\n# 2. Restore the name and check that a sustained backlog fires by minute 7.\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat restored.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Find the holds that ignore the spike and meet the firing deadline
         if: ${{ inputs.scenario == 'quiet' }}

@@ -258,6 +258,16 @@ case "$gate" in
         ;;
 esac
 
+alert_coverage=${INCIDENT_ALERT_COVERAGE:-}
+case "$alert_coverage" in
+    '') ;;
+    referenced|all|positive) comparison_arguments+=(--alert-coverage="$alert_coverage") ;;
+    *)
+        printf 'alert-coverage must be referenced, all or positive.\n' >&2
+        exit 2
+        ;;
+esac
+
 annotations=$(boolean_input annotations "${INCIDENT_ANNOTATIONS-true}")
 
 runner_temp=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
@@ -266,17 +276,17 @@ trap 'rm -rf -- "$work_dir"' EXIT
 
 python=python3
 case "$INCIDENT_RULE_FORMAT" in
-    kubernetes)
-        python3 -m venv "$work_dir/venv"
-        python="$work_dir/venv/bin/python"
-        "$python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
-        ;;
-    prometheus) ;;
+    prometheus|kubernetes) ;;
     *)
         printf 'rule-format must be prometheus or kubernetes.\n' >&2
         exit 2
         ;;
 esac
+if [[ "$INCIDENT_RULE_FORMAT" == kubernetes || -n "$alert_coverage" ]]; then
+    python3 -m venv "$work_dir/venv"
+    python="$work_dir/venv/bin/python"
+    "$python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
+fi
 
 promtool="$INCIDENT_PROMTOOL_PATH"
 if [[ -z "$promtool" ]]; then
@@ -313,7 +323,8 @@ printf '::%s::\n' "$command_token"
 if [[ "$status" -le 1 ]]; then
     if [[ -s "$report" && -s "$json_report" && -s "$junit_report" ]] &&
         "$python" -I "$INCIDENT_ACTION_PATH/scripts/replay_summary.py" \
-            "$report" "$json_report" "$junit_report" "$timeline_mode" "$bundle_coverage_enabled" "$annotations" "$inputs_archive" \
+            "$report" "$json_report" "$junit_report" "$timeline_mode" "$bundle_coverage_enabled" "$alert_coverage" \
+            "$annotations" "$inputs_archive" \
             "${replay_arguments[@]}"; then
         exit "$status"
     fi

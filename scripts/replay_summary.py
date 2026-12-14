@@ -10,14 +10,15 @@ import sys
 SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent)]
 from incident_to_promtool import (
-    as_duration, coverage_failures, markdown_code, markdown_text, timeline_alert_label, timeline_passed,
+    alert_coverage_result, as_duration, coverage_failures, markdown_code, markdown_text, timeline_alert_label,
+    timeline_passed,
 )
 from replay_annotations import emit_replay_annotations, quiet_failure, refire_failure, resolution_failure
 from replay_command import write_replay_script
 from step_summary import REPORT_OUTPUTS, append_step_summary, excerpt, fit_summary
 
 
-def action_values(report, timeline_mode, coverage_enabled):
+def action_values(report, timeline_mode, coverage_enabled, alert_mode):
     count = report["summary"]["newly_failed"]
     if type(count) is not int or count < 0:
         raise ValueError("invalid newly failed checkpoint count")
@@ -30,7 +31,12 @@ def action_values(report, timeline_mode, coverage_enabled):
     coverage = report["bundle_coverage"]["passed"] if coverage_enabled else None
     if (timeline_mode != "disabled" and type(timing) is not bool) or (coverage_enabled and type(coverage) is not bool):
         raise ValueError("invalid gate verdict")
-    return count, timing, coverage
+    alert = None
+    if alert_mode:
+        alert = report["alert_coverage"]["passed"]
+        if type(alert) is not bool or report["alert_coverage"]["mode"] != alert_mode:
+            raise ValueError("invalid alert coverage verdict")
+    return count, timing, coverage, alert
 
 
 def identifier(value):
@@ -73,6 +79,10 @@ def failure_examples(report):
             detail = markdown_text(excerpt(" ".join(reasons), 750))
             yield f"\nCoverage failure in {identifier(check['path'])}. {detail}"
             break
+    for check in report.get("alert_coverage", {}).get("checks", ()):
+        if check["status"] != "covered":
+            yield f"\n{alert_coverage_result(check)} for {identifier(check['alertname'])}."
+            break
 
 
 def compact_summary(report, timing, coverage, budget, reproduction):
@@ -88,6 +98,8 @@ def compact_summary(report, timing, coverage, budget, reproduction):
         gates.append(("Timing policy" if "timeline_policy" in report else "Timing gate", timing))
     if coverage is not None:
         gates.append(("Bundle sample coverage", coverage))
+    if alert := report.get("alert_coverage"):
+        gates.append((f"Alert coverage ({alert['mode']})", alert["passed"]))
     header.extend(f"{label} **{'Passed' if passed else 'Failed'}**" for label, passed in gates)
     if commits := report.get("commits"):
         header.append(f"Compared commits `{commits['before']}` and `{commits['after']}`.")
@@ -102,17 +114,17 @@ def compact_summary(report, timing, coverage, budget, reproduction):
 
 
 def main():
-    markdown, machine, junit, timeline_mode, coverage_enabled, annotations, inputs_archive = sys.argv[1:8]
+    markdown, machine, junit, timeline_mode, coverage_enabled, alert_mode, annotations, inputs_archive = sys.argv[1:9]
     with open(machine, encoding="utf-8") as source:
         report = json.load(source)
-    count, timing, coverage = action_values(report, timeline_mode, coverage_enabled == "1")
+    count, timing, coverage, alert = action_values(report, timeline_mode, coverage_enabled == "1", alert_mode)
     markdown_path = Path(markdown)
     script_path = markdown_path.with_name("replay.sh")
     reproduction = write_replay_script(
-        script_path, sys.argv[8:], report, installed_promtool=not os.environ.get("INCIDENT_PROMTOOL_PATH"),
+        script_path, sys.argv[9:], report, installed_promtool=not os.environ.get("INCIDENT_PROMTOOL_PATH"),
         archive_working_inputs=bool(inputs_archive),
     )
-    failed = not report["gate"]["passed"] or timing is False or coverage is False
+    failed = not report["gate"]["passed"] or timing is False or coverage is False or alert is False
     if failed:
         with markdown_path.open("a", encoding="utf-8") as output:
             print("\n" + reproduction.rstrip("\n"), file=output)
@@ -131,6 +143,8 @@ def main():
             print(f"timeline-passed={str(timing).lower()}", file=outputs)
         if coverage is not None:
             print(f"bundle-coverage-passed={str(coverage).lower()}", file=outputs)
+        if alert is not None:
+            print(f"alert-coverage-passed={str(alert).lower()}", file=outputs)
 
 
 if __name__ == "__main__":

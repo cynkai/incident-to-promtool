@@ -7,7 +7,7 @@ import math
 from candidate_archive import open_candidate_archive, select_candidate
 from candidate_reports import TIMING_REQUIREMENTS
 from fixture_inputs import checked_sha256, inventory_from_report, reject_constant, unique_object
-from incident_to_promtool import validate_match_labels
+from incident_to_promtool import ALERT_COVERAGE_MODES, validate_match_labels
 
 
 def finite_float(value):
@@ -76,6 +76,46 @@ def validate_checkpoints(report, gate, fixtures):
         raise ValueError("fixture checkpoint counts do not match the comparison summary")
     if all_changes["newly_failed"] or (gate == "strict" and after_matched != total):
         raise ValueError(f"checkpoint counts are inconsistent with a passing {gate} gate")
+
+
+def validate_alert_coverage(coverage, fixtures):
+    passed(coverage, "alert coverage")
+    mode = coverage["mode"]
+    if mode not in ALERT_COVERAGE_MODES:
+        raise ValueError("unknown alert coverage mode")
+    # Only the recorded comparison is available offline. Reconcile the alert
+    # totals and fixture references with its checkpoint counts and changes.
+    totals = {fixture["path"]: fixture["after"]["total"] for fixture in fixtures}
+    if len(totals) != len(fixtures):
+        raise ValueError("duplicate fixture in alert coverage comparison")
+    names = {path: set() for path in totals}
+    seen = set()
+    total = 0
+    for check in rows(coverage["checks"], "alert coverage checks"):
+        name = text_label(check["alertname"], "alert coverage name")
+        if name in seen or check["status"] != "covered":
+            raise ValueError("duplicate or uncovered alert in passing alert coverage")
+        seen.add(name)
+        number(check["rule_count"], "alert rule count", 1)
+        count = number(check["checkpoints"], "alert checkpoints", 1)
+        positive = number(check["positive_checkpoints"], "positive checkpoints", 1 if mode == "positive" else 0)
+        paths = check["fixtures"]
+        if (not isinstance(paths, list) or not paths or any(not isinstance(p, str) or p not in totals for p in paths)
+                or len(set(paths)) != len(paths)):
+            raise ValueError("invalid fixture references in alert coverage")
+        if positive > count or not len(paths) <= count <= sum(totals[path] for path in paths):
+            raise ValueError("inconsistent checkpoint counts in alert coverage")
+        for path in paths:
+            names[path].add(name)
+        total += count
+    if total != sum(totals.values()):
+        raise ValueError("alert coverage checkpoint counts disagree with the comparison")
+    for fixture in fixtures:
+        path = fixture["path"]
+        if not 1 <= len(names[path]) <= totals[path] or any(
+            row["alertname"] not in names[path] for row in fixture["changes"]
+        ):
+            raise ValueError("alert coverage disagrees with fixture checkpoints")
 
 
 def fixture_digests(report, fixtures):
@@ -222,6 +262,8 @@ def checked_comparison(document, gate):
     fixtures = rows(report["fixtures"], "comparison fixtures")
     digests = fixture_digests(report, fixtures)
     validate_checkpoints(report, gate, fixtures)
+    if "alert_coverage" in report:
+        validate_alert_coverage(report["alert_coverage"], fixtures)
     paths = {f["path"] for f in fixtures}
     if "timeline" in report:
         if "timeline_policy" in report:

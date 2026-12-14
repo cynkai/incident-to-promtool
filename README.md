@@ -7,6 +7,7 @@ Replay past incidents before merging changes to Prometheus alert rules or Alertm
 | What are you changing? | Read a sample report | Run the replay |
 | --- | --- | --- |
 | A Prometheus alert rule | [See which rule meets the seven-minute deadline](demo/payment-rule-review.md) | [Run the payment rule demo](#install-the-cli-from-github) |
+| An alert name | [See why two quiet checkpoints pass after a rename](demo/missing_rule/review.md) | [Check alert rule coverage](#catch-a-renamed-alert) |
 | An alert’s `for` duration | [See a false alarm despite 3/3 passing checkpoints](demo/quiet/review.md) | [Check the quiet period](#catch-a-false-alarm-between-checkpoints) |
 | An alert shared by several regions | [See how one region hides a late page in another](demo/region/review.md) | [Check alert timing by region](#check-alert-timing-by-region) |
 | An alert built on OpenTelemetry metrics | [See the firing alert point to the wrong cluster](demo/otel/review.md) | [Replay the CPU alert](#replay-an-opentelemetry-cpu-alert) |
@@ -22,7 +23,7 @@ With Python 3.10+ and `promtool` 3.9+ on your `PATH`, run these commands from an
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'
+python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.19.0.zip'
 incident-to-promtool demo --output-dir payment-demo
 ```
 
@@ -62,6 +63,42 @@ To check when an alert clears, run `incident-to-promtool demo --recovery`. Two q
 
 To test alert flapping, run `incident-to-promtool demo --flapping`. Of the three bundled rules, the **2m** `keep_firing_for` setting avoids a second firing and clears by **9m**. [Flapping example](#경보-재발화-횟수-제한)
 
+### Catch a renamed alert
+
+A teammate renames `QueueBacklog` to `CheckoutQueueBacklog`, but the tests still use the old name. At **2m**, a spike puts the alert into the pending state for one evaluation. Both quiet checkpoints at **0m** and **4m** pass, along with the quiet check for the whole interval. [Read the coverage report](demo/missing_rule/review.md)
+
+Install the `review` extra for PyYAML 6 in your virtual environment.
+
+```sh
+python3 -m pip install 'incident-to-promtool[review] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.19.0.zip'
+incident-to-promtool demo --missing-rule --output-dir missing-demo
+cd missing-demo
+incident-to-promtool compare queue.test.yml --before before.rules.yml --after after.rules.yml \
+  --capture-summary capture.json --timeline-alertname QueueBacklog --timeline-end 4m \
+  --timeline-quiet-through 4m --alert-coverage all
+```
+
+The demo exits **0** when it reproduces the gap. The comparison exits **1** because `QueueBacklog` has no candidate rule and `CheckoutQueueBacklog` has no checkpoints. Remove `--alert-coverage all` and the same comparison passes.
+
+| `--alert-coverage` | What must be true |
+| --- | --- |
+| `referenced` | Every alert name in the checkpoints has a candidate alert rule. |
+| `all` | The names match in both directions. Every candidate alert name also has a checkpoint. |
+| `positive` | In addition to `all`, every name has at least one checkpoint that expects a firing. |
+
+`compare`, `compare-candidates` and `compare-bundle` match exact names across all supplied incidents for each candidate. Recording rules are excluded. One checkpoint covers the name even when several rules or instances share it. Keep checking actual firings and labels with checkpoints and [timing checks](#check-alert-timing-by-region). Coverage is optional and can fail independently even with `--gate regressions`.
+
+To verify a fix, stay in `missing-demo`. Swap the two rule files to restore the original name and add a second trace that expects a page at **7m**. The restored rule matches **5/5** checkpoints across the two incidents. The renamed rule matches **4/5**.
+
+```sh
+incident-to-promtool demo --quiet --output-dir sustained > /dev/null
+incident-to-promtool compare queue.test.yml sustained/queue.test.yml \
+  --capture-summary capture.json --capture-summary sustained/capture.json \
+  --before after.rules.yml --after before.rules.yml --alert-coverage positive
+```
+
+In a fork, choose **Run workflow → missing-rule** in [Payment replay demo](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml) to run both comparisons. For your own PRs, set `alert-coverage: all` on the GitHub Action. It installs PyYAML automatically and exposes `alert-coverage-passed`.
+
 ### Catch a false alarm between checkpoints
 
 Removing `for: 2m` from `QueueBacklog` still passes **3/3 checkpoints**. Both rules are quiet at **0m** and **4m** and firing at **7m**. The candidate also fires at **2m** during a brief spike. [Read the replay report](demo/quiet/review.md)
@@ -85,7 +122,9 @@ The check covers every evaluation from **0s** through **4m** inclusive, even bef
 | Timing policy | `"quiet_through": "4m"` |
 | GitHub Action | `timeline-quiet-through: '4m'` |
 
-Every test group with a checkpoint for the alert participates, including groups that expect no firings. A missing rule also stays quiet. To verify that the rule still fires later, include a positive checkpoint and a firing deadline. Leave at least one evaluation after the quiet period and at or before the deadline. With one-minute evaluations, `--quiet-through 1m --fire-by 90s` leaves no such tick and exits **2**.
+Every test group with a checkpoint for the alert participates, including groups that expect no firings. A missing rule also stays quiet. To check that the rule exists, use [`compare` with `--alert-coverage referenced`](#catch-a-renamed-alert). The standalone `timeline` command checks timing only.
+
+To verify that the rule still fires later, include a positive checkpoint and a firing deadline. Leave at least one evaluation after the quiet period and at or before the deadline. With one-minute evaluations, `--quiet-through 1m --fire-by 90s` leaves no such tick and exits **2**.
 
 **Which hold time works?** On this trace, `for: 1m` and `for: 2m` ignore the spike and fire at **6m** and **7m** respectively. A three-minute hold misses the deadline by one minute. [Compare all four holds](demo/quiet/holds.md)
 
@@ -170,7 +209,7 @@ Replay a payment page and a warning before changing who handles them. The exampl
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.19.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -204,7 +243,7 @@ Open `combined.json` or `combined.junit.xml` to see both failures on the payment
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.19.0.zip'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
   --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
   --output-dir queue-review --save-passing --include-evidence
@@ -299,7 +338,7 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 ```yaml
 - name: Verify reviewed payment rule
-  uses: cynkai/incident-to-promtool/check-current@v0.18.0
+  uses: cynkai/incident-to-promtool/check-current@v0.19.0
   with:
     archive: review/holdout-passing.zip
     rules: rules/payment-queue.yml
@@ -688,7 +727,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.18.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.19.0
         id: routes
         with:
           before: alertmanager.yml
@@ -714,7 +753,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.18.0`. Use `@v0.18` to follow patch releases in the 0.18 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.19.0`. Use `@v0.19` to follow patch releases in the 0.19 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -817,7 +856,7 @@ Use the same archive in CI after rendering the manifests.
 
 ```yaml
 - name: Check rendered payment alert
-  uses: cynkai/incident-to-promtool/check-current@v0.18.0
+  uses: cynkai/incident-to-promtool/check-current@v0.19.0
   with:
     archive: review/passing-rules.zip
     rules: rendered/payment.yaml
@@ -850,7 +889,7 @@ A Kubernetes `v1/List` or `PrometheusRuleList` with `items: []` supplies zero ru
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
-git clone --branch v0.18.0 https://github.com/cynkai/incident-to-promtool.git
+git clone --branch v0.19.0 https://github.com/cynkai/incident-to-promtool.git
 cd incident-to-promtool
 bash scripts/demo.sh
 ```
@@ -865,13 +904,13 @@ Run `bash scripts/demo.sh --coverage` to replay two bundles. The proposed rule p
 
 Use `timeline` to compare an alert across Git revisions. The GitHub Action can enforce quiet periods, firing and recovery deadlines, first-firing delay limits, and a maximum number of re-firings from a committed policy. [GitHub Action timing policy](#발화-지연-정책)
 
-When a rule change fails replay, GitHub Checks shows the alert and the failed checkpoint, timing limit or sample coverage check. The report includes a replay command pinned to the same Git commits. If CI generated the fixture, set `archive-working-inputs: 'true'` and save `replay.sh` and `working-inputs.zip` together. From a clone with the recorded commits, run `sh /path/to/replay.sh` to reproduce the check with the original samples. [Pull request checks](#github-actions에서-pr-검사) · [Save CI-generated fixtures](#ci에서-생성한-입력까지-보관하기)
+When a rule change fails replay, GitHub Checks shows the failed checkpoint, timing limit, [alert rule coverage](#catch-a-renamed-alert) or sample coverage check. The report includes a replay command pinned to the same Git commits. If CI generated the fixture, set `archive-working-inputs: 'true'` and save `replay.sh` and `working-inputs.zip` together. From a clone with the recorded commits, run `sh /path/to/replay.sh` to reproduce the check with the original samples. [Pull request checks](#github-actions에서-pr-검사) · [Save CI-generated fixtures](#ci에서-생성한-입력까지-보관하기)
 
 Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a directory. Add `--changed-since REF` to check bundles added or changed since a baseline commit. For large batches, the GitHub Action shows failures first in the step summary and provides the full report through `report-path`. [Directory verification](#git-디렉터리에서-번들-찾기) · [PR workflow](#pr에서-새-번들-검증)
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'`.
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.19.0.zip'`.
 
 장애 구간의 시계열과 팀이 정한 알람 기대 동작으로 `promtool` 테스트 파일을 만듭니다. 같은 데이터에서 기존 룰과 수정 룰을 비교해 PR에 붙일 Markdown 리포트를 만들고, 테스트 파일을 커밋해 이후 변경에도 같은 검사를 실행할 수 있습니다.
 
@@ -979,11 +1018,46 @@ python3 incident_to_promtool.py compare demo/generated/after.test.yml \
 
 비교 입력은 이 CLI가 JSON 문법으로 생성한 `.test.yml` 파일입니다. 파일을 하나 지정하거나 여러 장애 파일을 이어서 지정할 수 있습니다. 같은 파일은 한 번씩 지정합니다. 리포트에는 전체 검사 건수와 장애별 검사 건수, 기대 동작과 달랐던 결과가 표시됩니다. 의존 룰 파일은 `--before`와 `--after`를 각각 반복해서 지정하세요. `--promtool /path/to/promtool`로 실행 파일을 지정할 수 있습니다.
 
-기본 `--gate strict`에서는 수정 룰이 모든 검사를 통과해야 합니다. `--gate regressions`를 지정하면 기존 룰에서 통과하고 수정 룰에서 실패한 검사가 있을 때 게이트가 실패합니다. 같은 검사는 테스트 파일, 테스트 그룹, 알람 이름, 테스트 시작부터의 평가 시점으로 식별합니다.
+기본 `--gate strict`에서는 수정 룰이 모든 체크포인트를 통과해야 합니다. `--gate regressions`에서는 기존 룰에서 통과하고 수정 룰에서 실패한 체크포인트가 있을 때 체크포인트 검사가 실패합니다. 같은 검사는 테스트 파일, 테스트 그룹, 알람 이름, 테스트 시작부터의 평가 시점으로 식별합니다.
 
 리포트에는 게이트 결과와 새로 실패한 검사(`Newly failed`), 다시 통과한 검사(`Fixed`), 여전히 실패하는 검사(`Still failing`)가 표시됩니다. `regressions`에서 게이트를 통과해도 기존 실패는 리포트에 남습니다. 종료 코드는 게이트 통과 `0`, 게이트 실패 `1`, 입력 또는 `promtool` 실행 오류 `2`입니다. 실행 오류는 두 모드 모두 로그에 표시됩니다.
 
 캡처 요약을 보관했다면 `--capture-summary PATH`로 비교에 사용할 테스트 파일이 생성 당시와 같은지 검증할 수 있습니다. 이 옵션을 쓸 때는 위치 인자로 지정한 테스트 파일마다 하나씩, 같은 순서로 요약을 지정합니다. v1 요약의 `fixture_sha256`을 테스트 파일 바이트의 SHA-256과 대조합니다. 요약이 유효하지 않거나 해시가 다르면 `promtool` 실행 전에 종료 코드 `2`를 반환합니다. [캡처 요약 JSON](#캡처-요약-json)
+
+### 경보 이름 변경과 테스트 누락 검사
+
+`QueueBacklog`를 `CheckoutQueueBacklog`로 바꿔도 0분과 4분의 무발화 체크포인트는 모두 통과합니다. 2분에 큐가 잠깐 밀리지만 `for: 2m` 조건을 채우지 못해 4분까지 발화하지 않습니다. 이때 `--alert-coverage all`을 쓰면 기존 이름의 룰이 사라졌고 새 이름을 검사하는 테스트도 없다는 사실을 함께 확인할 수 있습니다. [검사 보고서](demo/missing_rule/review.md)
+
+[`review` 옵션으로 CLI와 PyYAML 설치](#catch-a-renamed-alert) 후 다음 명령을 실행합니다.
+
+```sh
+incident-to-promtool demo --missing-rule --output-dir missing-demo
+cd missing-demo
+incident-to-promtool compare queue.test.yml --before before.rules.yml --after after.rules.yml \
+  --capture-summary capture.json --timeline-alertname QueueBacklog --timeline-end 4m \
+  --timeline-quiet-through 4m --alert-coverage all
+```
+
+데모는 누락을 재현하면 `0`, 위 비교는 누락을 검출해 `1`로 종료합니다. `compare`, `compare-candidates`, `compare-bundle`에서 후보별로 모든 입력의 체크포인트를 모아 경보 이름을 정확히 대조합니다. 기록 룰은 제외합니다.
+
+| `--alert-coverage` | 통과 조건 |
+| --- | --- |
+| `referenced` | 체크포인트에 등장하는 모든 경보 이름이 후보 룰에 있습니다. |
+| `all` | `referenced` 조건을 만족하고 후보의 모든 경보 이름에 체크포인트가 있습니다. |
+| `positive` | `all` 조건을 만족하고 각 이름에 발화를 기대하는 체크포인트가 하나 이상 있습니다. |
+
+이 검사는 `--gate regressions`에서도 독립적으로 실패할 수 있습니다. 같은 이름을 쓰는 룰이나 인스턴스가 여러 개여도 이름별로 한 번 판정합니다. 인스턴스별 동작은 [라벨을 지정한 발화 검사](#리전별-발화-시점-검사)로 확인합니다.
+
+`missing-demo`에서 두 룰 파일의 순서를 바꿔 원래 이름을 복원하고, **7분**에 경보가 울려야 하는 두 번째 장애를 함께 재생합니다. 이름을 바꾼 룰은 **4/5**, 복원한 룰은 **5/5**를 통과합니다.
+
+```sh
+incident-to-promtool demo --quiet --output-dir sustained > /dev/null
+incident-to-promtool compare queue.test.yml sustained/queue.test.yml \
+  --capture-summary capture.json --capture-summary sustained/capture.json \
+  --before after.rules.yml --after before.rules.yml --alert-coverage positive
+```
+
+포크한 저장소의 [Payment replay demo](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml)에서 **Run workflow → missing-rule**을 선택하면 두 비교를 모두 실행할 수 있습니다.
 
 ### 한 장애에서 여러 후보 룰 비교
 
@@ -1008,14 +1082,14 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 
 작업 트리에서 `--fixture-inputs-sha256 record --json-report candidates.json`으로 비교했다면 `pack-inputs candidates.json --output working-inputs.zip`으로 그 입력을 보관할 수 있습니다.
 
-기본값 `--gate strict`에서는 모든 후보가 체크포인트와 지정한 타이밍 조건을 충족하면 `0`입니다. 한 후보가 조건을 어겨도 나머지 후보를 평가하고 전체 결과와 종료 코드 `1`을 반환합니다. `--gate regressions`에서는 체크포인트 중 새로 실패한 항목을 판정에 사용합니다. 잘못된 입력이나 룰 실행 오류는 `2`로 종료합니다.
+기본값 `--gate strict`에서는 모든 후보가 체크포인트와 지정한 타이밍 및 경보 이름 검사를 통과하면 `0`입니다. 한 후보가 조건을 어겨도 나머지 후보를 평가하고 전체 결과와 종료 코드 `1`을 반환합니다. `--gate regressions`에서는 체크포인트 중 새로 실패한 항목을 판정에 사용합니다. 잘못된 입력이나 룰 실행 오류는 `2`로 종료합니다.
 
 #### 같은 룰에서 경보 유지 시간 비교
 
 한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.18.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.19.0.zip'
 incident-to-promtool demo --flapping --output-dir queue-sweep
 cd queue-sweep
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
@@ -1065,7 +1139,7 @@ incident-to-promtool compare-candidates queue.test.yml recovery.test.yml spike.t
 
 #### 통과한 룰을 YAML로 가져오기
 
-`compare-candidates`에 `--export-passing passing-rules.zip`을 추가하면 지정한 조건을 통과한 각 후보의 룰 파일을 저장합니다. 일부 후보가 실패해 비교의 종료 코드가 `1`이어도 통과한 후보는 ZIP에 남습니다. 전부 실패하면 후보 목록은 비어 있습니다. `--gate regressions`를 사용한 경우에는 기존 체크포인트 실패가 남아 있어도 새 실패가 없고 지정한 타이밍 조건을 충족한 후보가 포함됩니다.
+`compare-candidates`에 `--export-passing passing-rules.zip`을 추가하면 지정한 조건을 통과한 각 후보의 룰 파일을 저장합니다. 일부 후보가 실패해 비교의 종료 코드가 `1`이어도 통과한 후보는 ZIP에 남습니다. 전부 실패하면 후보 목록은 비어 있습니다. `--gate regressions`를 사용한 경우에는 기존 체크포인트 실패가 남아 있어도 새 실패가 없고 지정한 타이밍 및 경보 이름 검사를 통과한 후보가 포함됩니다.
 
 아래 명령은 `queue-review/`에서 실행합니다. 후보가 하나면 이름을 생략할 수 있습니다.
 
@@ -1206,7 +1280,9 @@ incident-to-promtool timeline queue.test.yml --before before.rules.yml --after a
 
 해당 경보의 체크포인트가 있는 모든 테스트 그룹을 검사합니다. 발화를 기대하는 체크포인트가 없어도 됩니다. 지정한 라벨에 맞는 수정 룰의 경보가 하나라도 발화하면 실패합니다. 대기 상태(`pending`)와 기준 룰의 발화는 판정에 영향을 주지 않습니다. JSON의 `quiet_gate.groups`에서 그룹별 최초 발화 시각과 발화한 평가 시점 수를 확인할 수 있습니다.
 
-룰이 없어도 이 검사는 통과할 수 있습니다. 이후 부하가 지속될 때 경보가 울리는지 확인하려면 발화를 기대하는 체크포인트와 `--fire-by`를 함께 지정합니다. `--quiet-through`는 `--end` 이하여야 하며 `--fire-by`와 함께 쓸 때는 그 기한보다 일러야 합니다. 정책에는 `"quiet_through": "4m"`, GitHub Action에는 `timeline-quiet-through: '4m'`을 사용합니다.
+`timeline`은 룰이 없어도 무발화 검사를 통과할 수 있습니다. 룰이 남아 있는지도 확인하려면 [`compare`의 `--alert-coverage referenced`](#경보-이름-변경과-테스트-누락-검사)를 사용합니다. 이후 부하가 지속될 때 경보가 울리는지 확인하려면 발화를 기대하는 체크포인트와 `--fire-by`를 함께 지정합니다.
+
+`--quiet-through`는 `--end` 이하여야 하며 `--fire-by`와 함께 쓸 때는 그 기한보다 일러야 합니다. 정책에는 `"quiet_through": "4m"`, GitHub Action에는 `timeline-quiet-through: '4m'`을 사용합니다.
 
 평가 주기가 1분이면 `--quiet-through 1m --fire-by 90s`는 두 조건을 만족하는 평가 시점이 없어 종료 코드 `2`를 반환합니다. 해제 기한을 함께 설정한다면 발화 후 해제를 관측할 평가 시점도 하나 더 필요합니다.
 
@@ -1307,7 +1383,8 @@ python3 incident_to_promtool.py compare demo/generated/after.test.yml \
   --json-report demo/generated/review.json > demo/generated/review.md
 ```
 
-- `schema_version`은 `1`입니다. `gate`에는 모드 `mode`와 통과 여부 `passed`가 들어갑니다.
+- `schema_version`은 `1`입니다. `gate`에는 체크포인트 검사 모드 `mode`와 통과 여부 `passed`가 들어갑니다.
+- `--alert-coverage`를 지정하면 `alert_coverage`에 모드 `mode`, 통과 여부 `passed`, 경보 이름별 결과 `checks`가 기록됩니다. 각 이름의 후보 룰 수, 체크포인트 수, 발화를 기대하는 체크포인트 수를 확인할 수 있습니다.
 - `commits`는 Git 비교의 `{before, after}` 커밋 ID이며 파일 경로로 비교할 때는 `null`입니다.
 - `summary`에는 `before`와 `after`의 `{matched, total}` 및 `newly_failed`, `fixed`, `still_failing` 건수가 들어갑니다.
 - `fixtures`는 `path`, `before`, `after`, `changes`를 담은 배열입니다. 각 `changes` 항목은 `group`(1부터 시작), `alertname`, `offset_ms`(테스트 시작 기준), `change`, `before_diagnostic`, `after_diagnostic`를 포함합니다. `change`는 `newly_failed`, `fixed`, `still_failing` 중 하나이며, 해당 버전에서 조건을 충족한 경우 진단값은 `null`입니다.
@@ -1326,6 +1403,8 @@ python3 incident_to_promtool.py compare demo/generated/after.test.yml \
 ```
 
 테스트 파일마다 스위트 하나, 검사 시점마다 테스트 케이스 하나를 기록합니다. `strict`에서는 수정 룰의 모든 불일치가 실패이고, `regressions`에서는 새로 발생한 불일치가 실패입니다. 다시 통과한 검사와 `regressions`에서 허용한 기존 실패의 진단은 `system-out`에 기록합니다.
+
+`--alert-coverage`를 지정하면 `Alert rule coverage` 스위트에 검사 대상 경보 이름별로 테스트 케이스 하나가 추가됩니다.
 
 ### Git 커밋으로 비교
 
@@ -1380,7 +1459,7 @@ jobs:
           persist-credentials: false
       - name: Compare alert rules
         id: compare
-        uses: cynkai/incident-to-promtool@v0.18.0
+        uses: cynkai/incident-to-promtool@v0.19.0
         with:
           fixtures: |
             tests/fixtures/payment.test.yml
@@ -1413,15 +1492,18 @@ with:
 | `fixture-ref` | `fixture` 또는 `fixtures`에서 사용합니다. 기본은 작업 트리이며, PR 기준 커밋의 테스트를 쓰려면 `with`에 `fixture-ref: 'HEAD^1'`을 지정합니다. |
 | `capture-summaries` | `fixture` 또는 `fixtures`에서 사용합니다. v1 캡처 요약 경로를 테스트 파일과 같은 순서로 한 줄에 하나씩 지정합니다. `fixture-ref`를 쓰면 같은 커밋의 저장소 루트 기준 경로를 사용합니다. |
 | `archive-working-inputs` | 기본값 `'false'`. `fixture-ref`를 생략한 작업 트리 비교에서 `'true'`로 설정하면 원본 입력 ZIP 경로를 `fixture-inputs-archive-path`로 제공합니다. |
-| `gate` | `strict`. 새로 실패한 검사만 단계 실패로 처리하려면 `with`에 `gate: regressions`를 지정합니다. |
+| `gate` | `strict`. 체크포인트 중 새로 실패한 항목만 판정에 반영하려면 `gate: regressions`를 지정합니다. |
+| `alert-coverage` | 기본값은 꺼짐입니다. [경보 이름 검사](#경보-이름-변경과-테스트-누락-검사)를 켜려면 `referenced`, `all`, `positive` 중 하나를 지정합니다. |
 | `annotations` | 기본값 `'true'`. GitHub Checks에 표시하는 오류 주석을 끄려면 `'false'`로 지정합니다. |
 | `promtool-path` | 생략하면 Linux x64에서 고정된 Promtool 3.11.0을 설치합니다. 기존 실행 파일은 작업 디렉터리 기준 경로나 `PATH`에 있는 명령으로 지정합니다. |
 
-`kubernetes` 모드는 PyYAML 6.0.3을 격리된 가상 환경에 설치합니다. 완료된 비교는 실행 요약을 남기며 `steps.compare.outputs.report-path`로 Markdown 경로, `steps.compare.outputs.json-report-path`로 JSON 경로, `steps.compare.outputs.junit-report-path`로 JUnit XML 경로, `steps.compare.outputs.newly-failed`로 새로 실패한 검사 건수(문자열)를 제공합니다. 게이트를 통과하지 못해도 이 출력들은 제공됩니다. 입력이나 실행 오류는 단계 로그에만 표시됩니다.
+`kubernetes` 모드나 `alert-coverage`를 사용하면 액션이 PyYAML 6.0.3을 격리된 가상 환경에 설치합니다. `alert-coverage`를 지정하면 `steps.compare.outputs.alert-coverage-passed`에 문자열 `true` 또는 `false`로 결과를 제공합니다.
+
+완료된 비교는 실행 요약을 남기며 `steps.compare.outputs.report-path`로 Markdown 경로, `steps.compare.outputs.json-report-path`로 JSON 경로, `steps.compare.outputs.junit-report-path`로 JUnit XML 경로, `steps.compare.outputs.newly-failed`로 새로 실패한 체크포인트 수(문자열)를 제공합니다. 게이트를 통과하지 못해도 이 출력들은 제공됩니다. 입력이나 실행 오류는 단계 로그에만 표시됩니다.
 
 비교 리포트가 단계 요약의 남은 공간을 넘으면 변경 전후의 체크포인트 일치 건수와 실행한 게이트의 판정을 요약합니다. 자세한 진단은 `report-path`의 전체 Markdown에서 확인할 수 있습니다.
 
-GitHub Checks의 오류 주석은 어떤 장애로 실패를 재현했는지 보여줍니다. 예를 들어 결제 경보가 다시 울리지 않으면 해당 테스트 파일이나 ZIP의 주석에 `PaymentErrorsHigh`, 테스트 그룹, 검사 시점과 promtool의 기대값·관측값이 표시됩니다. 발화 시간 검사는 허용 시간과 관측 결과를, 표본 검사는 공백 구간이나 누락된 메트릭을 표시합니다. 한 단계에 최대 10개를 표시하며, 여러 종류의 검사가 실패하면 각 종류의 실패를 먼저 하나씩 보여줍니다. `gate: regressions`에서는 새로 실패한 체크포인트만 주석 대상입니다.
+GitHub Checks의 오류 주석은 어떤 장애로 실패를 재현했는지 보여줍니다. 예를 들어 결제 경보가 다시 울리지 않으면 해당 테스트 파일이나 ZIP의 주석에 `PaymentErrorsHigh`, 테스트 그룹, 검사 시점과 promtool의 기대값·관측값이 표시됩니다. 발화 시간 검사는 허용 시간과 관측 결과를, 표본 검사는 공백 구간이나 누락된 메트릭을 표시합니다. 경보 이름 검사는 누락된 룰이나 체크포인트를 표시합니다. 한 단계에 최대 10개를 표시하며, 여러 종류의 검사가 실패하면 각 종류의 실패를 먼저 하나씩 보여줍니다. `gate: regressions`에서는 체크포인트 중 새로 실패한 항목에만 주석을 달며, 다른 검사의 실패는 계속 표시합니다.
 
 게이트가 실패한 경우에도 후속 단계에서 JSON을 읽으려면 해당 단계에 `if: ${{ always() && steps.compare.outputs.json-report-path != '' }}`를 지정합니다. JUnit XML에는 같은 조건에서 `junit-report-path`를 사용합니다.
 
@@ -1548,7 +1630,7 @@ python3 incident_to_promtool.py compare \
 ```yaml
 - name: Compare alert rules and timing policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.18.0
+  uses: cynkai/incident-to-promtool@v0.19.0
   with:
     fixtures: |
       tests/fixtures/payment-timeout.test.yml
@@ -1576,7 +1658,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - id: verify
-        uses: cynkai/incident-to-promtool/verify-bundle@v0.18.0
+        uses: cynkai/incident-to-promtool/verify-bundle@v0.19.0
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
@@ -1610,7 +1692,7 @@ jobs:
 ```yaml
 - name: Compare alert rules from bundles
   id: compare
-  uses: cynkai/incident-to-promtool@v0.18.0
+  uses: cynkai/incident-to-promtool@v0.19.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -2019,7 +2101,7 @@ GitHub Actions는 `before-ref`에서 ZIP과 정책을 읽습니다. 아래 예�
 ```yaml
 - name: Compare alert rules and bundle coverage policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.18.0
+  uses: cynkai/incident-to-promtool@v0.19.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip

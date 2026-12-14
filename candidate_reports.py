@@ -4,7 +4,7 @@ from collections import defaultdict
 from xml.etree import ElementTree
 
 from incident_to_promtool import (
-    TIMELINE_GATE_KEYS, XML_INVALID, as_duration, comparison_junit_suites, format_refire_count,
+    TIMELINE_GATE_KEYS, XML_INVALID, alert_coverage_result, as_duration, comparison_junit_suites, format_refire_count,
     format_timeline_shift, markdown_code, quiet_result, refire_result, resolution_result, serialize_junit,
     timeline_alert_label, timeline_passed,
 )
@@ -52,6 +52,27 @@ def print_blocking_checkpoints(candidates):
             markdown_code(candidate["name"]), markdown_code(path), change["group"], markdown_code(change["alertname"]),
             as_duration(change["offset_ms"]), "Newly failed" if kind == "newly_failed" else "Still failing",
         ])
+
+
+def print_blocking_alert_coverage(candidates):
+    blockers = []
+    for candidate in candidates:
+        coverage = candidate["comparison"]["alert_coverage"]
+        if coverage["passed"]:
+            continue
+        check = next(row for row in coverage["checks"] if row["status"] != "covered")
+        blockers.append([
+            markdown_code(candidate["name"]), markdown_code(check["alertname"]), check["rule_count"],
+            check["checkpoints"], check["positive_checkpoints"], alert_coverage_result(check),
+        ])
+    if not blockers:
+        return
+    print("\n### First alert coverage failure per candidate\n")
+    print("Use `--json-report FILE` for all alert names and their incident fixtures.\n")
+    print("| Candidate | Alert | Alert rules | Checkpoints | Positive checkpoints | Result |")
+    print("| --- | --- | ---: | ---: | ---: | --- |")
+    for row in blockers:
+        table_row(row)
 
 
 def first_timing_blocker(comparison):
@@ -241,6 +262,9 @@ def print_candidate_report(report):
     gate_label = "Current checkpoint gate" if archive else "Checkpoint gate"
     print(f"{gate_label} {markdown_code(mode)}. {overall} **{verdict(report['passed'])}**.\n")
     headers = [label, "Checkpoints matched", "Newly failed", "Fixed", "Checkpoint gate"]
+    coverage = candidates[0]["comparison"].get("alert_coverage")
+    if coverage:
+        headers.append(f"Alert coverage ({markdown_code(coverage['mode'])})")
     has_timing = any(timeline_checks(row["comparison"]) for row in candidates)
     if has_timing:
         headers.append("Timing gate")
@@ -255,11 +279,17 @@ def print_candidate_report(report):
             markdown_code(candidate["name"]), f"{after['matched']}/{after['total']}",
             summary["newly_failed"], summary["fixed"], verdict(comparison["gate"]["passed"]),
         ]
+        if coverage:
+            result = comparison["alert_coverage"]
+            covered = sum(row["status"] == "covered" for row in result["checks"])
+            cells.append(f"{verdict(result['passed'])} ({covered}/{len(result['checks'])})")
         if has_timing:
             checks = timeline_checks(comparison)
             cells.append(verdict(all(map(timeline_passed, checks))) if checks else "Not checked")
         table_row([*cells, verdict(candidate["passed"])])
     print_blocking_checkpoints(candidates)
+    if coverage:
+        print_blocking_alert_coverage(candidates)
     if has_timing:
         print_blocking_timing_checks(candidates)
         print_timing_observations(candidates)

@@ -67,6 +67,7 @@ def render_candidate_review(review):
         "| ---: | --- | --- | ---: | --- |",
     ]
     fixtures = []
+    alert_rows = []
     timing = []
     has_quiet = False
     for index, stage in enumerate(stages, 1):
@@ -79,6 +80,12 @@ def render_candidate_review(review):
         lines.append(f"| {index} | {code(stage['archive'])} | {result} | {matched(counts)} | {timing_summary(comparison)} |")
         for fixture in comparison["fixtures"]:
             fixtures.append(f"| {index} | {code(fixture['path'])} | {matched(fixture['after'])} |")
+        if coverage := comparison.get("alert_coverage"):
+            for check in coverage["checks"]:
+                alert_rows.append(
+                    f"| {index} | {code(coverage['mode'])} | {code(check['alertname'])} | {check['rule_count']} "
+                    f"| {check['checkpoints']} | {check['positive_checkpoints']} |"
+                )
         for check in timeline_checks(comparison):
             timing.append(timing_row(index, check))
             has_quiet |= "quiet_gate" in check
@@ -95,6 +102,10 @@ def render_candidate_review(review):
         lines.append("Fixture overlap across stages is unknown.")
     if missing := overlap["unverified_count"]:
         lines.append(f"{missing} fixture {'entry lacks' if missing == 1 else 'entries lack'} a recorded SHA-256.")
+    if alert_rows:
+        lines.extend(["", "### Alert coverage", "",
+                      "| Stage | Mode | Alert | Alert rules | Checkpoints | Positive checkpoints |",
+                      "| ---: | --- | --- | ---: | ---: | ---: |", *alert_rows])
     if timing:
         span = ("Quiet checks cover every evaluation from 0s through the stated quiet limit, inclusive."
                 if has_quiet else "Timing gates evaluate from 0s through the window's end.")

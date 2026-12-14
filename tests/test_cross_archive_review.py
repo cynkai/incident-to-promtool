@@ -107,6 +107,34 @@ class CrossArchiveReviewTests(unittest.TestCase):
             self.assertIn(text, markdown)
         self.assertCountEqual([p.name for p in self.root.iterdir()], [first, last])
 
+    def test_review_checks_recorded_alert_coverage_even_without_yaml_or_promtool(self):
+        self.write_archive("first.zip")
+        report = comparison([("incident.yml", None)], "strict")
+        check = {
+            "alertname": "Queue|<alert>", "rule_count": 1, "checkpoints": 1,
+            "positive_checkpoints": 1, "fixtures": ["incident.yml"], "status": "covered",
+        }
+        coverage = {"mode": "positive", "passed": True, "checks": [check]}
+        report["alert_coverage"] = coverage
+        args = ["last.zip", "--explain", "--also-passed", "first.zip"]
+        self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+        markdown = self.cli(*args).decode()
+        self.assertIn("### Alert coverage", markdown)
+        self.assertNotIn(check["alertname"], markdown)
+        self.assertIn(check["alertname"], unescape(markdown))
+        invalid = [
+            {"mode": "unknown"}, {"passed": False}, {"checks": []}, {"checks": [check, check]},
+            *({"checks": [{**check, **edit}]} for edit in (
+                {"rule_count": 0}, {"rule_count": True}, {"checkpoints": 2}, {"status": "no_positive"},
+                {"positive_checkpoints": 0}, {"positive_checkpoints": 2}, {"fixtures": ["other.yml"]},
+            )),
+        ]
+        for edit in invalid:
+            with self.subTest(edit=edit):
+                report["alert_coverage"] = {**coverage, **edit}
+                self.write_archive("last.zip", json_bytes=json.dumps(report).encode())
+                self.cli(*args, status=2)
+
     def test_review_distinguishes_scopes_and_rejects_duplicate_or_invalid_labels(self):
         fixtures = [("incident.yml", None)]
         report = comparison(fixtures, "strict")

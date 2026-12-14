@@ -1,6 +1,7 @@
 """Replay the bundled incidents and export their rules, fixtures and reports."""
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,17 @@ def verify_quiet_demo(workspace, status):
         raise ValueError("expected both rules to pass all three checkpoints and only the candidate to fire at 2m")
 
 
+def verify_missing_rule_demo(workspace, status):
+    report = json.loads((workspace / "review.json").read_bytes())
+    coverage = report["alert_coverage"]
+    findings = [(row["alertname"], row["status"]) for row in coverage["checks"]]
+    if (status != 1 or not report["gate"]["passed"]
+            or any(report["summary"][side] != {"matched": 2, "total": 2} for side in ("before", "after"))
+            or not report["timeline"]["quiet_gate"]["passed"] or coverage["passed"]
+            or findings != [("CheckoutQueueBacklog", "untested"), ("QueueBacklog", "missing_rule")]):
+        raise ValueError("expected quiet checks to pass and alert coverage to flag both sides of the rename")
+
+
 def demo_main(argv):
     parser = argparse.ArgumentParser(
         prog="incident-to-promtool demo",
@@ -103,6 +115,8 @@ def demo_main(argv):
                       help="check a queue alert in two regions and succeed when only the east region fires late")
     mode.add_argument("--quiet", action="store_true",
                       help="catch a brief false alarm between two quiet checkpoints despite meeting the firing deadline")
+    mode.add_argument("--missing-rule", action="store_true",
+                      help="catch a renamed alert that passes every quiet check (requires the review extra)")
     parser.add_argument("--for", dest="firing_durations", metavar="DURATION", action="append",
                         help="test this firing delay with --sweep and include a short queue spike; "
                              "repeat for more delays or combine with --keep-firing-for to test every pair")
@@ -143,6 +157,8 @@ def demo_main(argv):
         parser.error(f"--candidate-for: {exc}")
     if args.output_dir is not None and os.path.lexists(args.output_dir):
         parser.error(f"output path already exists: {args.output_dir}")
+    if args.missing_rule and importlib.util.find_spec("yaml") is None:
+        parser.error("--missing-rule requires PyYAML 6. Install 'incident-to-promtool[review]'.")
     try:
         with TemporaryDirectory(prefix="incident-payment-") as temporary:
             workspace = Path(temporary)
@@ -172,7 +188,14 @@ def demo_main(argv):
 
                 return run_queue_demo(workspace, promtool, args.output_dir, flapping=args.flapping)
             inputs = SAMPLES
-            if args.quiet:
+            if args.missing_rule:
+                fixture = "queue.test.yml"
+                checks = ["--timeline-alertname", "QueueBacklog", "--timeline-end", "4m",
+                          "--timeline-quiet-through", "4m", "--alert-coverage", "all"]
+                status = run_rule_replay(workspace, sample_files().joinpath("missing_rule"), promtool, fixture, checks)
+                verify_missing_rule_demo(workspace, status)
+                status = 0
+            elif args.quiet:
                 fixture = "queue.test.yml"
                 timing = [*deadline_options("QueueBacklog", "8m", "7m"), "--timeline-quiet-through", "4m"]
                 status = run_rule_replay(workspace, sample_files().joinpath("quiet"), promtool, fixture, timing)

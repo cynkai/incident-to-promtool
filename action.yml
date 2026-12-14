@@ -46,8 +46,11 @@ inputs:
   gate:
     description: Use strict to fail on any failing proposed checkpoint or regressions to fail only on newly failing checkpoints.
     default: strict
+  alert-coverage:
+    description: Use referenced to require rules for every tested alert name, all to also test every candidate alert name, or positive to require a firing expectation for each name.
+    required: false
   annotations:
-    description: Show up to ten GitHub error annotations for failed checkpoint, timing, and sample coverage checks.
+    description: Show up to ten GitHub error annotations for failed checkpoint, timing, sample coverage, and alert coverage checks.
     default: 'true'
   timeline-alertname:
     description: Alert name for the timing gate. Provide with timeline-end and at least one of timeline-max-delay, timeline-fire-by, timeline-quiet-through, timeline-resolve-by or timeline-max-refires.
@@ -118,6 +121,9 @@ outputs:
   bundle-coverage-passed:
     description: The string true or false for the aggregate verdict when bundle coverage checks run.
     value: ${{ steps.replay.outputs.bundle-coverage-passed }}
+  alert-coverage-passed:
+    description: The string true or false when alert-coverage checks run.
+    value: ${{ steps.replay.outputs.alert-coverage-passed }}
 runs:
   using: composite
   steps:
@@ -141,6 +147,7 @@ runs:
         INCIDENT_AFTER_RULE_FILES: ${{ inputs.after-rule-files }}
         INCIDENT_RULE_FORMAT: ${{ inputs.rule-format }}
         INCIDENT_GATE: ${{ inputs.gate }}
+        INCIDENT_ALERT_COVERAGE: ${{ inputs.alert-coverage }}
         INCIDENT_ANNOTATIONS: ${{ inputs.annotations }}
         INCIDENT_TIMELINE_ALERTNAME: ${{ inputs.timeline-alertname }}
         INCIDENT_TIMELINE_MATCH_LABELS: ${{ inputs.timeline-match-labels }}

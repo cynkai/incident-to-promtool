@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "incident-to-promtool"
-version = "0.18.0"
+version = "0.19.0"
 description = "Replay past incidents to test Prometheus alert rules and Alertmanager routes offline."
 readme = "README.md"
 license = "MIT"
@@ -28,13 +28,13 @@ Issues = "https://github.com/cynkai/incident-to-promtool/issues"
 
 [tool.setuptools]
 py-modules = ["incident_to_promtool", "timeline_labels", "alertmanager_routing", "routing_capture", "kubernetes_rules", "capture_planner", "fixture_inputs", "fixture_archive",
-              "candidate_comparison", "candidate_reports", "candidate_archive", "candidate_export",
+              "alert_coverage", "candidate_comparison", "candidate_reports", "candidate_archive", "candidate_export",
               "candidate_review", "candidate_review_report", "candidate_diff",
               "candidate_state", "candidate_state_report", "prometheus_rules", "rule_inventory", "rule_sweep"]
 packages = ["incident_to_promtool_demo", "incident_to_promtool_demo.samples",
             "incident_to_promtool_demo.samples.recovery", "incident_to_promtool_demo.samples.otel",
             "incident_to_promtool_demo.samples.group_order", "incident_to_promtool_demo.samples.region",
-            "incident_to_promtool_demo.samples.quiet"]
+            "incident_to_promtool_demo.samples.quiet", "incident_to_promtool_demo.samples.missing_rule"]
 include-package-data = false
 
 [tool.setuptools.package-dir]
@@ -51,6 +51,7 @@ include-package-data = false
 "incident_to_promtool_demo.samples.otel" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
 "incident_to_promtool_demo.samples.group_order" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
 "incident_to_promtool_demo.samples.quiet" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
+"incident_to_promtool_demo.samples.missing_rule" = ["demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml"]
 "incident_to_promtool_demo.samples.region" = [
     "demo.json", "incident.matrix.json", "before.rules.yml", "after.rules.yml", "timing.policy.json",
 ]

@@ -1,0 +1,8 @@
+groups:
+- name: checkout
+  rules:
+  - record: checkout:queue:sum
+    expr: sum by (service) (queue)
+  - alert: QueueBacklog
+    expr: checkout:queue:sum > 100
+    for: 2m

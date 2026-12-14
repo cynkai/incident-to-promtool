@@ -87,6 +87,9 @@ class ReplayAnnotationEvidenceTests(unittest.TestCase):
         coverage = build_coverage_report({"signal": series}, start, start + timedelta(seconds=30),
                                          CoveragePolicy(10_000, ("missing_metric",)))
         report["bundle_coverage"] = {"passed": False, "checks": [{"path": BUNDLE, "coverage": coverage}]}
+        report["alert_coverage"] = {"mode": "referenced", "passed": False, "checks": [
+            {"alertname": "Checkpoint00", "status": "missing_rule", "fixtures": [MEMBER]},
+        ]}
 
         entries, notices = self.annotations(report)
 
@@ -96,7 +99,7 @@ class ReplayAnnotationEvidenceTests(unittest.TestCase):
             self.assertEqual(path, "checkout/" + BUNDLE)
             messages.setdefault(title, []).append(message)
         checkpoints = messages["Alert checkpoint failed"]
-        self.assertEqual(len(checkpoints), 8)
+        self.assertEqual(len(checkpoints), 7)
         for index, message in enumerate(checkpoints):
             self.assertIn(f"Checkpoint{index:02d}", message)
         timing_message, = messages["Alert timing failed"]
@@ -105,6 +108,8 @@ class ReplayAnnotationEvidenceTests(unittest.TestCase):
         evidence, = messages["Bundle coverage failed"]
         for term in ("missing_metric", "30s", "10s", "2025-01-01T00:00:30+00:00"):
             self.assertIn(term, evidence)
+        alert, = messages["Alert coverage failed"]
+        self.assertIn("Missing alert rule for Checkpoint00", alert)
         notice, = notices
         self.assertFalse(notice.startswith("::"))
         self.assertIn("report", notice.lower())

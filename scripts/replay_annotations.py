@@ -6,7 +6,9 @@ from pathlib import Path
 from action_annotations import (
     ANNOTATION_LIMIT, checkout_prefix, committed_location, emit_error, log_excerpt, working_location,
 )
-from incident_to_promtool import as_duration, coverage_failures, coverage_passed, timeline_alert_label, timeline_passed
+from incident_to_promtool import (
+    alert_coverage_result, as_duration, coverage_failures, coverage_passed, timeline_alert_label, timeline_passed,
+)
 
 
 def checkpoint_findings(report):
@@ -131,12 +133,28 @@ def coverage_findings(report):
             yield "Bundle coverage failed", check["path"], detail
 
 
+def alert_coverage_findings(report):
+    coverage = report.get("alert_coverage")
+    if not coverage or coverage["passed"]:
+        return
+    bundles = (report["bundle"],) if "bundle" in report else report.get("bundles", ())
+    archives = {fixture["path"]: bundle["path"] for fixture, bundle in zip(report["fixtures"], bundles)}
+    for check in coverage["checks"]:
+        if check["status"] == "covered":
+            continue
+        # Untested candidate names have no fixture to attach to.
+        path = check["fixtures"][0] if check["fixtures"] else None
+        detail = f"{alert_coverage_result(check)} for {log_excerpt(check['alertname'], 300)}."
+        yield "Alert coverage failed", archives.get(path, path), detail
+
+
 def emit_replay_annotations(report, repo: Path, workspace: Path):
     pinned = report.get("fixture_commit") is not None or (
         report.get("commits") is not None and ("bundle" in report or "bundles" in report)
     )
     prefix = checkout_prefix(repo, workspace) if pinned else None
-    streams = (checkpoint_findings(report), timing_findings(report), coverage_findings(report))
+    streams = (checkpoint_findings(report), timing_findings(report), coverage_findings(report),
+               alert_coverage_findings(report))
     emitted = 0
     # Rotate across gates so a long list of checkpoint failures cannot hide a timing or coverage failure.
     for findings in zip_longest(*streams):
@@ -147,6 +165,9 @@ def emit_replay_annotations(report, repo: Path, workspace: Path):
                 print("Additional failures are listed in the comparison reports.", flush=True)
                 return
             title, path, detail = finding
-            location = committed_location(prefix, path) if pinned else working_location(repo, workspace, path)
-            emit_error(title, f"{log_excerpt(path, 800)}\n{detail}", location)
+            if path is None:
+                emit_error(title, detail)
+            else:
+                location = committed_location(prefix, path) if pinned else working_location(repo, workspace, path)
+                emit_error(title, f"{log_excerpt(path, 800)}\n{detail}", location)
             emitted += 1

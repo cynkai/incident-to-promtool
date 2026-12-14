@@ -107,6 +107,9 @@ def iter_grouped_rules(sources, *, dependency_error, review=False, require_group
         if not isinstance(groups, list):
             raise ValueError(f"{source}: expected a Prometheus rule document with a groups list")
         for group_index, group in enumerate(groups, start=1):
+            # promtool skips null entries in both lists. Keep the original positions.
+            if review and group is None:
+                continue
             group_location = f"{source}, group {group_index}"
             group_name = group.get("name") if isinstance(group, dict) else None
             group_labels = None
@@ -122,6 +125,8 @@ def iter_grouped_rules(sources, *, dependency_error, review=False, require_group
             if not isinstance(rules, list):
                 raise ValueError(f"{group_location}: expected a rule group with a rules list")
             for rule_index, rule in enumerate(rules, start=1):
+                if review and rule is None:
+                    continue
                 rule_location = f"{group_location}, rule {rule_index}"
                 kinds = [key for key in ("alert", "record") if isinstance(rule, dict) and key in rule]
                 if review:

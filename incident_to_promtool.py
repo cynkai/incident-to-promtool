@@ -29,6 +29,7 @@ from xml.etree import ElementTree
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 import zlib
 
+from alert_coverage import ALERT_COVERAGE_MODES, alert_coverage_result, check_alert_coverage
 from prometheus_rules import (
     can_use_metric_prefix, escape_prometheus_text, promql_label_name, promql_string_literal, utf8_text, valid_prometheus_name,
 )
@@ -1848,6 +1849,20 @@ def print_markdown_report(report):
             print(f"\n{fence}text\n{details}\n{fence}")
 
 
+def print_alert_coverage(coverage):
+    checks = coverage["checks"]
+    covered = sum(check["status"] == "covered" for check in checks)
+    verdict = "Passed" if coverage["passed"] else "Failed"
+    print("\n## Alert rule coverage\n")
+    print(f"Mode `{coverage['mode']}` **{verdict}** ({covered}/{len(checks)} alert names covered).\n")
+    print("| Alert | Candidate rules | Checkpoints | Positive checkpoints | Result | Incident fixtures |")
+    print("| --- | ---: | ---: | ---: | --- | --- |")
+    for check in checks:
+        paths = ", ".join(markdown_code(path) for path in check["fixtures"]) or "—"
+        print(f"| {markdown_code(check['alertname'])} | {check['rule_count']} | {check['checkpoints']} "
+              f"| {check['positive_checkpoints']} | {alert_coverage_result(check)} | {paths} |")
+
+
 def worst_coverage_series(coverage):
     return max(coverage["series"], key=longest_series_gap, default=None)
 
@@ -1924,7 +1939,8 @@ def comparison_junit_suites(fixtures, report):
     bundle_coverage = report.get("bundle_coverage", {})
     coverage_checks = bundle_coverage.get("checks", ())
     coverage_test_count = coverage_junit_test_count(coverage_checks)
-    test_count = report["summary"]["after"]["total"] + len(timelines) + coverage_test_count
+    alerts = report.get("alert_coverage", {}).get("checks", ())
+    test_count = report["summary"]["after"]["total"] + len(timelines) + coverage_test_count + len(alerts)
     root = ElementTree.Element("testsuites", {
         "name": "incident-to-promtool", "tests": str(test_count), **zero_counts,
     })
@@ -1960,6 +1976,8 @@ def comparison_junit_suites(fixtures, report):
                     ElementTree.SubElement(case, "system-out").text = XML_INVALID.sub("\ufffd", f"{message}\n\n{details}")
         suite.set("failures", str(suite_failures))
         failures += suite_failures
+    if alerts:
+        failures += add_alert_coverage_junit_suite(root, alerts, zero_counts)
     if timelines:
         timing_failures = sum(not timeline_passed(timeline) for timeline in timelines)
         suite = ElementTree.SubElement(root, "testsuite", {
@@ -1972,6 +1990,24 @@ def comparison_junit_suites(fixtures, report):
         failures += add_coverage_junit_suite(root, coverage_checks, coverage_test_count, zero_counts)
     root.set("failures", str(failures))
     return root
+
+
+def add_alert_coverage_junit_suite(root, checks, zero_counts):
+    failures = sum(check["status"] != "covered" for check in checks)
+    title = "Alert rule coverage"
+    suite = ElementTree.SubElement(root, "testsuite", {
+        "name": title, "tests": str(len(checks)), "failures": str(failures), **zero_counts,
+    })
+    for check in checks:
+        case = ElementTree.SubElement(suite, "testcase", {
+            "classname": title, "name": XML_INVALID.sub("\ufffd", check["alertname"]),
+        })
+        if check["status"] != "covered":
+            failure = ElementTree.SubElement(case, "failure", {
+                "type": check["status"], "message": alert_coverage_result(check),
+            })
+            failure.text = json.dumps(check, indent=2)
+    return failures
 
 
 def serialize_junit(root):
@@ -2146,7 +2182,7 @@ def comparison_replay_inputs(fixtures, baseline_rule_sets, timelines):
 def evaluated_comparison_report(
     fixtures, before_failures, after_failures, revisions, gate, fixture_commit,
     *, bundles=(), rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
-    bundle_coverage=None, fixture_inputs=None,
+    bundle_coverage=None, fixture_inputs=None, alert_coverage=None,
 ):
     fixture_count = len(fixtures)
     timing_reports = []
@@ -2175,6 +2211,8 @@ def evaluated_comparison_report(
         report["bundles"] = list(bundles)
     if bundle_coverage is not None:
         report["bundle_coverage"] = bundle_coverage
+    if alert_coverage is not None:
+        report["alert_coverage"] = alert_coverage
     if show_rule_paths and rule_paths is not None:
         report["rule_files"] = rule_paths
     if timeline_policy is not None:
@@ -2189,6 +2227,8 @@ def failed_comparison_checks(report):
     failures = []
     if not report["gate"]["passed"]:
         failures.append("checkpoints")
+    if "alert_coverage" in report and not report["alert_coverage"]["passed"]:
+        failures.append("alert rule coverage")
     if (("timeline" in report and not timeline_passed(report["timeline"]))
             or ("timeline_policy" in report and not report["timeline_policy"]["passed"])):
         failures.append("alert timing")
@@ -2203,6 +2243,8 @@ def comparison_passed(report):
 
 def print_comparison_markdown(report):
     print_markdown_report(report)
+    if "alert_coverage" in report:
+        print_alert_coverage(report["alert_coverage"])
     if "bundle_coverage" in report:
         print_bundle_coverage_report(report["bundle_coverage"])
     if "timeline_policy" in report:
@@ -2215,9 +2257,10 @@ def print_comparison_markdown(report):
 def compare(
     fixtures, baseline_rule_sets, after, executable, revisions, gate, json_report, fixture_commit,
     *, bundles=(), junit_report=None, rule_paths=None, show_rule_paths=True, timelines=(), timeline_policy=None,
-    bundle_coverage=None, fixture_inputs=None,
+    bundle_coverage=None, fixture_inputs=None, alert_coverage_mode=None,
 ):
     validate_report_paths(json_report, junit_report)
+    alert_coverage = check_alert_coverage(fixtures, after, alert_coverage_mode)
     promtool = require_promtool(executable)
     replay_fixtures, replay_baselines = comparison_replay_inputs(fixtures, baseline_rule_sets, timelines)
     with TemporaryDirectory() as temporary:
@@ -2227,7 +2270,7 @@ def compare(
     report = evaluated_comparison_report(
         fixtures, before_failures, after_failures, revisions, gate, fixture_commit, bundles=bundles,
         rule_paths=rule_paths, show_rule_paths=show_rule_paths, timelines=timelines, timeline_policy=timeline_policy,
-        bundle_coverage=bundle_coverage, fixture_inputs=fixture_inputs,
+        bundle_coverage=bundle_coverage, fixture_inputs=fixture_inputs, alert_coverage=alert_coverage,
     )
     if json_report is not None or junit_report is not None:
         junit_document = build_junit_report(fixtures, report) if junit_report is not None else None
@@ -2244,6 +2287,12 @@ def add_report_paths(parser):
 def add_comparison_report_options(parser):
     parser.add_argument("--promtool", default="promtool", help="promtool executable or path")
     add_report_paths(parser)
+    parser.add_argument(
+        "--alert-coverage", choices=ALERT_COVERAGE_MODES,
+        help="require a candidate rule for each checkpoint alert name (referenced), also require checkpoints "
+             "for every candidate alert (all), or require positive expectations for each name (positive). "
+             "Requires the review extra.",
+    )
     parser.add_argument(
         "--gate", choices=("strict", "regressions"), default="strict",
         help="fail on any proposed mismatch or only on newly failing checkpoints (default: strict)",
@@ -3294,7 +3343,7 @@ def compare_main(argv):
             gate=args.gate, json_report=args.json_report, fixture_commit=sources.fixture_commit,
             junit_report=args.junit_report, rule_paths=sources.rule_paths,
             show_rule_paths=args.before_rule_file is not None, timelines=timelines, timeline_policy=policy,
-            fixture_inputs=inventory,
+            fixture_inputs=inventory, alert_coverage_mode=args.alert_coverage,
         )
     except (OSError, ValueError, TypeError) as exc:
         parser.exit(2, f"error: {exc}\n")
@@ -3404,6 +3453,7 @@ def compare_bundle_main(argv):
             gate=args.gate, json_report=args.json_report, fixture_commit=None, bundles=bundles,
             junit_report=args.junit_report, rule_paths=rule_paths, show_rule_paths=not include_archived_rules,
             timelines=timelines, timeline_policy=policy, bundle_coverage=bundle_coverage,
+            alert_coverage_mode=args.alert_coverage,
         )
     except (OSError, ValueError, TypeError) as exc:
         parser.exit(2, f"error: {exc}\n")
