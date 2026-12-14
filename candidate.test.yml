@@ -1,0 +1,90 @@
+{
+  "rule_files": [
+    "after.rules.yml"
+  ],
+  "evaluation_interval": "60s",
+  "tests": [
+    {
+      "start_timestamp": "2025-01-01T00:00:00+00:00",
+      "interval": "60s",
+      "input_series": [
+        {
+          "series": "queue{pod=\"worker-1\",service=\"checkout\"}",
+          "values": "90 120 120 120 120 0"
+        },
+        {
+          "series": "queue{pod=\"worker-2\",service=\"checkout\"}",
+          "values": "0 0 160 0 0 0"
+        },
+        {
+          "series": "queue{pod=\"worker-3\",service=\"checkout\"}",
+          "values": "0 0 0 180 0 0"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "0s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "60s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "pod": "worker-1",
+                "service": "checkout"
+              },
+              "exp_annotations": {}
+            }
+          ]
+        },
+        {
+          "eval_time": "120s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "pod": "worker-1",
+                "service": "checkout"
+              },
+              "exp_annotations": {}
+            }
+          ]
+        },
+        {
+          "eval_time": "180s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "pod": "worker-1",
+                "service": "checkout"
+              },
+              "exp_annotations": {}
+            }
+          ]
+        },
+        {
+          "eval_time": "240s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "pod": "worker-1",
+                "service": "checkout"
+              },
+              "exp_annotations": {}
+            }
+          ]
+        },
+        {
+          "eval_time": "300s",
+          "alertname": "QueueBacklog",
+          "exp_alerts": []
+        }
+      ]
+    }
+  ]
+}

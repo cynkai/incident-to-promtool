@@ -1,0 +1,37 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites name="incident-to-promtool" tests="6" errors="0" skipped="0" failures="2">
+  <testsuite name="queue.test.yml" tests="6" errors="0" skipped="0" failures="2">
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 0s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 60s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 120s [group 1]">
+      <failure message="Newly failed checkpoint" type="newly_failed">Proposed
+alertname: QueueBacklog, time: 2m, 
+        exp:[
+            0:
+              Labels:{alertname="QueueBacklog", pod="worker-1", service="checkout"}
+              Annotations:{}
+            ], 
+        got:[
+            0:
+              Labels:{alertname="QueueBacklog", pod="worker-2", service="checkout"}
+              Annotations:{}
+            ]</failure>
+    </testcase>
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 180s [group 1]">
+      <failure message="Newly failed checkpoint" type="newly_failed">Proposed
+alertname: QueueBacklog, time: 3m, 
+        exp:[
+            0:
+              Labels:{alertname="QueueBacklog", pod="worker-1", service="checkout"}
+              Annotations:{}
+            ], 
+        got:[
+            0:
+              Labels:{alertname="QueueBacklog", pod="worker-3", service="checkout"}
+              Annotations:{}
+            ]</failure>
+    </testcase>
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 240s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 300s [group 1]" />
+  </testsuite>
+</testsuites>
