@@ -1,0 +1,12 @@
+{
+  "start": "2025-01-01T00:00:00Z",
+  "end": "2025-01-01T00:05:00Z",
+  "sample_interval": "1m",
+  "evaluation_interval": "1m",
+  "selectors": [
+    "queue"
+  ],
+  "rule_files": [
+    "before.rules.yml"
+  ]
+}

@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="336" viewBox="0 0 960 336" role="img" aria-labelledby="title description">
+  <title id="title">Four checks pass. Recording every evaluation catches two changes.</title>
+  <desc id="description">The baseline fires on worker-1 from minutes one through four. The candidate switches to
+    worker-2 at two minutes and worker-3 at three minutes. Four handpicked checks skip those minutes.
+    The recorded promtool test catches both changes. Both rules are quiet at the start and at five minutes.</desc>
+  <defs>
+    <g id="pass" stroke="#69e1c1" fill="none" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-8 0l5 5L8-6"/>
+    </g>
+    <g id="fail" stroke="#ff9e78" stroke-width="2.8" stroke-linecap="round">
+      <path d="M-6-6L6 6M6-6L-6 6"/>
+    </g>
+  </defs>
+  <rect width="960" height="336" rx="16" fill="#101c30"/>
+  <g font-family="Arial, Liberation Sans, sans-serif" fill="#f6f9ff">
+    <text x="28" y="42" font-weight="bold" font-size="25">Which changes did the four checks miss?</text>
+    <text x="932" y="41" text-anchor="end" font-family="monospace" font-size="17" fill="#a8c5e3">QueueBacklog</text>
+    <rect x="412" y="62" width="206" height="254" rx="10" fill="#302733"/>
+    <path d="M28 100H932M28 207H932M28 263H932" stroke="#394962"/>
+    <g text-anchor="middle" font-size="17" fill="#b5cbe3">
+      <text x="245" y="87">0m</text>
+      <text x="353" y="87">1m</text>
+      <text x="461" y="87" fill="#ffc1a6">2m</text>
+      <text x="569" y="87" fill="#ffc1a6">3m</text>
+      <text x="677" y="87">4m</text>
+      <text x="785" y="87">5m</text>
+      <text x="882" y="87">Matched</text>
+    </g>
+    <g font-size="17" font-weight="bold">
+      <text x="28" y="135">Baseline pod</text>
+      <text x="28" y="182">Candidate pod</text>
+      <text x="28" y="241">Handpicked tests</text>
+      <text x="28" y="297">Recorded tests</text>
+    </g>
+    <g text-anchor="middle" font-size="17">
+      <g fill="#b5cbe3">
+        <text x="245" y="135">Quiet</text><text x="785" y="135">Quiet</text>
+        <text x="245" y="182">Quiet</text><text x="785" y="182">Quiet</text>
+      </g>
+      <g font-family="monospace" font-size="16">
+        <text x="353" y="135">worker-1</text><text x="461" y="135">worker-1</text>
+        <text x="569" y="135">worker-1</text><text x="677" y="135">worker-1</text>
+        <text x="353" y="182">worker-1</text><text x="677" y="182">worker-1</text>
+        <g fill="#ffad8c" font-weight="bold">
+          <text x="461" y="182">worker-2</text><text x="569" y="182">worker-3</text>
+        </g>
+      </g>
+      <g fill="#d4bdc9" font-size="15">
+        <text x="461" y="240">Skipped</text><text x="569" y="240">Skipped</text>
+      </g>
+      <g font-size="21" font-weight="bold">
+        <text x="882" y="242" fill="#69e1c1">4 / 4</text>
+        <text x="882" y="298" fill="#ffad8c">4 / 6</text>
+      </g>
+    </g>
+    <g transform="translate(0 235)">
+      <use href="#pass" x="245"/><use href="#pass" x="353"/>
+      <use href="#pass" x="677"/><use href="#pass" x="785"/>
+    </g>
+    <g transform="translate(0 291)">
+      <use href="#pass" x="245"/><use href="#pass" x="353"/>
+      <use href="#fail" x="461"/><use href="#fail" x="569"/>
+      <use href="#pass" x="677"/><use href="#pass" x="785"/>
+    </g>
+  </g>
+</svg>
