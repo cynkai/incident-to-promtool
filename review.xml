@@ -1,0 +1,99 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites name="incident-to-promtool" tests="5" errors="0" skipped="0" failures="1">
+  <testsuite name="queue.test.yml" tests="4" errors="0" skipped="0" failures="0">
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 0s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 60s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 240s [group 1]" />
+    <testcase classname="queue.test.yml" name="QueueBacklog @ 300s [group 1]" />
+  </testsuite>
+  <testsuite name="Alert firing delay" tests="1" failures="1" errors="0" skipped="0">
+    <testcase classname="queue.test.yml" name="QueueBacklog (fire by 60s, resolve by 300s, max refires 0, max firing instances 1, max distinct instances 1)">
+      <failure message="Alert timing gate failed" type="timing">{
+  "deadline_gate": {
+    "mode": "fire-by",
+    "fire_by_ms": 60000,
+    "passed": true,
+    "checked_groups": 1,
+    "groups": [
+      {
+        "group": 1,
+        "status": "passed",
+        "after_first_firing_offset_ms": 60000
+      }
+    ]
+  },
+  "resolution_gate": {
+    "mode": "resolve-by",
+    "resolve_by_ms": 300000,
+    "passed": true,
+    "checked_groups": 1,
+    "groups": [
+      {
+        "group": 1,
+        "status": "passed",
+        "before_last_firing_offset_ms": 240000,
+        "before_resolved_offset_ms": 300000,
+        "after_last_firing_offset_ms": 240000,
+        "after_resolved_offset_ms": 300000
+      }
+    ]
+  },
+  "refire_gate": {
+    "mode": "max-refires",
+    "max_refires": 0,
+    "passed": true,
+    "checked_groups": 1,
+    "groups": [
+      {
+        "group": 1,
+        "status": "passed",
+        "before_refires": 0,
+        "after_refires": 0,
+        "first_excess_refire_offset_ms": null
+      }
+    ]
+  },
+  "instance_gate": {
+    "mode": "max-firing-instances",
+    "max_firing_instances": 1,
+    "passed": true,
+    "checked_groups": 1,
+    "groups": [
+      {
+        "group": 1,
+        "status": "passed",
+        "before_peak": 1,
+        "before_peak_offset_ms": 60000,
+        "after_peak": 1,
+        "after_peak_offset_ms": 60000,
+        "first_excess_offset_ms": null,
+        "first_excess_count": null,
+        "excess_ticks": 0
+      }
+    ]
+  },
+  "distinct_instance_gate": {
+    "mode": "max-distinct-instances",
+    "max_distinct_instances": 1,
+    "passed": false,
+    "checked_groups": 1,
+    "groups": [
+      {
+        "group": 1,
+        "status": "too_many_distinct_instances",
+        "before_distinct": 1,
+        "after_distinct": 3,
+        "before_varying_labels": [],
+        "after_varying_labels": [
+          "pod"
+        ],
+        "first_excess_offset_ms": 120000,
+        "first_excess_count": 2
+      }
+    ]
+  },
+  "passed": false
+}</failure>
+    </testcase>
+  </testsuite>
+</testsuites>

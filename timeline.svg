@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="288" viewBox="0 0 900 288" role="img" aria-labelledby="title description">
+  <title id="title">One firing pod at a time, three across the incident</title>
+  <desc id="description">From minute 1 to 4, ranking by the rolling average selects worker-1 each time. Ranking by the latest value selects worker-1, worker-2, worker-3, then worker-1 again. The distinct count stays at three through recovery.</desc>
+  <rect width="900" height="288" rx="14" fill="#101c30"/>
+  <g font-family="Arial, Liberation Sans, sans-serif" fill="#f7faff">
+    <text x="26" y="40" font-size="24" font-weight="bold">One pod fires at a time. Which one?</text>
+    <text x="874" y="39" font-family="monospace" font-size="16" fill="#a1bdda" text-anchor="end">QueueBacklog</text>
+    <path d="M26 92H874M26 204H874" stroke="#394962"/>
+    <g font-size="16" fill="#b5cbe3">
+      <text x="26" y="77">Time since start</text>
+      <g text-anchor="middle">
+        <text x="251" y="77">0m</text><text x="365" y="77">1m</text>
+        <text x="479" y="77">2m</text><text x="593" y="77">3m</text>
+        <text x="707" y="77">4m</text><text x="821" y="77">5m</text>
+      </g>
+    </g>
+    <g font-size="17" font-weight="bold">
+      <text x="26" y="129">2-minute average</text>
+      <text x="26" y="179">Latest value</text>
+      <text x="26" y="240">Distinct pods</text>
+    </g>
+    <g font-size="15" fill="#b5cbe3">
+      <text x="26" y="261">using latest value</text>
+      <g text-anchor="middle">
+        <text x="251" y="129">Quiet</text><text x="821" y="129">Quiet</text>
+        <text x="251" y="179">Quiet</text><text x="821" y="179">Quiet</text>
+      </g>
+    </g>
+    <g fill="#65c9f1">
+      <rect x="313" y="106" width="104" height="34" rx="5"/><rect x="427" y="106" width="104" height="34" rx="5"/>
+      <rect x="541" y="106" width="104" height="34" rx="5"/><rect x="655" y="106" width="104" height="34" rx="5"/>
+      <rect x="313" y="156" width="104" height="34" rx="5"/><rect x="655" y="156" width="104" height="34" rx="5"/>
+    </g>
+    <rect x="427" y="156" width="104" height="34" rx="5" fill="#ffaf61"/>
+    <rect x="541" y="156" width="104" height="34" rx="5" fill="#d0adff"/>
+    <g font-family="monospace" font-size="16" fill="#101c30" text-anchor="middle" font-weight="bold">
+      <text x="365" y="129">worker-1</text><text x="479" y="129">worker-1</text>
+      <text x="593" y="129">worker-1</text><text x="707" y="129">worker-1</text>
+      <text x="365" y="179">worker-1</text><text x="479" y="179">worker-2</text>
+      <text x="593" y="179">worker-3</text><text x="707" y="179">worker-1</text>
+    </g>
+    <g text-anchor="middle" font-size="23" font-weight="bold">
+      <text x="251" y="242">0</text><text x="365" y="242">1</text>
+      <text x="479" y="242" fill="#ffaf61">2</text><text x="593" y="242" fill="#d0adff">3</text>
+      <text x="707" y="242">3</text><text x="821" y="242">3</text>
+    </g>
+    <g text-anchor="middle" fill="#b5cbe3" font-size="14">
+      <text x="479" y="264" fill="#ffbf80">First over 1</text>
+      <text x="707" y="264">Seen before</text>
+      <text x="821" y="264">Resolved</text>
+    </g>
+  </g>
+</svg>
