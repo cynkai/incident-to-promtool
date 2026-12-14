@@ -593,11 +593,15 @@ jobs:
               mkdir matrix-only
               cd matrix-only
               cp "$RUNNER_TEMP/record-replay"/{incident.matrix.json,before.rules.yml} .
-              "$cli" record --matrix incident.matrix.json --rule-file before.rules.yml \
-                --alertname QueueBacklog --output queue.test.yml
+              record=(record --matrix incident.matrix.json --rule-file before.rules.yml --alertname QueueBacklog)
+              "$cli" "${record[@]}" --bundle "$RUNNER_TEMP/recording.zip"
+              python3 "$checkout/incident_to_promtool.py" "${record[@]}" --bundle source.zip
+              cmp source.zip "$RUNNER_TEMP/recording.zip"
+              "$cli" "${record[@]}" --output queue.test.yml
               cmp queue.test.yml "$RUNNER_TEMP/record-replay/queue.test.yml"
               "$RUNNER_TEMP/promtool" test rules queue.test.yml
             )
+            "$cli" verify-bundle "$RUNNER_TEMP/recording.zip" --replay
             "$cli" demo --recovery --output-dir "queue recovery" > "$smoke/recovery.md"
             grep -Fx '| held | 3/3 | 120s | 300s | Late |' "$smoke/recovery.md"
             test -s "queue recovery/review.xml"
@@ -1230,6 +1234,14 @@ jobs:
           assert json.loads(failure.text)["quiet_gate"] == check["quiet_gate"]
           PY
 
+      - name: Save the recording from the installed wheel
+        if: github.event_name == 'push' && matrix.version == '3.11.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-replay
+          path: ${{ runner.temp }}/recording.zip
+          if-no-files-found: error
+
       - name: Save the recorded native test and replay
         if: github.event_name == 'push' && matrix.version == '3.11.0'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1423,6 +1435,8 @@ jobs:
           rm -- "$repo/payment.capture.json" "$repo/quiet.test.yml" "$repo/quiet.capture.json" "$repo/timing.capture.json" \
             "$repo/$candidate" "$repo/$renamed_rule" "$repo/$recording_rule" \
             "$repo/$bundle" "$repo/$candidate_bundle" "$repo/$bundle_regression"
+      - name: Download and verify promtool for bundle replay and coverage checks
+        run: bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
       - name: Verify committed incident bundles with their coverage policy
         id: verify-baseline
         uses: ./verify-bundle
@@ -1431,6 +1445,17 @@ jobs:
           bundle-ref: HEAD^1
           bundle-dir: incidents
           bundle-coverage-policy: incidents/payment coverage policy.json
+      - name: Replay one passing and one failing archived rule from the same revision
+        id: verify-replay
+        uses: ./verify-bundle
+        continue-on-error: true
+        with:
+          repo-path: ${{ runner.temp }}/composite-repo
+          bundle-ref: HEAD^1
+          bundle-dir: incidents
+          replay: 'true'
+          promtool-path: ${{ runner.temp }}/promtool
+          annotations: 'false'
       - name: Verify missing, corrupt, and undersampled evidence at HEAD
         id: verify-candidate
         uses: ./verify-bundle
@@ -1462,13 +1487,15 @@ jobs:
       - name: Check verification reports on success and failure
         env:
           BASELINE: ${{ toJSON(steps.verify-baseline.outputs) }}
+          REPLAY: ${{ toJSON(steps.verify-replay.outputs) }}
+          REPLAY_OUTCOME: ${{ steps.verify-replay.outcome }}
           CANDIDATE: ${{ toJSON(steps.verify-candidate.outputs) }}
           CANDIDATE_OUTCOME: ${{ steps.verify-candidate.outcome }}
           CHANGED: ${{ toJSON(steps.verify-changed.outputs) }}
           CHANGED_OUTCOME: ${{ steps.verify-changed.outcome }}
           UNCHANGED: ${{ toJSON(steps.verify-unchanged.outputs) }}
         run: |
-          [[ "$CANDIDATE_OUTCOME" == failure && "$CHANGED_OUTCOME" == failure ]]
+          [[ "$REPLAY_OUTCOME" == failure && "$CANDIDATE_OUTCOME" == failure && "$CHANGED_OUTCOME" == failure ]]
           python3 - <<'PY'
           import json
           import os
@@ -1482,6 +1509,7 @@ jobs:
           added = "incidents/candidate payment.zip"
           for output, ref, rows, errors, failures in (
               ("BASELINE", "HEAD^1", [(alternative, "passed"), (baseline, "passed")], 0, 0),
+              ("REPLAY", "HEAD^1", [(alternative, "passed"), (baseline, "replay_failed")], 0, 1),
               ("CANDIDATE", "HEAD", [(alternative, "error"), (baseline, "error"), (added, "coverage_failed")], 2, 1),
               ("CHANGED", "HEAD", [(added, "passed"), (baseline, "error")], 1, 0),
               ("UNCHANGED", "HEAD", [], 0, 0),
@@ -1498,6 +1526,9 @@ jobs:
               integrity = junit.findall("testsuite[@name='Bundle integrity']/testcase")
               assert [case.get("classname") for case in integrity] == [path for path, _ in rows]
               assert len(junit.findall(".//error")) == errors and len(junit.findall(".//failure")) == failures
+              if output == "REPLAY":
+                  assert [item["replay"]["matched"] for item in report["bundles"]] == [2, 1]
+                  assert len(junit.findall("testsuite[@name='Bundle replay']/testcase")) == 2
               if output != "CANDIDATE":
                   assert report["selection"]["directory"] == "incidents" and report["selection"]["available"] == 2
               if output in ("CHANGED", "UNCHANGED"):
@@ -1772,8 +1803,6 @@ jobs:
           fixture, = report["fixtures"]
           assert fixture["sha256"] == fixture_sha256
           PY
-      - name: Download and verify promtool for bundle replay and coverage checks
-        run: bash scripts/install-promtool.sh 3.11.0 "$RUNNER_TEMP"
       - name: Generate a working fixture for this run
         run: |
           mkdir verification-checkout/generated

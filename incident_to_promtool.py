@@ -26,7 +26,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from xml.etree import ElementTree
-from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 import zlib
 
 from alert_coverage import ALERT_COVERAGE_MODES, alert_coverage_result, check_alert_coverage
@@ -916,20 +916,32 @@ def offline_incident_config(prepared, config):
     }
 
 
+def bundled_rule_paths(count):
+    return [f"rules/rules-{number}.yml" for number in range(1, count + 1)]
+
+
 def write_bundle(args):
     if args.output.exists() or args.output.is_symlink():
         raise FileExistsError(args.output)
     config = read_json(args.config)
     rule_paths = list(dict.fromkeys(path.resolve() for path in capture_rule_paths(args, config)))
-    rule_files = [f"rules/rules-{number}.yml" for number in range(1, len(rule_paths) + 1)]
+    rules = [path.read_bytes() for path in rule_paths]
+    prepared = prepare_capture(args, config, bundled_rule_paths(len(rules)))
+    return write_prepared_bundle(args, args.output, config, prepared, rules)
+
+
+def write_prepared_bundle(args, destination, config, prepared, rules, *, verify=None):
+    """Package the original samples and the exact rules used to prepare the fixture."""
+    rule_files = prepared.fixture["rule_files"]
+    if rule_files != bundled_rule_paths(len(rules)):
+        raise ValueError("expected portable bundle rule paths")
     with TemporaryDirectory(prefix="incident-to-promtool-") as temporary:
         directory = Path(temporary)
         (directory / "rules").mkdir()
-        for original, portable in zip(rule_paths, rule_files):
-            (directory / portable).write_bytes(original.read_bytes())
+        for contents, portable in zip(rules, rule_files):
+            (directory / portable).write_bytes(contents)
 
-        prepared = prepare_capture(args, config, rule_files)
-        summary = write_capture_fixture(directory / BUNDLE_FIXTURE, prepared, relative=True)
+        summary = write_capture_fixture(directory / BUNDLE_FIXTURE, prepared, relative=True, verify=verify)
         generation_options = ["--round-up"] if args.round_up else []
         if args.max_shift is not None:
             generation_options.extend(("--max-shift", args.max_shift))
@@ -949,17 +961,32 @@ def write_bundle(args):
             coverage = build_coverage_report(prepared.samples, prepared.start, prepared.end, None)
         write_new_json(directory / "coverage.json", coverage)
 
-        entries = [*BUNDLE_FIXED_FILES, *rule_files]
-        digests = {}
-        for name in entries:
-            with (directory / name).open("rb") as content:
-                digests[name] = stream_sha256(content)
-        write_new_json(directory / BUNDLE_MANIFEST, {"schema_version": BUNDLE_MANIFEST_VERSION, "files": digests})
-        with new_output_file(args.output, "w+b") as output:
+        with new_output_file(destination, "w+b") as output:
             with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
-                for name in (*entries, BUNDLE_MANIFEST):
-                    archive.write(directory / name, arcname=name)
+                digests = {}
+                for name in (*BUNDLE_FIXED_FILES, *rule_files):
+                    digest = hashlib.sha256()
+                    path = directory / name
+                    info = bundle_zip_info(name)
+                    info.file_size = path.stat().st_size
+                    with path.open("rb") as source, archive.open(info, "w") as member:
+                        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                            member.write(chunk)
+                            digest.update(chunk)
+                    digests[name] = digest.hexdigest()
+                manifest = {"schema_version": BUNDLE_MANIFEST_VERSION, "files": digests}
+                archive.writestr(bundle_zip_info(BUNDLE_MANIFEST), json_document(manifest))
     return summary
+
+
+def bundle_zip_info(name):
+    # ZipInfo's fixed epoch and explicit mode keep host time and permissions
+    # out of the archive, including the manifest entry.
+    info = ZipInfo(name)
+    info.create_system = 3
+    info.external_attr = (stat.S_IFREG | 0o600) << 16
+    info.compress_type = ZIP_DEFLATED
+    return info
 
 
 def git_command(repo, *args):
@@ -1183,8 +1210,8 @@ class ReplayFixture:
 
 def load_replay_fixture(path, contents, checksum, capture_summary):
     try:
-        data = json.loads(contents.decode("utf-8"), parse_float=Decimal)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        data = json.loads(contents.decode("utf-8"), parse_float=Decimal, object_pairs_hook=unique_json_object)
+    except (ValueError, DecimalException, RecursionError) as exc:
         raise ValueError(f"{path}: expected a JSON-formatted fixture generated by this CLI") from exc
     groups = data.get("tests") if isinstance(data, dict) else None
     if not isinstance(groups, list) or not groups or any(
@@ -1410,6 +1437,17 @@ def verify_bundle_capture_summary(path, checksum, contents, manifest):
             raise ValueError(f"{path}!{BUNDLE_CAPTURE_SUMMARY}: unsupported bundle_manifest_version {version!r}")
         if manifest is None:
             raise ValueError(f"{path}: capture summary requires {BUNDLE_MANIFEST}")
+    if "recording" in summary:
+        recording = summary["recording"]
+        if manifest is None or not isinstance(recording, dict):
+            raise ValueError(f"{path}!{BUNDLE_CAPTURE_SUMMARY}: expected a recording with a bundle manifest")
+        # A refreshed manifest alone must not silently relabel a replacement
+        # rule set as the baseline used to record these checkpoints.
+        names = bundled_rule_paths(len(manifest) - len(BUNDLE_FIXED_FILES))
+        expected = [{"path": name, "sha256": manifest.get(name)} for name in names]
+        if not all(name in manifest for name in names) or recording.get("rule_files") != expected:
+            raise ValueError(f"{path}!{BUNDLE_CAPTURE_SUMMARY}: recorded rule_files do not match {BUNDLE_MANIFEST}")
+        return names
 
 
 def read_bundle_coverage(archive, path, manifest, policy):
@@ -1433,39 +1471,64 @@ def read_bundle_coverage(archive, path, manifest, policy):
     return build_coverage_report(samples, start, end, policy)
 
 
+def read_bundle_fixture(archive, path, manifest, include_archived_rules):
+    fixture_path = f"{path}!{BUNDLE_FIXTURE}"
+    summary_path = f"{path}!{BUNDLE_CAPTURE_SUMMARY}"
+    contents = read_bundle_member(archive, path, BUNDLE_FIXTURE, manifest)
+    summary = read_bundle_member(archive, path, BUNDLE_CAPTURE_SUMMARY, manifest)
+    checksum = manifest[BUNDLE_FIXTURE] if manifest is not None else hashlib.sha256(contents).hexdigest()
+    recorded_paths = verify_bundle_capture_summary(path, checksum, summary, manifest)
+    fixture = load_replay_fixture(fixture_path, contents, checksum, summary_path)
+    rule_paths = fixture.data.get("rule_files")
+    if not isinstance(rule_paths, list) or not rule_paths or any(
+        not isinstance(name, str) or not BUNDLE_RULE_PATH.fullmatch(name) for name in rule_paths
+    ) or len(rule_paths) != len(set(rule_paths)):
+        raise ValueError(f"{fixture_path}: rule_files must list distinct bundled paths such as 'rules/rules-1.yml'")
+    if recorded_paths is not None and rule_paths != recorded_paths:
+        raise ValueError(f"{fixture_path}: rule_files do not match the recorded rules in {BUNDLE_CAPTURE_SUMMARY}")
+    rules = []
+    if include_archived_rules:
+        rules = [read_bundle_member(archive, path, name, manifest) for name in rule_paths]
+    return fixture, rules, rule_paths
+
+
 def load_bundle_replay(
     path, *, repo=None, commit=None, include_archived_rules=True, coverage_policy=None, copy_bundle=None,
 ):
-    fixture_path = f"{path}!{BUNDLE_FIXTURE}"
-    summary_path = f"{path}!{BUNDLE_CAPTURE_SUMMARY}"
     with open_bundle_archive(path, repo=repo, commit=commit, copy_bundle=copy_bundle) as (archive, names):
         manifest = read_bundle_manifest(archive, path, names)
-        contents = read_bundle_member(archive, path, BUNDLE_FIXTURE, manifest)
-        summary = read_bundle_member(archive, path, BUNDLE_CAPTURE_SUMMARY, manifest)
-        checksum = manifest[BUNDLE_FIXTURE] if manifest is not None else hashlib.sha256(contents).hexdigest()
-        verify_bundle_capture_summary(path, checksum, summary, manifest)
-        fixture = load_replay_fixture(fixture_path, contents, checksum, summary_path)
-        rule_paths = fixture.data.get("rule_files")
-        if not isinstance(rule_paths, list) or not rule_paths or any(
-            not isinstance(name, str) or not BUNDLE_RULE_PATH.fullmatch(name) for name in rule_paths
-        ) or len(rule_paths) != len(set(rule_paths)):
-            raise ValueError(f"{fixture_path}: rule_files must list distinct bundled paths such as 'rules/rules-1.yml'")
-        rules = []
-        if include_archived_rules:
-            rules = [read_bundle_member(archive, path, name, manifest) for name in rule_paths]
+        fixture, rules, rule_paths = read_bundle_fixture(archive, path, manifest, include_archived_rules)
         coverage = read_bundle_coverage(archive, path, manifest, coverage_policy) if coverage_policy is not None else None
     return fixture, rules, {"path": str(path), "rule_files": rule_paths}, coverage
 
 
-def verify_bundle(path, coverage_policy=None, *, repo=None, commit=None, copy_bundle=None):
+def replay_archived_rules(promtool, fixture, rules):
+    # test_rule_version stages only the verified bytes under fresh local
+    # filenames. Never pass rule paths supplied by a ZIP to promtool.
+    with TemporaryDirectory(prefix="incident-replay-") as temporary:
+        failures, = test_rule_version(promtool, [fixture], [rules], Path(temporary) / "archived")
+    return {
+        "passed": not failures, "matched": fixture.checkpoints - len(failures), "total": fixture.checkpoints,
+        "mismatches": [
+            {"group": group, "alertname": name, "offset_ms": offset}
+            for group, name, offset in sorted(failures, key=lambda key: (key[0], key[2], key[1]))
+        ],
+    }
+
+
+def verify_bundle(path, coverage_policy=None, *, repo=None, commit=None, copy_bundle=None, promtool=None):
     report = {"schema_version": 1, "bundle_path": str(path)}
     with open_bundle_archive(path, repo=repo, commit=commit, copy_bundle=copy_bundle) as (archive, names):
         manifest = read_bundle_manifest(archive, path, names)
         if manifest is None:
             raise ValueError(f"{path}: missing {BUNDLE_MANIFEST}; full verification requires a manifest")
-        summary = read_bundle_member(archive, path, BUNDLE_CAPTURE_SUMMARY, manifest)
-        verify_bundle_capture_summary(path, manifest[BUNDLE_FIXTURE], summary, manifest)
         remaining = manifest.keys() - {BUNDLE_CAPTURE_SUMMARY}
+        if promtool is None:
+            summary = read_bundle_member(archive, path, BUNDLE_CAPTURE_SUMMARY, manifest)
+            verify_bundle_capture_summary(path, manifest[BUNDLE_FIXTURE], summary, manifest)
+        else:
+            fixture, rules, rule_paths = read_bundle_fixture(archive, path, manifest, include_archived_rules=True)
+            remaining -= {BUNDLE_FIXTURE, *rule_paths}
         if coverage_policy is not None:
             remaining -= {BUNDLE_CONFIG, BUNDLE_MATRIX}
         for name in manifest:
@@ -1475,6 +1538,10 @@ def verify_bundle(path, coverage_policy=None, *, repo=None, commit=None, copy_bu
         report["verified_files"] = sorted(manifest)
         if coverage_policy is not None:
             report["coverage"] = read_bundle_coverage(archive, path, manifest, coverage_policy)
+    # Do not start promtool until every member has passed integrity checks,
+    # including files that the rule evaluation itself would not consume.
+    if promtool is not None:
+        report["replay"] = replay_archived_rules(promtool, fixture, rules)
     return report
 
 
@@ -2059,13 +2126,14 @@ def build_junit_report(fixtures, report):
 
 def build_verification_junit_report(report):
     bundles = report.get("bundles", (report,))
+    replays = [bundle for bundle in bundles if "replay" in bundle]
     coverage_checks = [
         {"path": bundle["bundle_path"], "coverage": bundle["coverage"]} for bundle in bundles if "coverage" in bundle
     ]
     coverage_test_count = coverage_junit_test_count(coverage_checks)
     errors = sum(bundle.get("status") == "error" for bundle in bundles)
     root = ElementTree.Element("testsuites", {
-        "name": "incident-to-promtool", "tests": str(len(bundles) + coverage_test_count),
+        "name": "incident-to-promtool", "tests": str(len(bundles) + coverage_test_count + len(replays)),
         "errors": str(errors), "skipped": "0",
     })
     suite = ElementTree.SubElement(root, "testsuite", {
@@ -2081,6 +2149,20 @@ def build_verification_junit_report(report):
     failures = 0
     if coverage_checks:
         failures = add_coverage_junit_suite(root, coverage_checks, coverage_test_count, {"errors": "0", "skipped": "0"})
+    if replays:
+        failed = sum(not bundle["replay"]["passed"] for bundle in replays)
+        failures += failed
+        suite = ElementTree.SubElement(root, "testsuite", {
+            "name": "Bundle replay", "tests": str(len(replays)), "failures": str(failed), "errors": "0", "skipped": "0",
+        })
+        for bundle in replays:
+            case = ElementTree.SubElement(suite, "testcase", {
+                "classname": XML_INVALID.sub("\ufffd", bundle["bundle_path"]), "name": "Bundle replay",
+            })
+            if not bundle["replay"]["passed"]:
+                message = XML_INVALID.sub("\ufffd", replay_result_text(bundle["replay"]))
+                failure = ElementTree.SubElement(case, "failure", {"type": "bundle-replay", "message": message})
+                failure.text = message
     root.set("failures", str(failures))
     return serialize_junit(root)
 
@@ -3756,20 +3838,45 @@ def select_verification_bundles(args, repo, commit):
     return paths, None, None
 
 
-def verify_bundle_batch(paths, policies, repo, commit, entries=None):
+def replay_result_text(replay):
+    result = f"Replay matched {replay['matched']}/{replay['total']} checkpoints."
+    if replay["mismatches"]:
+        first = replay["mismatches"][0]
+        result += (f" First mismatch in group {first['group']} for {first['alertname']!r}"
+                   f" at {as_duration(first['offset_ms'])}.")
+    return result
+
+
+def verification_failures(row):
+    problems = coverage_failures(row["coverage"]) if "coverage" in row else []
+    if "replay" in row and not row["replay"]["passed"]:
+        problems.append(replay_result_text(row["replay"]))
+    return problems
+
+
+def verification_status(row):
+    coverage_failed = "coverage" in row and not coverage_passed(row["coverage"])
+    if "replay" in row and not row["replay"]["passed"]:
+        return "coverage_and_replay_failed" if coverage_failed else "replay_failed"
+    return "coverage_failed" if coverage_failed else "passed"
+
+
+def verify_bundle_batch(paths, policies, repo, commit, entries=None, *, promtool=None):
     bundles = []
     summary = {"total": len(paths), "passed": 0, "coverage_failed": 0, "errors": 0}
+    if promtool is not None:
+        summary.update(replay_failed=0, coverage_and_replay_failed=0)
     with batch_bundle_source(repo, commit, paths, entries) as copy_bundle:
         for path in paths:
             try:
-                result = verify_bundle(path, policies[path], repo=repo, commit=commit, copy_bundle=copy_bundle)
+                result = verify_bundle(path, policies[path], repo=repo, commit=commit,
+                                       copy_bundle=copy_bundle, promtool=promtool)
             except (OSError, ValueError, TypeError, RecursionError) as exc:
                 bundles.append({"bundle_path": path, "status": "error", "error": str(exc)})
                 summary["errors"] += 1
                 continue
             result.pop("schema_version")
-            passed = "coverage" not in result or coverage_passed(result["coverage"])
-            status = "passed" if passed else "coverage_failed"
+            status = verification_status(result)
             result["status"] = status
             summary[status] += 1
             bundles.append(result)
@@ -3795,6 +3902,10 @@ VERIFICATION_TABLE = "| Bundle | Verified files | Result | Details |\n| --- | --
 
 
 def verification_counts(summary):
+    if "replay_failed" in summary:
+        return (f"{summary['total']} bundles checked. {summary['passed']} passed, "
+                f"{summary['coverage_failed']} failed coverage only, {summary['replay_failed']} failed replay only, "
+                f"{summary['coverage_and_replay_failed']} failed both, {summary['errors']} errors.")
     return (f"{summary['total']} bundles checked. {summary['passed']} passed, "
             f"{summary['coverage_failed']} failed coverage, {summary['errors']} errors.")
 
@@ -3802,13 +3913,17 @@ def verification_counts(summary):
 def verification_table_row(bundle, display=str):
     status = bundle["status"]
     files = len(bundle["verified_files"]) if "verified_files" in bundle else "—"
-    if status == "coverage_failed":
-        label = "Coverage failed"
-        detail = markdown_text(display(" ".join(coverage_failures(bundle["coverage"]))))
-    elif status == "error":
+    if status == "error":
         label, detail = "Error", markdown_code(display(bundle["error"]))
     else:
-        label, detail = "Passed", "—"
+        label = {
+            "passed": "Passed", "coverage_failed": "Coverage failed", "replay_failed": "Replay failed",
+            "coverage_and_replay_failed": "Coverage and replay failed",
+        }[status]
+        details = verification_failures(bundle)
+        if "replay" in bundle and bundle["replay"]["passed"]:
+            details.append(replay_result_text(bundle["replay"]))
+        detail = markdown_text(display(" ".join(details))) if details else "—"
     return f"| {markdown_code(display(bundle['bundle_path']))} | {files} | {label} | {detail} |"
 
 
@@ -3822,6 +3937,9 @@ def print_verification_report(report):
         print(f"Verified SHA-256 for {len(files)} files in bundle {markdown_code(report['bundle_path'])}.\n")
         for name in files:
             print(f"- {markdown_code(name)}")
+        if "replay" in report:
+            print()
+            print(markdown_text(replay_result_text(report["replay"])))
         if "coverage" in report:
             print()
             print_coverage_report(report["coverage"])
@@ -3844,6 +3962,8 @@ def verify_bundle_main(argv):
     parser.add_argument("--bundle-dir", metavar="DIR", help="discover ZIPs recursively in a committed directory (default revision: HEAD)")
     parser.add_argument("--changed-since", metavar="REF", help="with --bundle-dir, select ZIPs added or changed since this Git revision")
     parser.add_argument("--batch", action="store_true", help="use the batch report even for one ZIP, including archive errors")
+    parser.add_argument("--replay", action="store_true", help="run verified rules and fixtures offline with promtool")
+    parser.add_argument("--promtool", metavar="PATH", help="promtool executable for --replay (default: promtool on PATH)")
     parser.add_argument("--bundle-ref", help="read all bundles and the optional coverage policy from this Git revision")
     parser.add_argument("--repo", type=Path, help="Git repository for --bundle-ref or --bundle-dir (default: current directory)")
     parser.add_argument("--bundle-coverage-policy", type=Path, help="JSON file with sample coverage checks for each bundle")
@@ -3856,6 +3976,8 @@ def verify_bundle_main(argv):
         parser.error("provide either one or more bundle paths or --bundle-dir")
     if args.changed_since is not None and args.bundle_dir is None:
         parser.error("--changed-since requires --bundle-dir")
+    if args.promtool is not None and not args.replay:
+        parser.error("--promtool requires --replay")
     if args.bundle_dir is not None and args.bundle_ref is None:
         args.bundle_ref = "HEAD"
     if args.repo is not None and args.bundle_ref is None:
@@ -3869,15 +3991,19 @@ def verify_bundle_main(argv):
         commit = resolve_commit(repo, args.bundle_ref) if args.bundle_ref is not None else None
         available, entries, selection = select_verification_bundles(args, repo, commit)
         paths = available if entries is None else list(entries)
+        promtool = None
+        if args.replay:
+            executable = args.promtool if args.promtool is not None else "promtool"
+            promtool = require_promtool(executable) if paths else executable
         policies, origin = prepare_bundle_coverage_policies(
             args.bundle_coverage_policy, available, repo, commit, shared_policy=shared_policy,
         )
         if len(paths) == 1 and not args.batch and selection is None:
             path = paths[0] if commit else Path(paths[0])
-            report = verify_bundle(path, policies[paths[0]], repo=repo, commit=commit)
-            status = int("coverage" in report and not coverage_passed(report["coverage"]))
+            report = verify_bundle(path, policies[paths[0]], repo=repo, commit=commit, promtool=promtool)
+            status = int(verification_status(report) != "passed")
         else:
-            report, status = verify_bundle_batch(paths, policies, repo, commit, entries)
+            report, status = verify_bundle_batch(paths, policies, repo, commit, entries, promtool=promtool)
         if selection is not None:
             report["selection"] = selection
         if commit is not None:
@@ -4113,11 +4239,12 @@ def main():
     print_capture_summary(summary, args.summary_format)
 
 
-def print_capture_summary(summary, summary_format):
+def print_capture_summary(summary, summary_format, *, destination=None):
     if summary_format == "json":
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return
-    print(f"Wrote {summary['fixture_path']} ({summary['series_count']} series, {summary['checkpoint_count']} checkpoints).")
+    target = destination or summary["fixture_path"]
+    print(f"Wrote {target} ({summary['series_count']} series, {summary['checkpoint_count']} checkpoints).")
     if counts := summary.get("nonfinite_samples"):
         print(f"Included non-finite samples ({format_nonfinite_counts(counts)}).")
     if summary["sampling_mode"].startswith("auto_"):

@@ -17,7 +17,7 @@ ACTION_ROOT = Path(__file__).resolve().parents[1]
 # The isolated interpreter imports report helpers from the action's own checkout.
 sys.path[:0] = [str(ACTION_ROOT), str(ACTION_ROOT / "scripts")]
 from incident_to_promtool import (
-    VERIFICATION_TABLE, coverage_failures, verification_counts, verification_provenance, verification_table_row,
+    VERIFICATION_TABLE, verification_counts, verification_failures, verification_provenance, verification_table_row,
 )
 from action_annotations import ANNOTATION_LIMIT, checkout_prefix, committed_location, emit_error, log_excerpt
 from step_summary import append_step_summary, fit_summary
@@ -50,7 +50,12 @@ def emit_annotations(report, repo, workspace):
         if row["status"] == "error":
             title, detail = "Bundle verification error", row["error"]
         else:
-            title, detail = "Bundle coverage failed", " ".join(coverage_failures(row["coverage"]))
+            title = {
+                "coverage_failed": "Bundle coverage failed",
+                "replay_failed": "Bundle replay failed",
+                "coverage_and_replay_failed": "Bundle coverage and replay failed",
+            }[row["status"]]
+            detail = " ".join(verification_failures(row))
         # Archive diagnostics often already begin with the ZIP or ZIP!member path.
         if detail.startswith((path + ": ", path + "!")):
             detail = detail[len(path):]
@@ -76,6 +81,14 @@ def main():
     if annotations not in ("true", "false"):
         print("annotations must be true or false.", file=sys.stderr)
         return 2
+    replay = os.environ.get("INCIDENT_REPLAY", "false").strip().lower()
+    if replay not in ("true", "false"):
+        print("replay must be true or false.", file=sys.stderr)
+        return 2
+    promtool = os.environ.get("INCIDENT_PROMTOOL_PATH")
+    if promtool and replay != "true":
+        print("promtool-path requires replay to be true.", file=sys.stderr)
+        return 2
     bundles = input_lines("INCIDENT_BUNDLES")
     bundle_dir = os.environ.get("INCIDENT_BUNDLE_DIR")
     changed_since = os.environ.get("INCIDENT_CHANGED_SINCE")
@@ -97,6 +110,10 @@ def main():
         command.append(f"--bundle-dir={bundle_dir}")
     if changed_since:
         command.append(f"--changed-since={changed_since}")
+    if replay == "true":
+        command.append("--replay")
+        if promtool:
+            command.append(f"--promtool={promtool}")
     if max_gap := os.environ.get("INCIDENT_BUNDLE_MAX_GAP"):
         command.append(f"--max-gap={max_gap}")
     if policy := os.environ.get("INCIDENT_BUNDLE_COVERAGE_POLICY"):

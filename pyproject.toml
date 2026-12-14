@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "incident-to-promtool"
-version = "0.23.0"
+version = "0.24.0"
 description = "Replay past incidents to test Prometheus alert rules and Alertmanager routes offline."
 readme = "README.md"
 license = "MIT"

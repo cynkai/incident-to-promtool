@@ -141,7 +141,7 @@ def prepare_direct_capture(args, sources, names, relative):
         return core.capture_samples(matrices, begin_ms, end_ms, allow_empty=allow_empty)
 
     prepared = core.prepare_capture(args, config, relative, recording=True, sample_loader=load_samples)
-    return prepared, offsets, source
+    return prepared, offsets, source, config
 
 
 def replay_fixture(path, data, cases):
@@ -184,24 +184,28 @@ def collect_checkpoints(names, offsets, supplied, failures, allow_silent):
 
 
 def record(args):
-    if os.path.lexists(args.output):
-        raise FileExistsError(args.output)
+    destination = args.bundle or args.output
+    if os.path.lexists(destination):
+        raise FileExistsError(destination)
     promtool = core.require_promtool(args.promtool)
     config = core.read_json(args.config) if args.config else None
     paths = [path.resolve() for path in core.capture_rule_paths(args, config)]
     if len(paths) != len(set(paths)):
         raise ValueError("duplicate rule file")
-    # Promtool expands globs in rule_files. An unmatched pattern can pass
-    # every quiet checkpoint even when no rules were loaded.
-    if any(char in path.as_posix() for path in paths for char in "*?[\\"):
-        raise ValueError("rule file paths must not contain glob metacharacters")
+    if args.bundle:
+        relative = core.bundled_rule_paths(len(paths))
+    else:
+        # Promtool expands globs in rule_files. An unmatched pattern can pass
+        # every quiet checkpoint even when no rules were loaded.
+        if any(char in path.as_posix() for path in paths for char in "*?[\\"):
+            raise ValueError("rule file paths must not contain glob metacharacters")
+        parent = destination.parent.resolve()
+        relative = [Path(os.path.relpath(path, parent)).as_posix() for path in paths]
     sources = core.read_rule_sources(paths)
     names = selected_alerts(args, sources)
-    parent = args.output.parent.resolve()
-    relative = [Path(os.path.relpath(path, parent)).as_posix() for path in paths]
     source = None
     if args.config is None:
-        prepared, offsets, source = prepare_direct_capture(args, sources, names, relative)
+        prepared, offsets, source, config = prepare_direct_capture(args, sources, names, relative)
     else:
         offsets = recording_offsets(config, names)
         prepared = core.prepare_capture(args, config, relative, recording=True)
@@ -213,7 +217,7 @@ def record(args):
     if len(offsets) * len(names) + extra > core.MAX_TIMELINE_TICKS:
         raise ValueError(f"record supports up to {core.MAX_TIMELINE_TICKS:,} checkpoints including supplied expectations")
 
-    probes = replay_fixture(args.output, prepared.fixture, [
+    probes = replay_fixture(destination, prepared.fixture, [
         {"alertname": name, "eval_time": core.as_duration(offset), "exp_alerts": []}
         for offset in offsets for name in names
     ])
@@ -222,7 +226,7 @@ def record(args):
         directory = Path(temporary).resolve()
         failures, = core.test_rule_version(promtool, [probes], [rules], directory / "baseline")
         checks, alerts = collect_checkpoints(names, offsets, supplied, failures, args.allow_silent)
-        fixture = replay_fixture(args.output, prepared.fixture, checks)
+        fixture = replay_fixture(destination, prepared.fixture, checks)
         prepared.fixture["tests"] = fixture.data["tests"]
         prepared.summary.update(checkpoint_count=len(checks), recording={
             **({"source": source} if source else {}),
@@ -247,7 +251,9 @@ def record(args):
                 if path.read_bytes() != content:
                     raise ValueError(f"rule file changed while recording: {path}")
 
-        return core.write_capture_fixture(args.output, prepared, verify=verify)
+        if args.bundle:
+            return core.write_prepared_bundle(args, destination, config, prepared, rules, verify=verify)
+        return core.write_capture_fixture(destination, prepared, verify=verify)
 
 
 def record_main(argv):
@@ -277,16 +283,19 @@ def record_main(argv):
                         help="permit selected rules that never fire after checking they exist (requires [review])")
     parser.add_argument("--promtool", default="promtool", help="promtool executable or path")
     parser.add_argument("--summary-format", choices=("text", "json"), default="text", help="capture summary format")
-    parser.add_argument("--output", required=True, type=Path, help="new promtool YAML test file")
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--output", type=Path, help="new promtool YAML test file referencing the original rules")
+    output.add_argument("--bundle", type=Path, metavar="ZIP",
+                        help="new portable ZIP including the test, full rules, raw samples and verification manifest")
     args = core.parse_capture_args(parser, argv)
     validate_source(parser, args)
     try:
         summary = record(args)
     except FileExistsError:
-        parser.exit(1, f"error: output file already exists: {args.output}\n")
+        parser.exit(1, f"error: output file already exists: {args.bundle or args.output}\n")
     except (ValueError, KeyError, TypeError, AttributeError, DecimalException, OSError, OverflowError, RecursionError) as exc:
         parser.exit(1, f"error: {exc}\n")
-    core.print_capture_summary(summary, args.summary_format)
+    core.print_capture_summary(summary, args.summary_format, destination=args.bundle)
     if args.summary_format == "text":
         recording = summary["recording"]
         if "source" in recording:
@@ -294,5 +303,8 @@ def record_main(argv):
                   f"at {core.as_duration(summary['evaluation_interval_ms'])} evaluation intervals.")
         for row in recording["alerts"]:
             print(f"{row['alertname']!r} fired at {row['firing_checkpoints']}/{recording['evaluation_ticks']} ticks.")
-        print("Verified with promtool. Review the recorded labels and annotations before committing.")
+        if args.bundle:
+            print("Verified with promtool. Review the rules, raw samples, labels and annotations before sharing.")
+        else:
+            print("Verified with promtool. Review the recorded labels and annotations before committing.")
     return 0

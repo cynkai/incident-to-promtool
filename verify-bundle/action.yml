@@ -1,5 +1,5 @@
 name: Verify incident bundles
-description: Verify the integrity and optional sample coverage of incident bundles at a Git revision.
+description: Verify incident bundle integrity at a Git revision and optionally check sample coverage or replay the archived rules.
 inputs:
   bundles:
     description: One or more repository-root-relative incident ZIP paths, one per line. Provide exactly one of bundles and bundle-dir.
@@ -9,6 +9,12 @@ inputs:
     required: false
   changed-since:
     description: With bundle-dir, verify ZIPs added or changed since this Git revision. A changed coverage policy rechecks the whole directory.
+    required: false
+  replay:
+    description: Set to 'true' to run promtool against each verified bundle's archived rules and alert checkpoints.
+    default: 'false'
+  promtool-path:
+    description: With replay enabled, use this installed promtool executable or command name. Defaults to promtool on PATH.
     required: false
   annotations:
     description: Show up to ten GitHub error annotations for failed bundles. Set to 'false' to disable them.
@@ -55,6 +61,8 @@ runs:
         INCIDENT_BUNDLES: ${{ inputs.bundles }}
         INCIDENT_BUNDLE_DIR: ${{ inputs.bundle-dir }}
         INCIDENT_CHANGED_SINCE: ${{ inputs.changed-since }}
+        INCIDENT_REPLAY: ${{ inputs.replay }}
+        INCIDENT_PROMTOOL_PATH: ${{ inputs.promtool-path }}
         INCIDENT_ANNOTATIONS: ${{ inputs.annotations }}
         INCIDENT_SUMMARY_MAX_BUNDLES: ${{ inputs.summary-max-bundles }}
         INCIDENT_BUNDLE_REF: ${{ inputs.bundle-ref }}

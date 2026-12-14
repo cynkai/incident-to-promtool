@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import time
 import unittest
 from urllib.request import ProxyHandler, build_opener
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,6 +173,8 @@ class NativeOtelCaptureTests(unittest.TestCase):
                 (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
                 configured = json.loads(run(sys.executable, CLI, "record", "config.json", *common,
                                             "--output", "configured.yml"))
+                run(sys.executable, CLI, "record", *common, *window, "--auto-selectors", "--bundle", "busy.zip")
+                run(sys.executable, CLI, "record", "config.json", *common, "--bundle", "configured.zip")
 
             run(PROMTOOL, "test", "rules", "auto.yml")
             fixture = (root / "auto.yml").read_bytes()
@@ -189,6 +192,20 @@ class NativeOtelCaptureTests(unittest.TestCase):
             self.assertEqual([row["eval_time"] for row in checks], ["0s", "30s", "60s", "90s", "120s"])
             self.assertEqual([[alert["exp_annotations"]["load"] for alert in row["exp_alerts"]] for row in checks],
                              [[], [], ["85"], ["105"], []])
+
+            # Move only the bundle to a clean workspace, with no server or source files.
+            with TemporaryDirectory() as offline:
+                dest = Path(offline)
+                (root / "busy.zip").rename(dest / "busy.zip")
+                (root / "rules.yml").unlink()
+                (root / "config.json").unlink()
+                with ZipFile(dest / "busy.zip") as auto, ZipFile(root / "configured.zip") as explicit:
+                    self.assertNotIn("selectors", json.loads(explicit.read("incident.json")))
+                    self.assertEqual(auto.read("incident.test.yml"), explicit.read("incident.test.yml"))
+                replay = self.commands(dest)
+                report = json.loads(replay(sys.executable, "-E", "-S", CLI, "verify-bundle", "busy.zip",
+                                           "--replay", "--promtool", PROMTOOL, "--format", "json"))
+                self.assertEqual(report["replay"], {"passed": True, "matched": 5, "total": 5, "mismatches": []})
 
 
 if __name__ == "__main__":

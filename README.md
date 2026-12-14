@@ -2,7 +2,7 @@
 
 **Turn a past incident into a native `promtool` test.** Replay a trusted Prometheus rule to generate the expected alerts at every evaluation. Check a proposed change against the same samples, or test which Alertmanager receivers would get the page.
 
-[Quickstart](#quickstart) · [Record from Prometheus](#record-directly-from-prometheus) · [한국어 사용 가이드](#장애-기록으로-promtool-테스트-만들기) · [Generated test](demo/record/queue.test.yml) · [Comparison report](demo/record/review.md) · [More examples](#more-examples)
+[Quickstart](#quickstart) · [Share a replay](#share-a-replay-in-one-zip) · [Record from Prometheus](#record-directly-from-prometheus) · [한국어 사용 가이드](#장애-기록으로-promtool-테스트-만들기) · [Generated test](demo/record/queue.test.yml) · [Comparison report](demo/record/review.md) · [More examples](#more-examples)
 
 [![Four handpicked checkpoints pass. Recording all six evaluations catches a change in the firing pod at minutes two and three.](demo/record/timeline.svg)](#generate-a-regression-test)
 
@@ -10,7 +10,7 @@
 
 ### Generate a regression test
 
-A saved [Prometheus response](demo/record/incident.matrix.json) and a [trusted rule](demo/record/before.rules.yml) are enough to generate a test. [Install the CLI](#install-the-cli-from-github), then run this inside the extracted [example ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.23.0.zip) or in `demo/record/` from a clone.
+A saved [Prometheus response](demo/record/incident.matrix.json) and a [trusted rule](demo/record/before.rules.yml) are enough to generate a test. [Install the CLI](#install-the-cli-from-github), then run this inside the extracted [example ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.24.0.zip) or in `demo/record/` from a clone.
 
 ```sh
 incident-to-promtool record --matrix incident.matrix.json --rule-file before.rules.yml \
@@ -33,7 +33,7 @@ Use Python 3.10+ and put `promtool` 3.9+ on your `PATH`. [Get promtool](https://
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.23.0.zip'
+python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
 ```
 
 The package includes the same example. To generate the test and reports offline in a new directory, run these commands. You can also run the quickstart inside `recorded/`.
@@ -45,6 +45,25 @@ promtool test rules queue.test.yml
 ```
 
 On Linux x64 with Python 3.10+, `bash scripts/demo.sh --record --output-dir recorded` from a clone downloads and verifies a pinned `promtool` if needed. In a fork, choose **Run workflow → record** in [Payment replay demo](https://github.com/cynkai/incident-to-promtool/actions/workflows/payment-demo.yml) and download `payment-queue-record`.
+
+### Share a replay in one ZIP
+
+A native test reads its rules from disk. To preserve the exact rules you tested, use `--bundle` in place of `--output` with any `record` input. Run this from the quickstart folder.
+
+```sh
+incident-to-promtool record --matrix incident.matrix.json --rule-file before.rules.yml \
+  --alertname QueueBacklog --bundle my-incident.zip
+incident-to-promtool verify-bundle my-incident.zip --replay
+incident-to-promtool compare-bundle my-incident.zip --after after.rules.yml
+```
+
+Your teammate can replay the baseline offline with just the ZIP, the CLI and `promtool`. The second command checks every hash in the manifest, then runs the archived test and rules in a temporary directory. The baseline passes **6/6** checks. The last command tests a new rule file against the same samples. It passes **4/6** checks and exits **1**.
+
+To skip recording, run the last two commands with `recording.zip` in place of `my-incident.zip`. Find it in the [example download](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.24.0.zip) or the `payment-queue-portable` artifact from **Payment replay demo → portable** in a fork.
+
+The ZIP preserves the full rule files and a single capture of the raw samples. It includes the verified test, offline config with expected alerts, coverage and capture summary. Add `--summary-format json` to print the same summary as `capture.json`.
+
+Check the ZIP for sensitive data before sharing it. Manifest hashes verify internal consistency only. Confirm the source before replaying a bundle.
 
 ### Record directly from Prometheus
 
@@ -59,7 +78,7 @@ incident-to-promtool record --prometheus-url http://localhost:9090 \
 Repeat `--selector` for each raw metric selector. For automatic discovery, install the `planner` extra and replace `--selector queue` with `--auto-selectors`.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[planner] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.23.0.zip'
+python3 -m pip install 'incident-to-promtool[planner] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
 ```
 
 Automatic discovery sends the selected alerts’ PromQL and their recording-rule dependencies to the server’s `/api/v1/parse_query` endpoint. Supply all relevant rule files. Use explicit selectors for dynamic metric names, queries inside templates or extra metrics needed by a candidate.
@@ -137,7 +156,7 @@ A teammate renames `QueueBacklog` to `CheckoutQueueBacklog`, but the tests still
 Install the `review` extra for PyYAML 6 in your virtual environment.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[review] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.23.0.zip'
+python3 -m pip install 'incident-to-promtool[review] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
 incident-to-promtool demo --missing-rule --output-dir missing-demo
 cd missing-demo
 incident-to-promtool compare queue.test.yml --before before.rules.yml --after after.rules.yml \
@@ -344,7 +363,7 @@ Replay a payment page and a warning before changing who handles them. The exampl
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.23.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -378,7 +397,7 @@ Open `combined.json` or `combined.junit.xml` to see both failures on the payment
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.23.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
   --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
   --output-dir queue-review --save-passing --include-evidence
@@ -473,7 +492,7 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 ```yaml
 - name: Verify reviewed payment rule
-  uses: cynkai/incident-to-promtool/check-current@v0.23.0
+  uses: cynkai/incident-to-promtool/check-current@v0.24.0
   with:
     archive: review/holdout-passing.zip
     rules: rules/payment-queue.yml
@@ -862,7 +881,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.23.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.24.0
         id: routes
         with:
           before: alertmanager.yml
@@ -888,7 +907,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.23.0`. Use `@v0.23` to follow patch releases in the 0.23 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.24.0`. Use `@v0.24` to follow patch releases in the 0.24 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -991,7 +1010,7 @@ Use the same archive in CI after rendering the manifests.
 
 ```yaml
 - name: Check rendered payment alert
-  uses: cynkai/incident-to-promtool/check-current@v0.23.0
+  uses: cynkai/incident-to-promtool/check-current@v0.24.0
   with:
     archive: review/passing-rules.zip
     rules: rendered/payment.yaml
@@ -1024,7 +1043,7 @@ A Kubernetes `v1/List` or `PrometheusRuleList` with `items: []` supplies zero ru
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
-git clone --branch v0.23.0 https://github.com/cynkai/incident-to-promtool.git
+git clone --branch v0.24.0 https://github.com/cynkai/incident-to-promtool.git
 cd incident-to-promtool
 bash scripts/demo.sh
 ```
@@ -1043,13 +1062,15 @@ When a rule change fails replay, GitHub Checks shows the failed checkpoint, timi
 
 Use `verify-bundle --bundle-dir incidents` to check every committed ZIP under a directory. Add `--changed-since REF` to check bundles added or changed since a baseline commit. For large batches, the GitHub Action shows failures first in the step summary and provides the full report through `report-path`. [Directory verification](#git-디렉터리에서-번들-찾기) · [PR workflow](#pr에서-새-번들-검증)
 
+Hash and sample checks work without `promtool`. To run the archived tests too, add `--replay` to `verify-bundle` or set `replay: 'true'` on the `verify-bundle` Action. Install `promtool` on the runner's `PATH` or specify its location with `--promtool` on the CLI or `promtool-path` in the Action. Replay works with multiple ZIPs, Git revisions, coverage checks, JSON and JUnit reports. A failed check returns **1**. An invalid bundle or execution error returns **2**.
+
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.23.0.zip'`.
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'`.
 
 ## 장애 기록으로 promtool 테스트 만들기
 
-[CLI를 설치](#install-the-cli-from-github)하고 [예제 ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.23.0.zip)을 푼 폴더나 저장소의 `demo/record/`에서 실행하세요. 저장해 둔 Prometheus 응답과 기준 룰만 있으면 됩니다.
+[CLI를 설치](#install-the-cli-from-github)하고 [예제 ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.24.0.zip)을 푼 폴더나 저장소의 `demo/record/`에서 실행하세요. 저장해 둔 Prometheus 응답과 기준 룰만 있으면 됩니다.
 
 ```sh
 incident-to-promtool record --matrix incident.matrix.json --rule-file before.rules.yml \
@@ -1074,6 +1095,23 @@ promtool test rules queue.test.yml
 ```
 
 Linux x64의 저장소 루트에서는 `bash scripts/demo.sh --record --output-dir recorded`로 재생할 수 있습니다. Python 3.10 이상이 필요하고, `promtool`이 없으면 스크립트가 내려받아 검증합니다. 포크에서는 **Actions → Payment replay demo → Run workflow → record**를 선택해 `payment-queue-record`를 내려받으세요.
+
+### ZIP 하나로 장애 재현하기
+
+테스트 파일을 옮기거나 기준 룰을 수정한 뒤에도 기록 당시의 룰을 재생하려면 `record`에서 `--output` 대신 `--bundle`을 사용하세요. 앞의 예제 폴더에서 실행합니다.
+
+```sh
+incident-to-promtool record --matrix incident.matrix.json --rule-file before.rules.yml \
+  --alertname QueueBacklog --bundle my-incident.zip
+incident-to-promtool verify-bundle my-incident.zip --replay
+incident-to-promtool compare-bundle my-incident.zip --after after.rules.yml
+```
+
+동료는 CLI와 `promtool`만 설치하면 받은 ZIP을 풀지 않고도 기준 룰을 재생할 수 있습니다. 두 번째 명령은 매니페스트의 해시를 모두 확인한 뒤 ZIP에 담긴 룰로 테스트를 실행합니다. 기준 룰은 **6개 시점을 모두 통과**합니다. 마지막 명령은 같은 표본으로 수정 룰을 비교합니다. 수정 룰은 **4개만 통과**하므로 종료 코드는 `1`입니다.
+
+첫 단계를 건너뛰려면 두 번째와 세 번째 명령에서 `my-incident.zip` 대신 [예제 ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.24.0.zip) 안의 `recording.zip`을 사용하세요. 포크에서 **Actions → Payment replay demo → Run workflow → portable**을 선택하면 `payment-queue-portable`에도 같은 예제가 들어 있습니다.
+
+[번들](#장애-재현-번들)에는 룰 파일 전체와 원본 표본, 테스트의 라벨과 주석이 들어갑니다. 공유 전에는 민감한 값이 있는지 확인하세요. 해시는 내부 파일의 일치 여부만 확인하므로 재생 전에는 출처를 별도로 확인하세요.
 
 ### Prometheus에서 직접 기록하기
 
@@ -1272,7 +1310,7 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.23.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
 incident-to-promtool demo --flapping --output-dir queue-sweep
 cd queue-sweep
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
@@ -1698,7 +1736,7 @@ jobs:
           persist-credentials: false
       - name: Compare alert rules
         id: compare
-        uses: cynkai/incident-to-promtool@v0.23.0
+        uses: cynkai/incident-to-promtool@v0.24.0
         with:
           fixtures: |
             tests/fixtures/payment.test.yml
@@ -1873,7 +1911,7 @@ python3 incident_to_promtool.py compare \
 ```yaml
 - name: Compare alert rules and timing policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.23.0
+  uses: cynkai/incident-to-promtool@v0.24.0
   with:
     fixtures: |
       tests/fixtures/payment-timeout.test.yml
@@ -1901,7 +1939,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - id: verify
-        uses: cynkai/incident-to-promtool/verify-bundle@v0.23.0
+        uses: cynkai/incident-to-promtool/verify-bundle@v0.24.0
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
@@ -1917,6 +1955,8 @@ jobs:
 ```
 
 디렉터리 전체 검사는 기본 체크아웃의 `HEAD`만으로 실행됩니다. PR에서 추가하거나 변경한 ZIP만 검사하려면 위 체크아웃 단계의 `with`에 `fetch-depth: 2`를, 검증 단계의 `with`에 `changed-since: 'HEAD^1'`을 추가합니다. 기본 PR 체크아웃에서 `HEAD`는 머지 후보 커밋이고 첫 번째 부모는 기준 브랜치 커밋입니다. [디렉터리 검사 기준과 CLI 예제](#git-디렉터리에서-번들-찾기)
+
+번들에 저장된 룰로 테스트까지 실행하려면 검증 단계의 `with`에 `replay: 'true'`를 추가하세요. 러너의 `PATH`에 `promtool`을 설치하거나 `promtool-path`에 실행 파일 경로를 지정합니다. 기본 해시 검사와 표본 검사에는 `promtool`이 필요하지 않습니다.
 
 다른 커밋을 검사하려면 `bundle-ref`에 로컬에 있는 ref를 지정합니다. 저장소를 하위 디렉터리에 체크아웃했다면 `repo-path`에 해당 경로를 지정합니다. 특정 ZIP 목록을 검사하려면 `bundles`에 저장소 루트 기준 경로를 한 줄에 하나씩 적습니다. `bundle-dir`와 `bundles` 중 하나를 선택합니다.
 
@@ -1935,7 +1975,7 @@ jobs:
 ```yaml
 - name: Compare alert rules from bundles
   id: compare
-  uses: cynkai/incident-to-promtool@v0.23.0
+  uses: cynkai/incident-to-promtool@v0.24.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -2132,6 +2172,8 @@ python3 incident_to_promtool.py incident.json \
 
 ### 장애 재현 번들
 
+`record --bundle`은 한 번 캡처한 시계열로 [기준 룰의 기대 동작을 자동으로 기록](#zip-하나로-장애-재현하기)하고 검증한 뒤 아래와 같은 형식의 ZIP을 만듭니다. `--summary-format json`을 추가하면 번들의 `capture.json`과 같은 요약을 출력합니다.
+
 `bundle`은 한 번 캡처한 시계열로 스냅샷과 테스트를 만들고, 오프라인에서 다시 실행할 파일을 ZIP 하나에 담습니다. `--output`에는 새 ZIP 경로를 지정합니다.
 
 ```sh
@@ -2172,6 +2214,14 @@ python3 incident_to_promtool.py verify-bundle demo/generated/payment.zip --forma
 
 전체 검증에는 `manifest.json`이 필요합니다. 종료 코드는 검증을 통과하면 `0`, 형식이 잘못됐거나 파일과 해시가 일치하지 않으면 `2`입니다. 이 검사는 ZIP 내부 파일과 동봉된 해시의 일치 여부를 확인합니다. 작성자와 배포 출처를 확인하려면 신뢰할 수 있는 서명이나 별도의 출처 기록이 필요합니다.
 
+해시가 일치해도 룰이 기대한 대로 발화하는지는 별도로 검사해야 합니다. `--replay`를 추가하면 각 번들의 해시를 먼저 검증하고, 저장된 룰과 테스트를 임시 디렉터리에서 `promtool`로 재생합니다. 재생 결과가 기대와 다르면 `1`, 실행 오류가 나면 `2`로 종료합니다. 실행 파일은 `PATH`에서 찾으며 `--promtool /path/to/promtool`로 직접 지정할 수 있습니다.
+
+```sh
+python3 incident_to_promtool.py verify-bundle demo/generated/payment.zip --replay --format json
+```
+
+JSON의 `replay`에는 통과 여부(`passed`), 일치한 검사 수(`matched`), 전체 검사 수(`total`)가 들어갑니다. `mismatches`는 불일치한 검사마다 테스트 그룹 번호(`group`), 경보 이름(`alertname`), 시작부터 경과한 밀리초(`offset_ms`)를 표시합니다. 재생은 표본 검사, 여러 ZIP, Git 커밋 및 디렉터리 검사와 함께 쓸 수 있습니다.
+
 `--max-gap` 또는 `--require-metric`을 지정하면 전체 파일의 SHA-256을 확인한 뒤 원본 표본에 해당 검사를 적용합니다. 이름을 여러 개 확인하려면 `--require-metric`을 반복합니다. `--format json`에는 [`inspect`와 같은 구조](#시계열-표본-간격-확인)의 `coverage`가 추가됩니다.
 
 ```sh
@@ -2196,15 +2246,17 @@ incident-to-promtool verify-bundle complete.zip sparse.zip \
 
 Git에 보관한 ZIP은 `--bundle-ref 'HEAD^1'`과 같이 커밋을 지정해 검증합니다. ZIP과 정책을 같은 확정 커밋에서 읽으며 경로는 저장소 루트 기준입니다. 다른 Git 저장소를 사용하려면 `--repo DIR`을 함께 지정합니다.
 
-ZIP 하나는 기본적으로 단일 번들 형식으로 출력합니다. `--batch`를 지정하면 ZIP이 하나여도 일괄 형식을 사용하며 해당 ZIP의 누락이나 손상도 결과에 포함합니다. 일괄 JSON의 최상위 `passed`는 전체 통과 여부입니다. `summary`에는 전체 `total`, 통과 `passed`, 표본 검사 실패 `coverage_failed`, 오류 `errors` 건수가 들어갑니다. 입력 순서대로 나열한 `bundles`의 각 항목에는 `bundle_path`와 `status`가 있습니다. `status`는 `passed`, `coverage_failed`, `error` 중 하나입니다.
+ZIP 하나는 기본적으로 단일 번들 형식으로 출력합니다. `--batch`를 지정하면 ZIP이 하나여도 일괄 형식을 사용하며 해당 ZIP의 누락이나 손상도 결과에 포함합니다. 일괄 JSON의 최상위 `passed`는 전체 통과 여부입니다. `summary`에는 전체 `total`, 통과 `passed`, 표본 검사 실패 `coverage_failed`, 오류 `errors` 건수가 들어갑니다. 입력 순서대로 나열한 `bundles`의 각 항목에는 `bundle_path`와 `status`가 있습니다. 기본 `status`는 `passed`, `coverage_failed`, `error` 중 하나입니다.
+
+`--replay`를 쓰면 재생한 각 항목에 `replay`가 추가됩니다. 재생만 실패한 ZIP은 `replay_failed`, 표본 검사와 재생이 모두 실패한 ZIP은 `coverage_and_replay_failed`로 표시하고 `summary`에도 같은 이름으로 집계합니다. 각 ZIP은 한 번만 셉니다.
 
 정책을 사용하면 JSON의 `policy`에 경로 `path`, 파일 바이트의 `sha256`, Git에서 읽었을 때의 `commit`을 담습니다. Git 검증에는 ZIP을 읽은 `bundle_commit`도 포함됩니다.
 
-위 명령은 Markdown을 표준 출력에 표시하고, 같은 검사 결과를 JSON과 JUnit XML로 저장합니다. `--json-report`와 `--junit-report`는 각각 또는 함께 쓸 수 있으며 서로 다른 새 파일 경로를 지정합니다. JUnit에는 ZIP마다 무결성 테스트 케이스가 하나 있습니다. 무결성을 확인한 ZIP은 요청한 표본 간격과 필수 메트릭 검사마다 테스트 케이스가 추가됩니다. ZIP 오류는 `<error>`, 표본 기준 실패는 `<failure>`로 기록됩니다.
+위 명령은 Markdown을 표준 출력에 표시하고, 같은 검사 결과를 JSON과 JUnit XML로 저장합니다. `--json-report`와 `--junit-report`는 각각 또는 함께 쓸 수 있으며 서로 다른 새 파일 경로를 지정합니다. JUnit에는 ZIP마다 무결성 테스트 케이스가 하나 있습니다. 무결성을 확인한 ZIP은 요청한 표본 간격과 필수 메트릭 검사마다 테스트 케이스가 추가됩니다. `--replay`를 쓰면 `Bundle replay`에 재생한 ZIP당 테스트 케이스가 하나씩 추가됩니다. ZIP 오류는 `<error>`, 표본 기준 실패와 재생 불일치는 `<failure>`로 기록됩니다.
 
 최대 간격이 한도를 넘으면 실패 메시지에 해당 시계열과 가장 긴 공백의 시작·종료 시각(UTC)이 나옵니다. 공백은 캡처 시작부터 첫 표본까지(`leading gap`), 두 표본 사이(`inter-sample gap`), 마지막 표본부터 캡처 종료까지(`trailing gap`) 중 하나입니다. 표본이 하나도 없으면 확인한 캡처 구간을 표시합니다.
 
-일괄 검증은 ZIP 하나에 오류가 있어도 나머지를 끝까지 검사하고 요청한 리포트를 저장합니다. 종료 코드는 ZIP 오류가 하나라도 있으면 `2`, 표본 검사만 실패하면 `1`, 모두 통과하면 `0`입니다. 공통 옵션이나 정책이 잘못됐거나 출력 파일을 만들 수 없으면 표준 오류에 원인을 표시하고 `2`로 종료하며 새 리포트는 생성하지 않습니다.
+일괄 검증은 ZIP 하나에 오류가 있어도 나머지를 끝까지 검사하고 요청한 리포트를 저장합니다. 종료 코드는 ZIP이나 실행 오류가 하나라도 있으면 `2`, 오류 없이 표본 검사나 재생에서 실패하면 `1`, 모두 통과하면 `0`입니다. 공통 옵션이나 정책이 잘못됐거나 출력 파일을 만들 수 없으면 표준 오류에 원인을 표시하고 `2`로 종료하며 새 리포트는 생성하지 않습니다.
 
 ##### Git 디렉터리에서 번들 찾기
 
@@ -2344,7 +2396,7 @@ GitHub Actions는 `before-ref`에서 ZIP과 정책을 읽습니다. 아래 예�
 ```yaml
 - name: Compare alert rules and bundle coverage policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.23.0
+  uses: cynkai/incident-to-promtool@v0.24.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -2368,7 +2420,7 @@ python3 incident_to_promtool.py inspect demo/demo.json \
 
 #### 파일 생성 전 표본 간격 검사
 
-테스트 생성 명령과 `snapshot`, `bundle`도 `--max-gap`으로 같은 검사를 실행합니다. 라이브 조회와 저장된 `--matrix` 입력 모두에서 격자에 맞추기 전 관측된 시계열의 원본 시각으로 공백을 계산합니다. 공백이 제한과 같으면 통과합니다. 표본이 없거나 공백 하나라도 제한을 넘으면 출력 파일을 쓰기 전에 중단하고 종료 코드 `1`을 반환합니다. 시계열별로 어떤 공백이 검사에 걸렸는지 보려면 같은 입력으로 `inspect --max-gap`을 실행합니다.
+테스트 생성 명령과 `record`, `snapshot`, `bundle`도 `--max-gap`으로 같은 검사를 실행합니다. 라이브 조회와 저장된 `--matrix` 입력 모두에서 격자에 맞추기 전 관측된 시계열의 원본 시각으로 공백을 계산합니다. 공백이 제한과 같으면 통과합니다. 표본이 없거나 공백 하나라도 제한을 넘으면 출력 파일을 쓰기 전에 중단하고 종료 코드 `1`을 반환합니다. 시계열별로 어떤 공백이 검사에 걸렸는지 보려면 같은 입력으로 `inspect --max-gap`을 실행합니다.
 
 ```sh
 mkdir -p demo/generated
@@ -2381,7 +2433,7 @@ python3 incident_to_promtool.py demo/demo.json \
 
 #### 필수 메트릭 확인
 
-`inspect`, 테스트 생성 명령, `snapshot`, `bundle`, `verify-bundle`에서 `--require-metric NAME`을 반복해 캡처에 필요한 메트릭을 지정합니다. 각 이름과 `__name__`이 정확히 일치하는 시계열 중 하나에서 캡처 구간 안의 원본 표본이 하나 이상 관측되면 통과합니다. `allow_nonfinite_samples`를 켜면 `NaN`이나 무한대인 표본도 포함합니다. 구간 안에서 관측이 이어졌는지는 `--max-gap`으로 확인합니다.
+`inspect`, 테스트 생성 명령, `record`, `snapshot`, `bundle`, `verify-bundle`에서 `--require-metric NAME`을 반복해 캡처에 필요한 메트릭을 지정합니다. 각 이름과 `__name__`이 정확히 일치하는 시계열 중 하나에서 캡처 구간 안의 원본 표본이 하나 이상 관측되면 통과합니다. `allow_nonfinite_samples`를 켜면 `NaN`이나 무한대인 표본도 포함합니다. 구간 안에서 관측이 이어졌는지는 `--max-gap`으로 확인합니다.
 
 UTF-8 이름도 Prometheus에 저장된 값 그대로 검사합니다. 예를 들어 `plan-capture`가 계산한 선택자 `{__name__="system.cpu.utilization","cpu.mode"="user"}`에서 표본을 수집한 경우, 필수 메트릭은 `--require-metric system.cpu.utilization`으로 지정하세요. 공백이 있거나 숫자로 시작하는 이름은 셸에서 JSON 문자열을 한 인자로 전달합니다. 예를 들어 `--require-metric '"9 requests"'`는 이름이 정확히 `9 requests`인 메트릭을 검사합니다. [OpenTelemetry 캡처로 확인하기](#capture-a-metric-with-a-utf-8-name)
 
@@ -2391,7 +2443,7 @@ python3 incident_to_promtool.py inspect demo/demo.json \
   --require-metric payment_http_requests_total --require-metric up --format json
 ```
 
-이 명령은 저장된 표본만 읽습니다. `30s` 간격 검사와 `payment_http_requests_total` 확인은 통과합니다. 필수 이름 `up`이 누락되어 종료 코드는 `1`입니다. JSON의 `required_metrics`에 확인한 이름 `names`, 누락한 이름 `missing`, 판정 `passed`가 표시됩니다. 테스트 생성, `snapshot`, `bundle`은 메트릭이 누락되면 파일을 쓰기 전에 중단하고 `1`로 종료합니다. 검사에 통과하면 테스트 생성 요약과 번들의 `capture.json`에 `required_metrics`를 기록합니다. 번들의 `generation_options`에도 필수 메트릭 옵션을 기록합니다. [번들 전체 검증](#번들-전체-검증)
+이 명령은 저장된 표본만 읽습니다. `30s` 간격 검사와 `payment_http_requests_total` 확인은 통과합니다. 필수 이름 `up`이 누락되어 종료 코드는 `1`입니다. JSON의 `required_metrics`에 확인한 이름 `names`, 누락한 이름 `missing`, 판정 `passed`가 표시됩니다. 테스트 생성, `record`, `snapshot`, `bundle`은 메트릭이 누락되면 파일을 쓰기 전에 중단하고 `1`로 종료합니다. 검사에 통과하면 테스트 생성 요약과 번들의 `capture.json`에 `required_metrics`를 기록합니다. 번들의 `generation_options`에도 필수 메트릭 옵션을 기록합니다. [번들 전체 검증](#번들-전체-검증)
 
 ### Alertmanager 웹훅으로 기대 동작 만들기
 
