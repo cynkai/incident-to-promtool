@@ -1450,19 +1450,20 @@ def verify_bundle_capture_summary(path, checksum, contents, manifest):
         return names
 
 
+def read_bundle_json(archive, path, name, manifest):
+    contents = read_bundle_member(archive, path, name, manifest)
+    try:
+        return json.loads(contents.decode("utf-8"), parse_float=Decimal, object_pairs_hook=unique_json_object)
+    except (ValueError, DecimalException, RecursionError) as exc:
+        raise ValueError(f"{path}!{name}: invalid JSON: {exc}") from exc
+
+
 def read_bundle_coverage(archive, path, manifest, policy):
     if manifest is None:
         raise ValueError(f"{path}: sample coverage verification requires {BUNDLE_MANIFEST}")
 
-    def read_json_member(name):
-        contents = read_bundle_member(archive, path, name, manifest)
-        try:
-            return json.loads(contents.decode("utf-8"), parse_float=Decimal, object_pairs_hook=unique_json_object)
-        except (ValueError, DecimalException, RecursionError) as exc:
-            raise ValueError(f"{path}!{name}: invalid JSON: {exc}") from exc
-
-    config = read_json_member(BUNDLE_CONFIG)
-    matrix = read_json_member(BUNDLE_MATRIX)
+    config = read_bundle_json(archive, path, BUNDLE_CONFIG, manifest)
+    matrix = read_bundle_json(archive, path, BUNDLE_MATRIX, manifest)
     try:
         (start, begin_ms), (end, end_ms) = capture_window(config)
         samples = capture_samples((matrix,), begin_ms, end_ms, allow_empty=True, allow_nonfinite=allow_nonfinite_samples(config))
@@ -4171,6 +4172,10 @@ def main():
         return bundle_main(sys.argv[2:])
     if sys.argv[1:2] == ["verify-bundle"]:
         return verify_bundle_main(sys.argv[2:])
+    if sys.argv[1:2] == ["redact-bundle"]:
+        from bundle_redaction import redact_bundle_main
+
+        return redact_bundle_main(sys.argv[2:])
     if sys.argv[1:2] == ["verify-inputs"]:
         return verify_inputs_main(sys.argv[2:])
     if sys.argv[1:2] == ["pack-inputs"]:
@@ -4213,6 +4218,7 @@ def main():
         description=__doc__, epilog="Try demo --help to replay a payment incident or test alert timing settings. "
         "Use prepare-routing-capture --help to replay alert labels from a webhook or an Alertmanager API export. "
         "See bundle --help for portable captures, verify-bundle --help for archive checks, "
+        "redact-bundle --help to list or mask label values before sharing, "
         "verify-inputs --help to check local replay inputs, pack-inputs --help to archive them, "
         "plan-capture --help for metric selectors, "
         "check-routing --help to test Alertmanager receiver selection, "

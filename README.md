@@ -2,7 +2,7 @@
 
 **Turn a past incident into a native `promtool` test.** Replay a trusted Prometheus rule to generate the expected alerts at every evaluation. Check a proposed change against the same samples, or test which Alertmanager receivers would get the page.
 
-[Quickstart](#quickstart) · [Share a replay](#share-a-replay-in-one-zip) · [Record from Prometheus](#record-directly-from-prometheus) · [한국어 사용 가이드](#장애-기록으로-promtool-테스트-만들기) · [Generated test](demo/record/queue.test.yml) · [Comparison report](demo/record/review.md) · [More examples](#more-examples)
+[Quickstart](#quickstart) · [Share a replay](#share-a-replay-in-one-zip) · [Mask labels](#mask-labels-before-sharing) · [Record from Prometheus](#record-directly-from-prometheus) · [한국어 사용 가이드](#장애-기록으로-promtool-테스트-만들기) · [Generated test](demo/record/queue.test.yml) · [Comparison report](demo/record/review.md) · [More examples](#more-examples)
 
 [![Four handpicked checkpoints pass. Recording all six evaluations catches a change in the firing pod at minutes two and three.](demo/record/timeline.svg)](#generate-a-regression-test)
 
@@ -10,7 +10,7 @@
 
 ### Generate a regression test
 
-A saved [Prometheus response](demo/record/incident.matrix.json) and a [trusted rule](demo/record/before.rules.yml) are enough to generate a test. [Install the CLI](#install-the-cli-from-github), then run this inside the extracted [example ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.24.0.zip) or in `demo/record/` from a clone.
+A saved [Prometheus response](demo/record/incident.matrix.json) and a [trusted rule](demo/record/before.rules.yml) are enough to generate a test. [Install the CLI](#install-the-cli-from-github), then run this inside the extracted [example ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.25.0.zip) or in `demo/record/` from a clone.
 
 ```sh
 incident-to-promtool record --matrix incident.matrix.json --rule-file before.rules.yml \
@@ -33,7 +33,7 @@ Use Python 3.10+ and put `promtool` 3.9+ on your `PATH`. [Get promtool](https://
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
+python3 -m pip install 'incident-to-promtool @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.25.0.zip'
 ```
 
 The package includes the same example. To generate the test and reports offline in a new directory, run these commands. You can also run the quickstart inside `recorded/`.
@@ -59,11 +59,33 @@ incident-to-promtool compare-bundle my-incident.zip --after after.rules.yml
 
 Your teammate can replay the baseline offline with just the ZIP, the CLI and `promtool`. The second command checks every hash in the manifest, then runs the archived test and rules in a temporary directory. The baseline passes **6/6** checks. The last command tests a new rule file against the same samples. It passes **4/6** checks and exits **1**.
 
-To skip recording, run the last two commands with `recording.zip` in place of `my-incident.zip`. Find it in the [example download](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.24.0.zip) or the `payment-queue-portable` artifact from **Payment replay demo → portable** in a fork.
+To skip recording, run the last two commands with `recording.zip` in place of `my-incident.zip`. Find it in the [example download](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.25.0.zip) or the `payment-queue-portable` artifact from **Payment replay demo → portable** in a fork.
 
 The ZIP preserves the full rule files and a single capture of the raw samples. It includes the verified test, offline config with expected alerts, coverage and capture summary. Add `--summary-format json` to print the same summary as `capture.json`.
 
 Check the ZIP for sensitive data before sharing it. Manifest hashes verify internal consistency only. Confirm the source before replaying a bundle.
+
+### Mask labels before sharing
+
+Replace real pod names with aliases such as `masked-0001` and reproduce the same regression. Run inside the extracted [example ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.25.0.zip), or use `my-incident.zip` from the previous step in place of `recording.zip`.
+
+```sh
+incident-to-promtool redact-bundle recording.zip --list-labels
+incident-to-promtool redact-bundle recording.zip --label pod --output shared.zip
+incident-to-promtool compare-bundle shared.zip --after after.rules.yml
+```
+
+The baseline still matches **6/6** checkpoints. The comparison catches the same pod changes at **2m** and **3m** and exits **1** with **4/6** matches.
+
+- `--list-labels` counts three distinct `pod` values across three series and four expected alerts without printing the values or running `promtool`. It also counts rule files and annotations and flags any external URL.
+- Repeat `--label` for multiple keys. Matching nonempty values get the same alias across input series, expected alerts and external labels. Literal matches in rendered annotations change too. The ZIP stores no mapping. `__name__` and `alertname` are reserved.
+- Before saving, the CLI checks all hashes and replays the original and masked tests with `promtool` (or `--promtool PATH`). Both `redact-bundle` commands accept `--format json`. The second reports the new ZIP’s SHA-256.
+
+Redaction exits **0** on success and **2** for invalid input or tool errors. It stops without writing (exit **1**) if the destination exists, a key has no nonempty values, a replay disagrees or a literal remains in rules, metadata, other labels or the external URL. For example, masking `service` here fails because the rule group name also contains its value.
+
+**Review `shared.zip` before sharing.** Aliases are deterministic. Check the unchanged rules, samples, timestamps, remaining labels and URLs. Free text may still include encoded or derived identifiers.
+
+The example includes `masked.zip` and reports. In a fork, choose **Payment replay demo → Run workflow → redact** and download `payment-queue-redact`.
 
 ### Record directly from Prometheus
 
@@ -78,7 +100,7 @@ incident-to-promtool record --prometheus-url http://localhost:9090 \
 Repeat `--selector` for each raw metric selector. For automatic discovery, install the `planner` extra and replace `--selector queue` with `--auto-selectors`.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[planner] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
+python3 -m pip install 'incident-to-promtool[planner] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.25.0.zip'
 ```
 
 Automatic discovery sends the selected alerts’ PromQL and their recording-rule dependencies to the server’s `/api/v1/parse_query` endpoint. Supply all relevant rule files. Use explicit selectors for dynamic metric names, queries inside templates or extra metrics needed by a candidate.
@@ -156,7 +178,7 @@ A teammate renames `QueueBacklog` to `CheckoutQueueBacklog`, but the tests still
 Install the `review` extra for PyYAML 6 in your virtual environment.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[review] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
+python3 -m pip install 'incident-to-promtool[review] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.25.0.zip'
 incident-to-promtool demo --missing-rule --output-dir missing-demo
 cd missing-demo
 incident-to-promtool compare queue.test.yml --before before.rules.yml --after after.rules.yml \
@@ -363,7 +385,7 @@ Replay a payment page and a warning before changing who handles them. The exampl
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
+python3 -m pip install 'incident-to-promtool[routing] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.25.0.zip'
 incident-to-promtool demo --routing --output-dir routing-replay
 ```
 
@@ -397,7 +419,7 @@ Open `combined.json` or `combined.junit.xml` to see both failures on the payment
 Test both settings on the same baseline rule. The `sweep` extra supplies the YAML parser.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.25.0.zip'
 incident-to-promtool demo --sweep --for 0s --for 1m --for 2m \
   --keep-firing-for 0s --keep-firing-for 1m --keep-firing-for 2m \
   --output-dir queue-review --save-passing --include-evidence
@@ -492,7 +514,7 @@ In a GitHub Actions job with Bash and Python 3.10+, check out the rules and make
 
 ```yaml
 - name: Verify reviewed payment rule
-  uses: cynkai/incident-to-promtool/check-current@v0.24.0
+  uses: cynkai/incident-to-promtool/check-current@v0.25.0
   with:
     archive: review/holdout-passing.zip
     rules: rules/payment-queue.yml
@@ -881,7 +903,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: cynkai/incident-to-promtool/compare-routing@v0.24.0
+      - uses: cynkai/incident-to-promtool/compare-routing@v0.25.0
         id: routes
         with:
           before: alertmanager.yml
@@ -907,7 +929,7 @@ jobs:
             ${{ steps.routes.outputs.junit-path }}
 ```
 
-The example pins the Action to version `v0.24.0`. Use `@v0.24` to follow patch releases in the 0.24 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
+The example pins the Action to version `v0.25.0`. Use `@v0.25` to follow patch releases in the 0.25 series. The `junit` input adds a JUnit XML file alongside the JSON report. Both files are available when the routing check passes or finds a regression.
 
 The optional `include-webhook-ref` input requires both `webhook-dir` and `webhook-ref`. Remove it to use the base captures alone. To replay selected captures in a specific order, replace both directory inputs (`webhook-dir` and `include-webhook-ref`) with a multiline `webhooks` list. Omit `webhook-ref` and `include-webhook-ref` to read captures from the runner's working directory, for example when a previous step generated them.
 
@@ -1010,7 +1032,7 @@ Use the same archive in CI after rendering the manifests.
 
 ```yaml
 - name: Check rendered payment alert
-  uses: cynkai/incident-to-promtool/check-current@v0.24.0
+  uses: cynkai/incident-to-promtool/check-current@v0.25.0
   with:
     archive: review/passing-rules.zip
     rules: rendered/payment.yaml
@@ -1043,7 +1065,7 @@ A Kubernetes `v1/List` or `PrometheusRuleList` with `items: []` supplies zero ru
 On Linux x64 the Bash demo downloads and verifies a pinned `promtool` when needed. Set `PROMTOOL=/path/to/promtool` to use a specific executable.
 
 ```sh
-git clone --branch v0.24.0 https://github.com/cynkai/incident-to-promtool.git
+git clone --branch v0.25.0 https://github.com/cynkai/incident-to-promtool.git
 cd incident-to-promtool
 bash scripts/demo.sh
 ```
@@ -1066,11 +1088,11 @@ Hash and sample checks work without `promtool`. To run the archived tests too, a
 
 Commit a fixture for your own incident, compare rule changes between Git refs, and add the same check to CI. Detailed examples are available in Korean. [Capture an incident](#내-prometheus로-실행) · [Plan capture selectors](#캡처할-시계열-계획) · [Raw metric snapshot](#원본-시계열-스냅샷) · [Bundle an incident](#장애-재현-번들) · [Inspect sample gaps](#시계열-표본-간격-확인) · [Alertmanager webhook](#alertmanager-웹훅으로-기대-동작-만들기) · [Native Prometheus rules](#룰-변경-전후-비교) · [Git ref comparison](#git-커밋으로-비교) · [Kubernetes PrometheusRule](#kubernetes-prometheusrule로-테스트) · [GitHub Action](#github-actions에서-pr-검사)
 
-For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'`.
+For Kubernetes manifests, install the `kubernetes` extra with `python3 -m pip install 'incident-to-promtool[kubernetes] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.25.0.zip'`.
 
 ## 장애 기록으로 promtool 테스트 만들기
 
-[CLI를 설치](#install-the-cli-from-github)하고 [예제 ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.24.0.zip)을 푼 폴더나 저장소의 `demo/record/`에서 실행하세요. 저장해 둔 Prometheus 응답과 기준 룰만 있으면 됩니다.
+[CLI를 설치](#install-the-cli-from-github)하고 [예제 ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.25.0.zip)을 푼 폴더나 저장소의 `demo/record/`에서 실행하세요. 저장해 둔 Prometheus 응답과 기준 룰만 있으면 됩니다.
 
 ```sh
 incident-to-promtool record --matrix incident.matrix.json --rule-file before.rules.yml \
@@ -1109,9 +1131,31 @@ incident-to-promtool compare-bundle my-incident.zip --after after.rules.yml
 
 동료는 CLI와 `promtool`만 설치하면 받은 ZIP을 풀지 않고도 기준 룰을 재생할 수 있습니다. 두 번째 명령은 매니페스트의 해시를 모두 확인한 뒤 ZIP에 담긴 룰로 테스트를 실행합니다. 기준 룰은 **6개 시점을 모두 통과**합니다. 마지막 명령은 같은 표본으로 수정 룰을 비교합니다. 수정 룰은 **4개만 통과**하므로 종료 코드는 `1`입니다.
 
-첫 단계를 건너뛰려면 두 번째와 세 번째 명령에서 `my-incident.zip` 대신 [예제 ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.24.0.zip) 안의 `recording.zip`을 사용하세요. 포크에서 **Actions → Payment replay demo → Run workflow → portable**을 선택하면 `payment-queue-portable`에도 같은 예제가 들어 있습니다.
+첫 단계를 건너뛰려면 두 번째와 세 번째 명령에서 `my-incident.zip` 대신 [예제 ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.25.0.zip) 안의 `recording.zip`을 사용하세요. 포크에서 **Actions → Payment replay demo → Run workflow → portable**을 선택하면 `payment-queue-portable`에도 같은 예제가 들어 있습니다.
 
 [번들](#장애-재현-번들)에는 룰 파일 전체와 원본 표본, 테스트의 라벨과 주석이 들어갑니다. 공유 전에는 민감한 값이 있는지 확인하세요. 해시는 내부 파일의 일치 여부만 확인하므로 재생 전에는 출처를 별도로 확인하세요.
+
+### 공유 전 라벨 값 가리기
+
+실제 파드 이름을 `masked-0001` 같은 별칭으로 바꿔도 같은 문제를 재현할 수 있습니다. [예제 ZIP](https://github.com/cynkai/incident-to-promtool/archive/refs/tags/demo-record-v0.25.0.zip)을 푼 폴더에서 실행하세요. 앞 단계에서 만든 파일을 쓰려면 `recording.zip`을 `my-incident.zip`으로 바꾸세요.
+
+```sh
+incident-to-promtool redact-bundle recording.zip --list-labels
+incident-to-promtool redact-bundle recording.zip --label pod --output shared.zip
+incident-to-promtool compare-bundle shared.zip --after after.rules.yml
+```
+
+값을 가려도 기준 룰은 **6개 시점을 모두 통과**합니다. 마지막 명령은 수정 룰이 **2분과 3분**에 다른 파드를 고르는 문제를 그대로 잡아냅니다. **4개만 통과**하므로 종료 코드는 `1`입니다.
+
+- `--list-labels`는 `promtool` 없이 라벨 이름과 개수, 룰 파일 수, 주석 수, 외부 URL 포함 여부를 보여 줍니다. 실제 값은 출력하지 않습니다. 예제의 시계열 3개와 예상 경보 4개에는 서로 다른 `pod` 값이 총 3개 있습니다.
+- 여러 라벨을 가리려면 `--label`을 반복하세요. 입력 시계열, 예상 경보, 외부 라벨에서 선택한 값이 같으면 같은 별칭을 씁니다. 빈 값은 유지합니다. 펼쳐진 주석에 그대로 들어간 값도 바꿉니다. ZIP에는 대응표를 저장하지 않습니다. `__name__`과 `alertname`은 예약어입니다.
+- 새 ZIP을 저장하기 전에 해시를 모두 확인하고 원본과 라벨을 가린 테스트를 각각 `promtool`로 재생합니다. 실행 파일은 `--promtool PATH`로 지정합니다. 두 `redact-bundle` 명령 모두 `--format json`을 지원하며, 저장 결과에는 새 ZIP의 SHA-256도 포함됩니다.
+
+`redact-bundle`은 성공하면 `0`으로 종료합니다. 출력 파일이 이미 있거나 지정한 라벨이 없거나 값이 모두 비었거나 재생 결과가 다르면 새 ZIP을 만들지 않고 `1`로 종료합니다. 선택한 값이 룰, 메타데이터, 다른 라벨이나 외부 URL에 남아 있어도 마찬가지입니다. 이 예제에서 `service`를 가리려고 하면 해당 값이 룰 그룹 이름에도 들어 있어 중단됩니다. 입력 형식이나 실행 오류는 `2`입니다.
+
+**공유 전에 `shared.zip`을 검토하세요.** 같은 입력에는 같은 별칭을 사용합니다. 룰 파일 전체와 표본 값, 시각, 나머지 라벨, URL은 그대로 남습니다. 주석 등에는 인코딩하거나 가공한 식별자가 남아 있을 수 있습니다.
+
+예제에는 `masked.zip`과 보고서가 들어 있습니다. 포크에서는 **Payment replay demo → Run workflow → redact**를 선택해 `payment-queue-redact`를 내려받으세요.
 
 ### Prometheus에서 직접 기록하기
 
@@ -1310,7 +1354,7 @@ CI에서 보관한 `working-inputs.zip`과 `review.json`이 있다면 같은 명
 한 경보의 `keep_firing_for`만 바꾸어 검사할 때는 기준 룰 파일 한 벌이면 됩니다. 다음 예제는 결제 큐 장애의 동일한 시계열을 네 번의 후보 검사에 사용합니다. 원본 룰은 보존되며, 재생에 사용한 값과 각 후보의 결과가 보고서에 남습니다.
 
 ```sh
-python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.24.0.zip'
+python3 -m pip install 'incident-to-promtool[sweep] @ https://github.com/cynkai/incident-to-promtool/archive/refs/tags/v0.25.0.zip'
 incident-to-promtool demo --flapping --output-dir queue-sweep
 cd queue-sweep
 incident-to-promtool compare-candidates queue.test.yml --capture-summary capture.json \
@@ -1736,7 +1780,7 @@ jobs:
           persist-credentials: false
       - name: Compare alert rules
         id: compare
-        uses: cynkai/incident-to-promtool@v0.24.0
+        uses: cynkai/incident-to-promtool@v0.25.0
         with:
           fixtures: |
             tests/fixtures/payment.test.yml
@@ -1911,7 +1955,7 @@ python3 incident_to_promtool.py compare \
 ```yaml
 - name: Compare alert rules and timing policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.24.0
+  uses: cynkai/incident-to-promtool@v0.25.0
   with:
     fixtures: |
       tests/fixtures/payment-timeout.test.yml
@@ -1939,7 +1983,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - id: verify
-        uses: cynkai/incident-to-promtool/verify-bundle@v0.24.0
+        uses: cynkai/incident-to-promtool/verify-bundle@v0.25.0
         with:
           bundle-dir: incidents
           bundle-max-gap: '45s'
@@ -1975,7 +2019,7 @@ jobs:
 ```yaml
 - name: Compare alert rules from bundles
   id: compare
-  uses: cynkai/incident-to-promtool@v0.24.0
+  uses: cynkai/incident-to-promtool@v0.25.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip
@@ -2202,6 +2246,8 @@ Alertmanager 웹훅을 사용했다면 기대 동작에 쓰는 라벨과 주석�
 
 압축을 푼 디렉터리에서 같은 버전의 CLI로 `incident.json`과 `incident.matrix.json`을 읽으면 테스트를 바이트 단위로 다시 생성할 수 있습니다. 출력은 같은 디렉터리 안에 새 파일로 지정하고, 생성에 사용한 옵션은 `capture.json`의 `generation_options`에 기록된 그대로 전달합니다.
 
+공유 전에는 라벨 이름과 개수를 확인한 뒤 [필요한 값만 가린 새 ZIP](#공유-전-라벨-값-가리기)을 만들 수 있습니다.
+
 #### 번들 전체 검증
 
 새 번들의 `manifest.json`은 `schema_version`이 `1`이며, `files`는 번들 데이터 파일 경로를 각각의 SHA-256에 대응시킵니다. `capture.json`의 `bundle_manifest_version`은 해당 ZIP에 `manifest.json`이 필요하다는 표시입니다.
@@ -2396,7 +2442,7 @@ GitHub Actions는 `before-ref`에서 ZIP과 정책을 읽습니다. 아래 예�
 ```yaml
 - name: Compare alert rules and bundle coverage policy
   id: compare
-  uses: cynkai/incident-to-promtool@v0.24.0
+  uses: cynkai/incident-to-promtool@v0.25.0
   with:
     bundles: |
       tests/fixtures/payment-baseline.zip

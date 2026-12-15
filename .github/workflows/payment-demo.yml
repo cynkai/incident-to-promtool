@@ -7,6 +7,7 @@ run-name: >-
   || inputs.scenario == 'churn' && 'Catch a single alert rotating across three pods'
   || inputs.scenario == 'record' && 'Record six checkpoints and replay them with promtool'
   || inputs.scenario == 'portable' && 'Replay six checkpoints from one portable recording'
+  || inputs.scenario == 'redact' && 'Mask pod names and replay all six checkpoints'
   || inputs.scenario == 'missing-rule' && 'Catch a renamed alert and verify the restored rule'
   || inputs.scenario == 'holdout' && 'Payment queue holdout (train on backlogs, test on a spike)'
   || inputs.scenario == 'sweep' && format('Payment queue sweep (for={0}, keep_firing_for={1})', inputs.for_values || 'baseline', inputs.keep_firing_for_values || 'baseline')
@@ -28,6 +29,7 @@ on:
           - churn
           - record
           - portable
+          - redact
           - missing-rule
           - recovery
           - flapping
@@ -173,7 +175,7 @@ jobs:
       ${{ inputs.scenario == 'recovery' || inputs.scenario == 'flapping' || inputs.scenario == 'sweep'
       || inputs.scenario == 'holdout' || inputs.scenario == 'quiet' || inputs.scenario == 'missing-rule'
       || inputs.scenario == 'fanout' || inputs.scenario == 'churn' || inputs.scenario == 'record'
-      || inputs.scenario == 'portable' }}
+      || inputs.scenario == 'portable' || inputs.scenario == 'redact' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -247,7 +249,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Replay a recording after removing the original inputs
-        if: ${{ inputs.scenario == 'portable' }}
+        if: ${{ inputs.scenario == 'portable' || inputs.scenario == 'redact' }}
+        env:
+          SCENARIO: ${{ inputs.scenario }}
         shell: bash
         run: |
           cli=(python3 "$GITHUB_WORKSPACE/incident_to_promtool.py")
@@ -257,20 +261,33 @@ jobs:
           cd "$RUNNER_TEMP/record-inputs"
           cp "$GITHUB_WORKSPACE"/demo/record/{incident.matrix.json,before.rules.yml} .
           "${cli[@]}" record --matrix incident.matrix.json --rule-file before.rules.yml \
-            --alertname QueueBacklog --bundle "$results/recording.zip" --promtool "$tool"
+            --alertname QueueBacklog --bundle recording.zip --promtool "$tool"
           rm -- incident.matrix.json before.rules.yml
+          if [[ $SCENARIO == redact ]]; then
+            bundle=masked.zip
+            "${cli[@]}" redact-bundle recording.zip --list-labels --format json > "$results/labels.json"
+            "${cli[@]}" redact-bundle recording.zip --label pod --output "$results/$bundle" \
+              --promtool "$tool" --format json > "$results/redaction.json"
+            rm -- recording.zip
+          else
+            bundle=recording.zip
+            mv recording.zip "$results/"
+          fi
 
           cd "$results"
-          "${cli[@]}" verify-bundle recording.zip --replay --promtool "$tool" \
+          "${cli[@]}" verify-bundle "$bundle" --replay --promtool "$tool" \
             --json-report verification.json --junit-report verification.xml > verification.md
           cp "$GITHUB_WORKSPACE/demo/record/after.rules.yml" .
           status=0
-          "${cli[@]}" compare-bundle recording.zip --after after.rules.yml --promtool "$tool" \
+          "${cli[@]}" compare-bundle "$bundle" --after after.rules.yml --promtool "$tool" \
             --json-report review.json --junit-report review.xml > review.md || status=$?
           [[ $status == 1 ]]
-          python3 - <<'PY'
+          python3 - "$bundle" <<'PY'
+          import hashlib
           import json
           from pathlib import Path
+          import sys
+          from zipfile import ZipFile
 
           replay = json.loads(Path("verification.json").read_bytes())["replay"]
           assert replay["passed"] and replay["matched"] == replay["total"] == 6
@@ -278,16 +295,40 @@ jobs:
           assert review["summary"]["before"] == {"matched": 6, "total": 6}
           assert review["summary"]["after"] == {"matched": 4, "total": 6}
           assert [row["offset_ms"] for row in review["fixtures"][0]["changes"]] == [120_000, 180_000]
+          bundle = Path(sys.argv[1])
+          if bundle.name == "masked.zip":
+              labels = json.loads(Path("labels.json").read_bytes())["labels"]
+              pod, = (row for row in labels if row["name"] == "pod")
+              assert pod["distinct_values"] == 3
+              receipt = json.loads(Path("redaction.json").read_bytes())
+              assert receipt["replacements"] == 3 and receipt["replay"] == replay
+              assert receipt["sha256"] == hashlib.sha256(bundle.read_bytes()).hexdigest()
+              reports = {"labels.json", "redaction.json", "after.rules.yml"}
+              reports.update(f"{name}.{ext}" for name in ("review", "verification") for ext in ("json", "md", "xml"))
+              assert {p.name for p in Path.cwd().iterdir()} == reports | {bundle.name}
+              with ZipFile(bundle) as archive:
+                  for member in archive.namelist():
+                      assert b"worker-" not in archive.read(member), member
+              for name in reports:
+                  assert b"worker-" not in Path(name).read_bytes(), name
           PY
           {
-            echo '# Replay six checkpoints from one portable recording'
+            if [[ $SCENARIO == redact ]]; then
+              echo '# Mask pod names and replay all six checkpoints'
+              echo
+              echo 'The demo ran `incident-to-promtool redact-bundle recording.zip --label pod --output masked.zip` and removed the original ZIP.'
+              echo 'Three pod names were replaced. Inspect `labels.json` for label counts and `redaction.json` for the ZIP digest.'
+              echo 'Review remaining labels, samples and rules before sharing real recordings.'
+            else
+              echo '# Replay six checkpoints from one portable recording'
+            fi
             echo
-            echo 'Extract `payment-queue-portable` and run these commands with promtool on PATH.'
+            printf 'Extract `payment-queue-%s` and run these commands with promtool on PATH.\n' "$SCENARIO"
             echo 'The archived rule passes all six checks. The candidate changes pods at 2m and 3m, so comparison exits 1.'
             echo
             echo '```sh'
-            echo 'incident-to-promtool verify-bundle recording.zip --replay'
-            echo 'incident-to-promtool compare-bundle recording.zip --after after.rules.yml'
+            echo "incident-to-promtool verify-bundle $bundle --replay"
+            echo "incident-to-promtool compare-bundle $bundle --after after.rules.yml"
             echo '```'
             echo
             cat verification.md

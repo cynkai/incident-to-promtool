@@ -602,6 +602,28 @@ jobs:
               "$RUNNER_TEMP/promtool" test rules queue.test.yml
             )
             "$cli" verify-bundle "$RUNNER_TEMP/recording.zip" --replay
+            PATH='' "$cli" redact-bundle "$RUNNER_TEMP/recording.zip" --list-labels --format json > "$smoke/labels.json"
+            redact=(redact-bundle "$RUNNER_TEMP/recording.zip" --label pod --format json)
+            "$cli" "${redact[@]}" --output "$RUNNER_TEMP/masked.zip" > "$smoke/redaction.json"
+            python3 "$checkout/incident_to_promtool.py" "${redact[@]}" --output "$smoke/source-masked.zip"
+            cmp "$smoke/source-masked.zip" "$RUNNER_TEMP/masked.zip"
+            "$cli" verify-bundle "$RUNNER_TEMP/masked.zip" --replay
+            "$smoke/venv/bin/python" -I - "$smoke" "$RUNNER_TEMP/masked.zip" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          from zipfile import ZipFile
+
+          smoke, masked = map(Path, sys.argv[1:])
+          for name in ("labels.json", "redaction.json"):
+              report = (smoke / name).read_bytes()
+              assert b"worker-" not in report
+              pod, = (row for row in json.loads(report)["labels"] if row["name"] == "pod")
+              assert pod["distinct_values"] == 3
+          with ZipFile(masked) as archive:
+              for member in archive.namelist():
+                  assert b"worker-" not in archive.read(member), member
+          PY
             "$cli" demo --recovery --output-dir "queue recovery" > "$smoke/recovery.md"
             grep -Fx '| held | 3/3 | 120s | 300s | Late |' "$smoke/recovery.md"
             test -s "queue recovery/review.xml"
@@ -1240,6 +1262,14 @@ jobs:
         with:
           name: portable-replay
           path: ${{ runner.temp }}/recording.zip
+          if-no-files-found: error
+
+      - name: Save the masked recording from the installed wheel
+        if: github.event_name == 'push' && matrix.version == '3.11.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: masked-replay
+          path: ${{ runner.temp }}/masked.zip
           if-no-files-found: error
 
       - name: Save the recorded native test and replay
