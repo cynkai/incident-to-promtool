@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "bundle_path": "masked.zip",
+  "verified_files": [
+    "capture.json",
+    "coverage.json",
+    "incident.json",
+    "incident.matrix.json",
+    "incident.test.yml",
+    "rules/rules-1.yml"
+  ],
+  "replay": {
+    "passed": true,
+    "matched": 6,
+    "total": 6,
+    "mismatches": []
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "gate": {
+    "mode": "strict",
+    "passed": false
+  },
+  "commits": null,
+  "summary": {
+    "before": {
+      "matched": 6,
+      "total": 6
+    },
+    "after": {
+      "matched": 4,
+      "total": 6
+    },
+    "newly_failed": 2,
+    "fixed": 0,
+    "still_failing": 0
+  },
+  "fixtures": [
+    {
+      "path": "masked.zip!incident.test.yml",
+      "before": {
+        "matched": 6,
+        "total": 6
+      },
+      "after": {
+        "matched": 4,
+        "total": 6
+      },
+      "changes": [
+        {
+          "group": 1,
+          "alertname": "QueueBacklog",
+          "offset_ms": 120000,
+          "change": "newly_failed",
+          "before_diagnostic": null,
+          "after_diagnostic": "    alertname: QueueBacklog, time: 2m, \n        exp:[\n            0:\n              Labels:{alertname=\"QueueBacklog\", pod=\"masked-0001\", service=\"checkout\"}\n              Annotations:{}\n            ], \n        got:[\n            0:\n              Labels:{alertname=\"QueueBacklog\", pod=\"masked-0002\", service=\"checkout\"}\n              Annotations:{}\n            ]"
+        },
+        {
+          "group": 1,
+          "alertname": "QueueBacklog",
+          "offset_ms": 180000,
+          "change": "newly_failed",
+          "before_diagnostic": null,
+          "after_diagnostic": "    alertname: QueueBacklog, time: 3m, \n        exp:[\n            0:\n              Labels:{alertname=\"QueueBacklog\", pod=\"masked-0001\", service=\"checkout\"}\n              Annotations:{}\n            ], \n        got:[\n            0:\n              Labels:{alertname=\"QueueBacklog\", pod=\"masked-0003\", service=\"checkout\"}\n              Annotations:{}\n            ]"
+        }
+      ],
+      "sha256": "d6b38b16b6c4ca90d93a97bac6e166862dc050583033744dc214fb94e76b3517",
+      "capture_summary": "masked.zip!capture.json"
+    }
+  ],
+  "bundle": {
+    "path": "masked.zip",
+    "rule_files": [
+      "rules/rules-1.yml"
+    ]
+  }
+}

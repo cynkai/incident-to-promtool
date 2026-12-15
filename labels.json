@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "labels": [
+    {
+      "name": "pod",
+      "input_series": 3,
+      "expected_alerts": 4,
+      "external": false,
+      "distinct_values": 3
+    },
+    {
+      "name": "service",
+      "input_series": 3,
+      "expected_alerts": 4,
+      "external": false,
+      "distinct_values": 1
+    }
+  ],
+  "rule_files": 1,
+  "annotations": 0,
+  "external_url": false
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "labels": [
+    {
+      "name": "pod",
+      "input_series": 3,
+      "expected_alerts": 4,
+      "external": false,
+      "distinct_values": 3
+    }
+  ],
+  "replacements": 3,
+  "sha256": "0e5a47b30aa122e959a02fb7d9d32c55801ec7679a97e8cca231aecb47b4b1b5",
+  "replay": {
+    "passed": true,
+    "matched": 6,
+    "total": 6,
+    "mismatches": []
+  }
+}

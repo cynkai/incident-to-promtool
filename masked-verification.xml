@@ -1,0 +1,9 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites name="incident-to-promtool" tests="2" errors="0" skipped="0" failures="0">
+  <testsuite name="Bundle integrity" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="masked.zip" name="Bundle integrity" />
+  </testsuite>
+  <testsuite name="Bundle replay" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="masked.zip" name="Bundle replay" />
+  </testsuite>
+</testsuites>

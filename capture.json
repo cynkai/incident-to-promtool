@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "fixture_path": "queue.test.yml",
+  "fixture_sha256": "9f5efd0f03dff13c46bea3c6992a8ca9fb1a6c572183a3d2369bb1bdbdb35478",
+  "start": "2025-01-01T00:00:00+00:00",
+  "end": "2025-01-01T00:05:00+00:00",
+  "evaluation_interval_ms": 60000,
+  "sample_interval_ms": 60000,
+  "sampling_mode": "fixed_exact",
+  "max_shift_ms": 0,
+  "max_shift_limit_ms": null,
+  "series_count": 3,
+  "sample_count": 18,
+  "shifted_sample_count": 0,
+  "checkpoint_count": 6,
+  "expanded_slots": 18,
+  "recording": {
+    "evaluation_ticks": 6,
+    "last_offset_ms": 300000,
+    "supplied_checkpoints": 0,
+    "added_checkpoints": 6,
+    "alerts": [
+      {
+        "alertname": "QueueBacklog",
+        "firing_checkpoints": 4,
+        "first_firing_offset_ms": 60000,
+        "last_firing_offset_ms": 240000
+      }
+    ],
+    "rule_files": [
+      {
+        "path": "before.rules.yml",
+        "sha256": "d8dd7adca22a504e338b79d49fa546fea853f1e21f66efd205e74805f23e2d06"
+      }
+    ]
+  }
+}
